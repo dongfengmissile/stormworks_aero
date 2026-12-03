@@ -1580,6 +1580,8 @@ impl Overlay {
         let hooked = crate::flight::HOOKED.load(Ordering::Relaxed);
         let props_hooked = crate::flight::PROPS_HOOKED.load(Ordering::Relaxed);
         let vehicle = self.snapshot.is_some() && editor::editor_active();
+        // In multiplayer only the host's plugin moves the vehicles: a client's boxes change nothing.
+        let host = !crate::flight::net_client();
         let on = |f: &AtomicBool| f.load(Ordering::Relaxed);
         // What is in force for all vehicles, and for this one: a setting under one that is off does nothing.
         let fly = (hooked && on(&ENABLED), hooked && self.des.sw.fly.unwrap_or(on(&ENABLED)));
@@ -1592,11 +1594,11 @@ impl Overlay {
             headers(ui, &SETTING_COLS, 3);
             let fly_tip = if hooked { FLY_TIP } else { "Unavailable: the game's flight code could not be hooked, see aero.log." };
             let props_tip = if props_hooked { PROPS_TIP } else { "Unavailable: the game's propeller code could not be hooked, see aero.log. The game's own propellers and rotors are in use." };
-            saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, &ENABLED, (hooked, hooked && vehicle), Some(&mut des.sw.fly));
-            saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, &PROPS, (props_hooked && fly.0, props_hooked && fly.1 && vehicle), Some(&mut des.sw.props));
-            saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, &VRS, (props.0, props.1 && vehicle), Some(&mut des.sw.vrs));
-            saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, &GROUND, (fly.0, fly.1 && vehicle), Some(&mut des.sw.ground));
-            saved |= setting_row(ui, 1, "Jet engine tweaks", "A jet engine gets more air rammed into the faster it flies, so it makes more thrust. Off: thrust depends on altitude only.", &crate::flight::JET_RAM, (fly.0, fly.1 && vehicle), Some(&mut des.sw.jet));
+            saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, &ENABLED, (hooked && host, hooked && vehicle), Some(&mut des.sw.fly));
+            saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, &PROPS, (props_hooked && fly.0 && host, props_hooked && fly.1 && vehicle), Some(&mut des.sw.props));
+            saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, &VRS, (props.0 && host, props.1 && vehicle), Some(&mut des.sw.vrs));
+            saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, &GROUND, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
+            saved |= setting_row(ui, 1, "Jet engine tweaks", "A jet engine gets more air rammed into the faster it flies, so it makes more thrust. Off: thrust depends on altitude only.", &crate::flight::JET_RAM, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
         }
         ui.dummy([0.0, 6.0]);
         heading(ui, "Display");
