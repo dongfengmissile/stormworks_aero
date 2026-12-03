@@ -25,11 +25,11 @@ jobs:
         include:
           - profile: dev
             directory: debug
-            archive: stormworks_aero_debug.zip
+            suffix: _debug
             features: logging
           - profile: release
             directory: release
-            archive: stormworks_aero.zip
+            suffix: ""
             features: ""
     env:
       # The overlay compiles Dear ImGui (C++) and links libstdc++ / winpthreads statically
@@ -57,7 +57,7 @@ jobs:
       - name: Install Windows cross compiler and Rust
         timeout-minutes: 10
         env:
-          # Only the posix-thread compilers (the meta packages also pull the win32-thread set); zip is on the runner.
+          # Only the posix-thread compilers (the meta packages also pull the win32-thread set).
           PKGS: gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
         run: |
           if [ "${{ steps.mingw-cache.outputs.cache-hit }}" != "true" ] || ! sudo dpkg -i ~/mingw-debs/*.deb; then
@@ -83,22 +83,22 @@ jobs:
           cargo +stable build --locked --target x86_64-pc-windows-gnu \
             --profile "$PROFILE" --features "$FEATURES" --workspace --lib
 
-      - name: Package the DLLs only
+      # Release assets need unique names: the debug DLLs get a _debug suffix.
+      - name: Collect the DLLs
         env:
           BUILD_DIRECTORY: ${{ matrix.directory }}
-          ARCHIVE_NAME: ${{ matrix.archive }}
+          SUFFIX: ${{ matrix.suffix }}
         run: |
-          mkdir -p package dist
-          cp "target/x86_64-pc-windows-gnu/$BUILD_DIRECTORY/StormworksAero.dll" package/
-          cp "target/x86_64-pc-windows-gnu/$BUILD_DIRECTORY/StormworksMechanisms.dll" package/
-          cd package
-          zip "../dist/$ARCHIVE_NAME" StormworksAero.dll StormworksMechanisms.dll
+          mkdir -p dist
+          for name in StormworksAero StormworksMechanisms; do
+            cp "target/x86_64-pc-windows-gnu/$BUILD_DIRECTORY/$name.dll" "dist/$name$SUFFIX.dll"
+          done
 
-      - name: Upload build ZIP
+      - name: Upload the DLLs
         uses: actions/upload-artifact@v7
         with:
           name: packaged-${{ matrix.directory }}-${{ github.sha }}
-          path: dist/${{ matrix.archive }}
+          path: dist/*.dll
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
@@ -138,17 +138,21 @@ jobs:
             exit 0
           fi
 
-          printf 'Automatic Windows GNU builds of commit %s.\n\nWorkflow: %s\n\nRelease: minimal logging. Debug: diagnostic logging enabled.\n' \
+          printf 'Automatic Windows GNU builds of commit %s.\n\nWorkflow: %s\n\nRelease: minimal logging. Debug (_debug): diagnostic logging enabled.\n' \
             "$BUILD_SHA" "$BUILD_URL" > notes.md
 
           if gh release view latest-build >/dev/null 2>&1; then
             gh api --method PATCH "repos/$GH_REPO/git/refs/tags/latest-build" \
               -f sha="$BUILD_SHA" -F force=true
-            gh release upload latest-build dist/stormworks_aero.zip dist/stormworks_aero_debug.zip --clobber
+            gh release upload latest-build dist/*.dll --clobber
+            # The ZIPs of older builds.
+            for old in stormworks_aero.zip stormworks_aero_debug.zip; do
+              gh release delete-asset latest-build "$old" --yes 2>/dev/null || true
+            done
             gh release edit latest-build --title "Latest development build" \
               --prerelease --latest=false --notes-file notes.md
           else
-            gh release create latest-build dist/stormworks_aero.zip dist/stormworks_aero_debug.zip --target "$BUILD_SHA" \
+            gh release create latest-build dist/*.dll --target "$BUILD_SHA" \
               --title "Latest development build" --prerelease --latest=false \
               --notes-file notes.md
           fi
