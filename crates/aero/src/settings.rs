@@ -32,7 +32,7 @@ mod file {
     pub(crate) static WING_PICK_KEY: Bind = Bind::new("Ctrl");
 
     /// What the mod manager shows: the "All vehicles" settings and every key.
-    fn list() -> [Setting; 14] {
+    fn list() -> [Setting; 15] {
         let labels = [
             ("Plugin flight model", "The plugin's aerodynamics instead of the game's. Water forces unchanged."),
             ("Propeller and rotor model", "Propellers and rotors simulated blade by blade, with propwash."),
@@ -43,11 +43,13 @@ mod file {
             ("Jet engine tweaks", "Jet thrust rises with airspeed (ram air)."),
             ("Aerodynamic effects", "Wingtip vortex trails and condensation over the wings in humid air."),
             ("Condensation in any weather", "Condensation effects at any humidity."),
+            ("Addon and mission vehicles", "Off: vehicles that addons and missions spawn use the game's flight model."),
         ];
         let f = flags();
         let flag = |i: usize| Setting { id: f[i].0, label: labels[i].0, tip: labels[i].1, value: Value::Flag(f[i].1) };
         [
             flag(0),
+            flag(9),
             flag(1),
             flag(2),
             flag(3),
@@ -117,7 +119,7 @@ mod file {
         swml::get(&list(), id)
     }
 
-    fn flags() -> [(&'static str, &'static AtomicBool); 9] {
+    fn flags() -> [(&'static str, &'static AtomicBool); 10] {
         [
             ("flight_model", &crate::flight::ENABLED),
             ("propeller_model", &crate::flight::PROPS),
@@ -128,6 +130,7 @@ mod file {
             ("jet_speed_thrust", &crate::flight::JET_RAM),
             ("aero_effects", &crate::fx::ENABLED),
             ("aero_effects_any_weather", &crate::fx::ANY_WEATHER),
+            ("addon_vehicles", &crate::flight::ADDON_VEHICLES),
         ]
     }
 

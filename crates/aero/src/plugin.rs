@@ -85,7 +85,10 @@ fn bootstrap() {
             Ok(()) => log_line("hooks installed"),
             Err(e) => log_line(&e),
         }
-        unsafe { crate::markhooks::install(b"aero\0", None) };
+        unsafe {
+            crate::markhooks::install(b"aero\0", None);
+            crate::markhooks::tag_player_spawns(crate::marks::with_player_tag);
+        }
     }
 
     {

@@ -554,6 +554,8 @@ struct Craft {
     mist: crate::fxwing::Mist,
     /// The vehicle's own settings (None: the global `ENABLED` / `VRS` / `PROPS` / ...).
     sw: crate::model::Switches,
+    /// A player spawned it, or it carries aero designations: `ADDON_VEHICLES` does not apply.
+    players: bool,
 }
 
 /// Physics object (`body + OFF_BODY_PHYS_OBJ`) -> the plugin flies its vehicle, from the last
@@ -599,6 +601,9 @@ pub(crate) static PROPS: AtomicBool = AtomicBool::new(true);
 pub(crate) static GROUND: AtomicBool = AtomicBool::new(true);
 /// Jet thrust follows speed and altitude as a real engine's (off: thinner air only).
 pub(crate) static JET_RAM: AtomicBool = AtomicBool::new(true);
+/// The plugin flies vehicles that addons and missions spawn (NPC vehicles). Off: only vehicles a
+/// player spawned, or that carry aero designations, unless a vehicle has its own setting.
+pub(crate) static ADDON_VEHICLES: AtomicBool = AtomicBool::new(true);
 
 /// The propeller tick hook is in: the plugin may take over propellers (else the game's stay).
 pub(crate) static PROPS_HOOKED: AtomicBool = AtomicBool::new(false);
@@ -1028,6 +1033,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             trails: crate::fx::Trails::default(),
             mist: crate::fxwing::Mist::default(),
             sw: Default::default(),
+            players: false,
             #[cfg(feature = "logging")]
             touched: 0,
         });
@@ -1037,20 +1043,25 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.read_key = key;
                 let d = crate::marks::designations(&comps, &ptrs);
                 craft.sw = d.as_ref().map(|d| d.sw).unwrap_or_default();
+                let player = crate::marks::spawned_by_player(&ptrs);
+                craft.players = player || d.is_some();
+                let addons = ADDON_VEHICLES.load(Ordering::Relaxed);
                 log_line(&format!(
-                    "flight: vehicle {id}: {} parts, {} bodies; plugin flight model {} ({})",
+                    "flight: vehicle {id}: {} parts, {} bodies, spawned by {}; plugin flight model {} ({})",
                     comps.len(),
                     bodies.len(),
-                    if craft.sw.fly.unwrap_or(enabled) { "ON" } else { "off" },
+                    if player { "a player" } else { "an addon or mission (or before the player tag)" },
+                    if craft.sw.fly.unwrap_or(enabled && (addons || craft.players)) { "ON" } else { "off" },
                     match (craft.sw.fly, d.is_some()) {
                         (Some(_), _) => "its own saved setting",
                         (None, true) => "global setting; it has aero marks but no saved switch",
+                        (None, false) if !player && !addons => "global setting, off for addon and mission vehicles; no aero marks",
                         (None, false) => "global setting; no aero marks",
                     }
                 ));
             }
         }
-        let fly = craft.sw.fly.unwrap_or(enabled);
+        let fly = craft.sw.fly.unwrap_or(enabled && (craft.players || ADDON_VEHICLES.load(Ordering::Relaxed)));
         let props_on = PROPS_HOOKED.load(Ordering::Relaxed) && craft.sw.props.unwrap_or_else(|| PROPS.load(Ordering::Relaxed));
         let jet = craft.sw.jet.unwrap_or_else(|| JET_RAM.load(Ordering::Relaxed));
         for &b in &bodies {

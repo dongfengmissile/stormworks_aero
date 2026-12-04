@@ -1575,6 +1575,7 @@ impl Overlay {
         const FLY_TIP: &str = "Replaces the game's air forces with this plugin's model (wings with their aerofoils and designations, fuselage drag and lift, propellers and rotors blade by blade). Water forces are unchanged. Off: the game's own aerodynamics.";
         const PROPS_TIP: &str = "Propellers and rotors work blade by blade: pitch matters, blades stall, the engine feels the load, and the propwash blows over the wings and tail. Off: the game's own propellers and rotors, with the plugin's wings and fuselage.";
         const VRS_TIP: &str = "Rotors sinking slowly and almost straight down into their own downwash lose lift: the descent speeds up, and more collective makes it worse. Fly out forwards or sideways to recover. Off: rotors stay steady in any descent.";
+        const ADDON_TIP: &str = "Vehicles that addons and missions spawn (NPC vehicles) were built for the game's own flight model. Off: they use it, unless they have designations or their own setting. Vehicles spawned by players keep the plugin's.";
         const GROUND_TIP: &str = "Wings within about a wingspan of the ground or water make less induced drag: the aircraft floats along the runway on landing and lifts off sooner. Off: the same lift and drag at any height.";
         const BLUR_TIP: &str = "Fast propeller and rotor blades are drawn as a faint stippled smear, like a camera or your eye sees them. Off: sharp blades.";
         let hooked = crate::flight::HOOKED.load(Ordering::Relaxed);
@@ -1595,6 +1596,7 @@ impl Overlay {
             let fly_tip = if hooked { FLY_TIP } else { "Unavailable: the game's flight code could not be hooked, see aero.log." };
             let props_tip = if props_hooked { PROPS_TIP } else { "Unavailable: the game's propeller code could not be hooked, see aero.log. The game's own propellers and rotors are in use." };
             saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, &ENABLED, (hooked && host, hooked && vehicle), Some(&mut des.sw.fly));
+            saved |= setting_row(ui, 1, "Addon and mission vehicles", ADDON_TIP, &crate::flight::ADDON_VEHICLES, (fly.0 && host, false), None);
             saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, &PROPS, (props_hooked && fly.0 && host, props_hooked && fly.1 && vehicle), Some(&mut des.sw.props));
             saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, &VRS, (props.0 && host, props.1 && vehicle), Some(&mut des.sw.vrs));
             saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, &GROUND, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));

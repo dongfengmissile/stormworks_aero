@@ -24,6 +24,9 @@ pub struct Mark {
     pub blade_width: Option<f32>,
     /// Blade shape chosen for a propeller/rotor: true propeller, false rotor (None: auto).
     pub airscrew: Option<bool>,
+    /// A player spawned the vehicle (set by the host on each body's first part as it spawns).
+    /// Not a designation: a vehicle with only this still has its wings found automatically.
+    pub player: bool,
     /// Tokens this version does not know (a newer plugin's, or the mechanisms plugin's joint
     /// settings in older files), written back unchanged.
     pub other: Vec<String>,
@@ -42,7 +45,7 @@ impl Mark {
     }
 
     /// Attribute value: space-separated `w`, `s` / `s:<n>`, `r:<role>`, `f:<foil>`, `fd:<foil>`, `ff:<foil>`,
-    /// `fm:on|off`, `vrs:on|off`, `pm:on|off`, `ge:on|off`, `js:on|off`, `bw:<width>`, `sh:prop|rotor`.
+    /// `fm:on|off`, `vrs:on|off`, `pm:on|off`, `ge:on|off`, `js:on|off`, `bw:<width>`, `sh:prop|rotor`, `pl`.
     pub fn encode(&self) -> String {
         let mut t: Vec<String> = Vec::new();
         if self.wing {
@@ -61,6 +64,9 @@ impl Mark {
         t.extend(sw.tokens().into_iter().filter_map(|(k, v)| v.map(|b| format!("{k}:{}", if b { "on" } else { "off" }))));
         t.extend(self.blade_width.map(|w| format!("bw:{w:.2}")));
         t.extend(self.airscrew.map(|a| format!("sh:{}", if a { "prop" } else { "rotor" })));
+        if self.player {
+            t.push("pl".into());
+        }
         t.extend(self.other.iter().cloned());
         t.join(" ")
     }
@@ -72,6 +78,7 @@ impl Mark {
             match tok.split_once(':') {
                 None if tok == "w" => m.wing = true,
                 None if tok == "s" => m.split = Some(1),
+                None if tok == "pl" => m.player = true,
                 Some(("s", v)) => m.split = v.parse().ok().filter(|n| *n > 0),
                 Some(("r", v)) => m.role = Role::parse(v).filter(|r| *r != Role::None),
                 Some(("f", v)) => m.foil = aerofoil_index(v),
@@ -118,6 +125,7 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
             sw: if first { des.sw } else { Switches::default() },
             blade_width: des.widths.get(&c.pos).map(|&w| w as f32),
             airscrew: des.shapes.get(&c.pos).copied(),
+            player: false,
             other: Vec::new(),
         })
         .collect()
@@ -126,7 +134,7 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
 /// Designations from the components' marks; None if no component carries any (an unmarked vehicle).
 /// Defaults: the first component in order that has one (pasted parts come after the vehicle's own).
 pub fn to_designations(comps: &[Comp], marks: &[Mark]) -> Option<Designations> {
-    if marks.iter().all(Mark::is_empty) {
+    if marks.iter().all(|m| Mark { player: false, ..m.clone() }.is_empty()) {
         return None;
     }
     let mut d = Designations::default();
@@ -196,12 +204,23 @@ pub fn designations(comps: &[Comp], ptrs: &[usize]) -> Option<Designations> {
     to_designations(comps, &read(ptrs))
 }
 
+/// A player spawned this vehicle (any part has the tag).
+pub fn spawned_by_player(ptrs: &[usize]) -> bool {
+    read(ptrs).iter().any(|m| m.player)
+}
+
+/// A part's mark text with the player tag added (`markhooks::tag_player_spawns`).
+pub fn with_player_tag(text: &str) -> String {
+    Mark { player: true, ..Mark::decode(text) }.encode()
+}
+
 /// Store designations on a live vehicle's components.
 pub fn store(des: &Designations, comps: &[Comp], ptrs: &[usize]) {
     let marks = from_designations(des, comps);
     let mut t = raw::table();
     for (p, mut m) in ptrs.iter().zip(marks) {
-        // Tokens of a newer plugin version stay.
+        // Tokens of a newer plugin version stay. The player tag does not: it only means something
+        // on a spawned vehicle, and the next spawn by a player sets it again.
         m.other = t.get(p).map(|s| Mark::decode(s).other).unwrap_or_default();
         if m.is_empty() {
             t.remove(p);
@@ -279,5 +298,31 @@ mod tests {
         let m = Mark::decode("w zz:1 r:none q");
         assert_eq!(m, Mark { wing: true, other: vec!["zz:1".into(), "q".into()], ..Default::default() });
         assert_eq!(m.encode(), "w zz:1 q");
+    }
+
+    #[test]
+    fn player_tag_is_not_a_designation() {
+        assert_eq!(with_player_tag(""), "pl");
+        assert_eq!(with_player_tag("w fm:on"), "w fm:on pl");
+        assert_eq!(with_player_tag("w pl"), "w pl");
+        let comps = [comp([0, 0, 0]), comp([1, 0, 0])];
+        let tagged = [Mark::decode("pl"), Mark::default()];
+        // Only the tag: no designations, so the wings are still found automatically.
+        assert_eq!(to_designations(&comps, &tagged), None);
+        let marked = [Mark::decode("w pl"), Mark::default()];
+        assert!(to_designations(&comps, &marked).unwrap().wings.contains(&[0, 0, 0]));
+    }
+
+    #[test]
+    fn workbench_designations_drop_the_player_tag() {
+        let base = 0x7000_0000_2000usize;
+        let comps = [comp([0, 0, 0])];
+        set(base, Some(Mark::decode("pl")), false);
+        assert!(spawned_by_player(&[base]));
+        let d = Designations { wings: [[0, 0, 0]].into(), ..Default::default() };
+        store(&d, &comps, &[base]);
+        assert_eq!(get(base), Some(Mark::decode("w")));
+        assert!(!spawned_by_player(&[base]));
+        set(base, None, false);
     }
 }

@@ -7,6 +7,7 @@ pub mod marks;
 pub mod math;
 pub mod pose;
 pub mod shape;
+pub mod trailer;
 pub mod vehicle;
 pub mod voxel;
 pub mod xml;

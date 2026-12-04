@@ -2,8 +2,10 @@
 //! knowledge/vehicle-model.md "Component XML serialize / clone flows"):
 //! - XML: `aero` attribute on each `<c>` (written in `body_serialize_components`, read when
 //!   `body_create_component_by_class` creates the part right after `component_def_ref_serialize`).
-//! - Binary copies (spawning, the editor's restore): there is no room in the stream, so the marks a
-//!   body had when written are kept by a signature of its parts and put back on an identical body read.
+//! - Binary copies (spawning, the editor's restore): the marks ride after the vehicle's data
+//!   (`trailer`, written and read around `vehicle_serialize_xml`), so they reach a multiplayer host
+//!   with a client's vehicle. Data without them (a game without the plugin wrote it): the marks a body
+//!   had when this game wrote it are kept by a signature of its parts and put back on an identical body read.
 //! - Copy/paste and toolbox parts: `component_clone_state(dst, src)`. Undo: by undo record.
 //! - Every new component starts unmarked (factory / create-by-class): a freed pointer's marks never
 //!   reach the part that reuses it.
@@ -22,6 +24,7 @@ use crate::marks;
 use crate::memory::{read_u32_at, read_usize_at, readable};
 use crate::offsets::*;
 use crate::state::MODULE_BASE;
+use crate::trailer;
 
 const RVA_BODY_SER_XML: usize = 0x4B_AB50;
 const RVA_DEF_REF_SER: usize = 0x4B_B180;
@@ -34,6 +37,13 @@ const RVA_ATTR_FIND: usize = 0x8D_A990;
 const RVA_UNDO_FROM_COMP: usize = 0x46_02E0;
 const RVA_UNDO_COPY: usize = 0x46_00E0;
 const RVA_UNDO_APPLY: usize = 0x80_D520;
+/// `vehicle_serialize_xml(vehicle, ctx, ser, node)`: every binary vehicle read and write (build
+/// 22e792753489, knowledge/vehicle-binary-spawn.md).
+const RVA_VEHICLE_SER: usize = 0x4C_7030;
+/// `host_handle_request_spawn_vehicle_msg`: the host (or single player) builds a vehicle a player
+/// spawned, from the request's binary data; addon and mission spawns never run it (build
+/// 22e792753489, knowledge/vehicle-binary-spawn.md "Player spawns and persistence").
+const RVA_PLAYER_SPAWN: usize = 0x78_4E30;
 
 const P_BODY_SER_XML: [u8; 24] =
     [0x48, 0x89, 0x5C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57, 0x41];
@@ -54,11 +64,20 @@ const P_ATTR_FIND: [u8; 24] =
 // undo_record_from_component and undo_record_copy share these bytes.
 const P_UNDO_RECORD: [u8; 24] =
     [0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC];
+const P_VEHICLE_SER: [u8; 24] =
+    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+const P_PLAYER_SPAWN: [u8; 24] =
+    [0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x08, 0xFF, 0xFF, 0xFF, 0x48, 0x81];
 const P_UNDO_APPLY: [u8; 24] =
     [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
 
 const OFF_SER_MODE: usize = 0x20; // 0 XML, 1 binary
 const OFF_SER_WRITE: usize = 0x24; // 1 write, 0 read
+/// Binary mode: the stream `{+0 ser*, +8 u8* cursor, +0x10 u32 bytes left}`. Bytes that do not fit
+/// are skipped by the game, so `cursor + left` is the end of the data on read and of the buffer on write.
+const OFF_SER_STREAM: usize = 0x10;
+const OFF_STREAM_CURSOR: usize = 0x08;
+const OFF_STREAM_LEFT: usize = 0x10;
 const OFF_DEF_NAME_LEN: usize = 0x290;
 /// This plugin's attribute (NUL-terminated), and an older attribute to read when it is missing,
 /// filtered to this plugin's tokens.
@@ -88,6 +107,10 @@ static O_CLONE_STATE: OnceLock<Fn4> = OnceLock::new();
 static O_UNDO_FROM_COMP: OnceLock<Fn3> = OnceLock::new();
 static O_UNDO_COPY: OnceLock<Fn2> = OnceLock::new();
 static O_UNDO_APPLY: OnceLock<Fn6> = OnceLock::new();
+static O_VEHICLE_SER: OnceLock<Fn4> = OnceLock::new();
+static O_PLAYER_SPAWN: OnceLock<Fn5> = OnceLock::new();
+/// The plugin's mark text with its player tag added (`tag_player_spawns`).
+static PLAYER_TAG: OnceLock<fn(&str) -> String> = OnceLock::new();
 static SER_STRING_FIELD: OnceLock<SerStringField> = OnceLock::new();
 static ATTR_FIND: OnceLock<AttrFind> = OnceLock::new();
 
@@ -98,6 +121,27 @@ thread_local! {
     static XML_NODE: Cell<usize> = const { Cell::new(0) };
     /// Inside an undo apply: (record, parts the factory made).
     static UNDO: RefCell<Option<(usize, Vec<usize>)>> = const { RefCell::new(None) };
+    /// Binary vehicle reads and writes in progress, innermost last.
+    static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    /// Inside `host_handle_request_spawn_vehicle_msg`: the vehicle read now is a player's.
+    static PLAYER_SPAWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// One vehicle's bodies as the game writes or reads them, in stream order.
+#[derive(Default)]
+struct Frame {
+    /// Write: each body's parts' mark text.
+    written: Vec<Vec<String>>,
+    /// Read: each body's new parts (None: the game could not read that body).
+    read: Vec<Option<Vec<usize>>>,
+}
+
+fn in_frame(f: impl FnOnce(&mut Frame)) {
+    FRAMES.with(|s| {
+        if let Some(top) = s.borrow_mut().last_mut() {
+            f(top)
+        }
+    });
 }
 
 /// Marks of bodies written to a binary blob, by part signature (newest last).
@@ -281,28 +325,160 @@ unsafe extern "system" fn body_ser_bin_detour(body: usize, ctx: usize, ser: usiz
     let before = if ptr_ok(body, OFF_BODY_COMPONENTS + 0x14) { crate::editor::body_comp_count(body) as usize } else { 0 };
     let r = o(body, ctx, ser, node, compact);
     let parts = body_parts(body);
-    let mut bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
     if write == 1 {
+        let m = marks::read(&parts);
+        in_frame(|f| f.written.push(m.clone()));
         let Some(sig) = signature(&parts) else {
             return r;
         };
+        let mut bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
         bin.retain(|(s, _)| *s != sig);
-        let m = marks::read(&parts);
         if m.iter().any(|m| !m.is_empty()) {
             if bin.len() >= BINARY_KEEP {
                 bin.pop_front();
             }
             bin.push_back((sig, m));
         }
-    } else if write == 0 && r & 0xFF != 0 && parts.len() > before {
-        let new = &parts[before..];
+    } else if write == 0 {
+        let ok = r & 0xFF != 0;
+        let new = parts.get(before..).unwrap_or_default();
+        in_frame(|f| f.read.push(ok.then(|| new.to_vec())));
+        if !ok || new.is_empty() {
+            return r;
+        }
         let Some(sig) = signature(new) else { return r };
+        let bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, m)) = bin.iter().rev().find(|(s, m)| *s == sig && m.len() == new.len()) {
             new.iter().zip(m).for_each(|(&c, m)| marks::set(c, Some(m.clone()), true));
             note("restored on a binary copy");
         }
     }
     r
+}
+
+/// Around every binary vehicle write and read: the bodies' marks go after the vehicle's data, and
+/// come back from there onto the parts the read made (over what the signature cache gave them).
+unsafe extern "system" fn vehicle_ser_detour(vehicle: usize, ctx: usize, ser: usize, node: usize) -> usize {
+    let Some(o) = O_VEHICLE_SER.get() else { return 0 };
+    let write = ser_write_flag(ser);
+    if write > 1 || !ser_is(ser, 1, write) {
+        return o(vehicle, ctx, ser, node);
+    }
+    FRAMES.with(|s| s.borrow_mut().push(Frame::default()));
+    let r = o(vehicle, ctx, ser, node);
+    let Some(frame) = FRAMES.with(|s| s.borrow_mut().pop()) else { return r };
+    let Some(attr) = ATTR.get().and_then(|(a, _)| std::str::from_utf8(&a[..a.len() - 1]).ok()) else {
+        return r;
+    };
+    if write == 1 && !frame.written.is_empty() {
+        let bytes = trailer::encode(attr, &frame.written);
+        if append(ser, &bytes) {
+            let marked = frame.written.iter().flatten().filter(|m| !m.is_empty()).count();
+            detail(false, || format!("marks: {marked} marked parts written after the vehicle data ({} bodies, {} bytes)", frame.written.len(), bytes.len()));
+        }
+    } else if write == 0 && !frame.read.is_empty() {
+        apply(ser, attr, &frame.read);
+        if let (true, Some(tag)) = (PLAYER_SPAWN.with(Cell::get), PLAYER_TAG.get()) {
+            tag_player(&frame.read, *tag);
+        }
+    }
+    r
+}
+
+/// Tags each body's first part: the XML snapshots the game writes next (and loads the vehicle
+/// from) carry it, and a body that leaves as its own vehicle (a missile) brings it along.
+fn tag_player(read: &[Option<Vec<usize>>], tag: fn(&str) -> String) {
+    let firsts: Vec<usize> = read.iter().flatten().filter_map(|p| p.first().copied()).collect();
+    for &c in &firsts {
+        marks::set(c, Some(tag(&marks::get(c).unwrap_or_default())), true);
+    }
+    note("player spawn tagged");
+    detail(true, || format!("marks: a player spawned a vehicle; {} bodies tagged", firsts.len()));
+}
+
+unsafe extern "system" fn player_spawn_detour(a1: usize, a2: usize, a3: usize, a4: usize, msg: usize) -> usize {
+    let Some(o) = O_PLAYER_SPAWN.get() else { return 0 };
+    let was = PLAYER_SPAWN.with(|p| p.replace(true));
+    let r = o(a1, a2, a3, a4, msg);
+    PLAYER_SPAWN.with(|p| p.set(was));
+    r
+}
+
+/// Marks every vehicle a player spawns with `tag` (the plugin's own token), so the plugin can
+/// tell them from addon and mission vehicles. Needs `install` first (the tag is added as the
+/// vehicle's data is read, and kept like any mark).
+/// # Safety
+/// Hooks the game; call once at bootstrap, after `install`.
+pub unsafe fn tag_player_spawns(tag: fn(&str) -> String) {
+    if O_VEHICLE_SER.get().is_none() {
+        log_line("player spawns not tagged: the vehicle data hook is not installed");
+        return;
+    }
+    let _ = PLAYER_TAG.set(tag);
+    let base = MODULE_BASE.load(Ordering::SeqCst);
+    match hook(base, "host_handle_request_spawn_vehicle_msg", RVA_PLAYER_SPAWN, &P_PLAYER_SPAWN, player_spawn_detour as *mut c_void) {
+        Ok(x) => {
+            let _ = O_PLAYER_SPAWN.set(std::mem::transmute::<*mut c_void, Fn5>(x));
+            enable(base, &[RVA_PLAYER_SPAWN]);
+            log_line("player spawn hook installed (vehicles players spawn are tagged)");
+        }
+        Err(e) => log_line(&format!("{e}; vehicles players spawn are not tagged")),
+    }
+}
+
+/// (stream, cursor, bytes left) of a binary `ser`.
+unsafe fn stream(ser: usize) -> Option<(usize, usize, usize)> {
+    let s = read_usize_at(ser + OFF_SER_STREAM);
+    ptr_ok(s, OFF_STREAM_LEFT + 4).then(|| (s, read_usize_at(s + OFF_STREAM_CURSOR), read_u32_at(s + OFF_STREAM_LEFT) as usize))
+}
+
+/// The first few trailer writes, and reads, in full for the log.
+fn detail(read: bool, msg: impl FnOnce() -> String) {
+    static N: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+    if N[read as usize].fetch_add(1, Ordering::Relaxed) < 12 {
+        log_line(&msg());
+    }
+}
+
+/// Writes `bytes` at the stream's cursor, as the game's own fields are.
+unsafe fn append(ser: usize, bytes: &[u8]) -> bool {
+    let Some((s, cur, left)) = stream(ser) else { return false };
+    if left < bytes.len() || !readable(cur, bytes.len()) {
+        note("no room for the marks after the vehicle data");
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), cur as *mut u8, bytes.len());
+    *((s + OFF_STREAM_CURSOR) as *mut usize) = cur + bytes.len();
+    *((s + OFF_STREAM_LEFT) as *mut u32) = (left - bytes.len()) as u32;
+    note("written after the vehicle data");
+    true
+}
+
+unsafe fn apply(ser: usize, attr: &str, read: &[Option<Vec<usize>>]) {
+    let Some((_, cur, left)) = stream(ser) else { return };
+    let data = read_usize_at(ser);
+    let end = cur.wrapping_add(left);
+    if data == 0 || end <= data || end - data > 0x1000_0000 || !readable(data, end - data) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        once(&WARNED, || format!("marks: vehicle data bounds look wrong (data {data:#x}, end {end:#x}); marks after it not read"));
+        return;
+    }
+    let Some(bodies) = trailer::find(std::slice::from_raw_parts(data as *const u8, end - data), attr) else {
+        note("vehicle data read without marks after it");
+        return;
+    };
+    let (mut matched, mut marked) = (0, 0);
+    for (i, parts) in read.iter().enumerate() {
+        if let (Some(p), Some(m)) = (parts, bodies.get(i)) {
+            if p.len() == m.len() {
+                p.iter().zip(m).for_each(|(&c, t)| marks::set(c, Some(t.clone()), true));
+                matched += 1;
+                marked += m.iter().filter(|t| !t.is_empty()).count();
+            }
+        }
+    }
+    note("read from after the vehicle data");
+    detail(true, || format!("marks: {marked} marked parts read from after the vehicle data ({matched} of {} bodies match, {} in the data)", read.len(), bodies.len()));
 }
 
 unsafe extern "system" fn factory_detour(def: usize, placement: usize, uid: usize) -> usize {
@@ -428,6 +604,15 @@ pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&st
     enable(base, &core.map(|c| c.1));
     HOOKED.store(true, Ordering::Relaxed);
     log_line("mark hooks installed (designations stored in vehicle files)");
+
+    match hook(base, "vehicle_serialize_xml", RVA_VEHICLE_SER, &P_VEHICLE_SER, vehicle_ser_detour as *mut c_void) {
+        Ok(x) => {
+            let _ = O_VEHICLE_SER.set(std::mem::transmute::<*mut c_void, Fn4>(x));
+            enable(base, &[RVA_VEHICLE_SER]);
+            log_line("vehicle data hook installed (designations travel with a spawned vehicle)");
+        }
+        Err(e) => log_line(&format!("{e}; a multiplayer host does not get a client's designations")),
+    }
 
     let undo: [(&str, usize, &[u8], *mut c_void); 3] = [
         ("undo_record_from_component", RVA_UNDO_FROM_COMP, &P_UNDO_RECORD, undo_from_comp_detour as *mut c_void),
