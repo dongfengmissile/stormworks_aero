@@ -34,16 +34,16 @@ mod file {
     /// What the mod manager shows: the "All vehicles" settings and every key.
     fn list() -> [Setting; 15] {
         let labels = [
-            ("Plugin flight model", "The plugin's aerodynamics instead of the game's. Water forces unchanged."),
-            ("Propeller and rotor model", "Propellers and rotors simulated blade by blade, with propwash."),
-            ("Vortex ring state", "Rotors descending into their own downwash lose lift."),
-            ("Ground effect", "Less induced drag near the ground or water."),
-            ("Rotor blur", "Fast blades drawn as a motion smear."),
-            ("Jet exhaust smoke", "Exhaust smoke from jet engines."),
-            ("Jet engine tweaks", "Jet thrust rises with airspeed (ram air)."),
-            ("Aerodynamic effects", "Wingtip vortex trails and condensation over the wings in humid air."),
-            ("Condensation in any weather", "Condensation effects at any humidity."),
-            ("Addon and mission vehicles", "Off: vehicles that addons and missions spawn use the game's flight model."),
+            ("Plugin flight model", "Use custom aerodynamics instead of stock air physics. Water physics are unchanged."),
+            ("Propeller and rotor model", "Simulate propellers and rotors with blade-element theory and propwash."),
+            ("Vortex ring state", "Rotors lose lift when descending into their own downwash."),
+            ("Ground effect", "Reduce induced drag near the ground or water."),
+            ("Rotor blur", "Render motion blur on fast-spinning blades."),
+            ("Jet exhaust smoke", "Enable exhaust smoke on jet engines."),
+            ("Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect)."),
+            ("Aerodynamic effects", "Enable wingtip vortices and wing condensation in humid air."),
+            ("Condensation in any weather", "Show condensation effects regardless of humidity."),
+            ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
         ];
         let f = flags();
         let flag = |i: usize| Setting { id: f[i].0, label: labels[i].0, tip: labels[i].1, value: Value::Flag(f[i].1) };
@@ -61,26 +61,26 @@ mod file {
             Setting {
                 id: "analysis_window",
                 label: "Analysis window",
-                tip: "Workbench analysis: sweeps, stability, voxel view.",
+                tip: "Open the workbench analysis window (sweeps, stability, voxel view).",
                 value: Value::Key(&ANALYSIS_KEY),
             },
             Setting {
                 id: "vehicle_list",
                 label: "Vehicle list (in flight)",
-                tip: "Simulated vehicles, nearest first, with a Watch camera.",
+                tip: "Show simulated vehicles sorted by distance, with camera tracking.",
                 value: Value::Key(&VEHICLES_KEY),
             },
             Setting {
                 id: "flight_data",
                 label: "Flight data (in flight)",
-                tip: "Airspeed, AoA, forces, CG / CoL markers, stalled blocks.",
+                tip: "Show live airspeed, AoA, forces, CG/CoL markers, and stall indicators.",
                 value: Value::Key(&FLIGHT_DATA_KEY),
             },
             Setting { id: "undo_designation", label: "Undo (analysis window)", tip: "Undo the last designation change.", value: Value::Key(&UNDO_KEY) },
             Setting {
                 id: "wing_pick",
-                label: "Pick a wing (workbench click)",
-                tip: "Hold and click a block to select its wing.",
+                label: "Select wing (workbench click)",
+                tip: "Hold and click a block to select its wing group.",
                 value: Value::Hold(&WING_PICK_KEY),
             },
         ]

@@ -229,7 +229,7 @@ pub(crate) fn contents(ui: &Ui, lanes: &[Lane], s: &mut State) -> Vec<Act> {
     if s.rows().is_empty() {
         return acts;
     }
-    mech_chips(ui, &mechs, s.stop.as_ref().map_or("can't move further", |x| x.1.as_str()));
+    mech_chips(ui, &mechs, s.stop.as_ref().map_or("travel limit reached", |x| x.1.as_str()));
     timeline(ui, lanes, s, &mut acts);
     inspector(ui, lanes, s, &mut acts);
     if ui.is_window_focused_with_flags(imgui::WindowFocusedFlags::ROOT_AND_CHILD_WINDOWS) && !ui.io().want_text_input {
@@ -283,7 +283,7 @@ fn mech_chips(ui: &Ui, mechs: &[Mech], why: &str) {
     for (k, &Mech { name, dof, driven, stuck, .. }) in mechs.iter().enumerate() {
         let motions = |n: usize| if n == 1 { "motion" } else { "motions" };
         let (col, detail) = if dof == 0 {
-            (BAD, "can't move".to_string())
+            (BAD, "locked".to_string())
         } else if stuck {
             (BAD, why.to_string())
         } else if driven > dof {
@@ -312,7 +312,7 @@ fn mech_chips(ui: &Ui, mechs: &[Mech], why: &str) {
         dl.add_text([p[0] + pad + 14.0, ty], INK, name);
         dl.add_text([p[0] + pad + 14.0 + wn + 10.0, ty], col, &detail);
         if hov {
-            hover_tip(ui, format!("This mechanism can move {dof} {} (degrees of freedom). Each needs one joint driven by the sequence.", if dof == 1 { "way" } else { "ways" }));
+            hover_tip(ui, format!("Degrees of freedom: {dof}. Drive one joint per degree of freedom in the sequence."));
         }
     }
     ui.dummy([0.0, 2.0]);
@@ -357,7 +357,7 @@ fn header(ui: &Ui, s: &mut State, acts: &mut Vec<Act>) {
         s.rename = s.seqs[s.cur].0.clone();
     }
     if ui.is_item_hovered() {
-        hover_tip(ui, "A new, empty sequence.");
+        hover_tip(ui, "Create a new sequence.");
     }
     ui.same_line();
     if ui.button("Rename") {
@@ -372,7 +372,7 @@ fn header(ui: &Ui, s: &mut State, acts: &mut Vec<Act>) {
         s.select(s.seqs.len() - 1);
     }
     if ui.is_item_hovered() {
-        hover_tip(ui, "A copy to try changes on.");
+        hover_tip(ui, "Duplicate the current sequence.");
     }
     let w = ui.calc_text_size("Delete")[0] + 2.0 * ui.clone_style().frame_padding[0];
     ui.same_line_with_pos(ui.window_content_region_max()[0] - w);
@@ -464,21 +464,21 @@ fn glyph_button(ui: &Ui, id: &str, g: Glyph, tip: &str) -> bool {
 /// Play controls, the time, and the joint picker on the right.
 fn transport(ui: &Ui, lanes: &[Lane], s: &mut State, acts: &mut Vec<Act>) {
     let end = s.end();
-    if glyph_button(ui, "##start", Glyph::ToStart, "To the start") {
+    if glyph_button(ui, "##start", Glyph::ToStart, "Jump to start") {
         (s.t, s.playing) = (0.0, false);
     }
     ui.same_line_with_spacing(0.0, 3.0);
     let paused_back = !(s.playing && s.back);
-    if glyph_button(ui, "##back", if paused_back { Glyph::Back } else { Glyph::Pause }, "Play backwards (Space plays or pauses)") {
+    if glyph_button(ui, "##back", if paused_back { Glyph::Back } else { Glyph::Pause }, "Play in reverse (Space to play/pause)") {
         play(s, true);
     }
     ui.same_line_with_spacing(0.0, 3.0);
     let paused = !(s.playing && !s.back);
-    if glyph_button(ui, "##play", if paused { Glyph::Play } else { Glyph::Pause }, "Play (Space plays or pauses)") {
+    if glyph_button(ui, "##play", if paused { Glyph::Play } else { Glyph::Pause }, "Play (Space to play/pause)") {
         play(s, false);
     }
     ui.same_line_with_spacing(0.0, 3.0);
-    if glyph_button(ui, "##end", Glyph::ToEnd, "To the end") {
+    if glyph_button(ui, "##end", Glyph::ToEnd, "Jump to end") {
         (s.t, s.playing) = (end, false);
     }
     ui.same_line_with_spacing(0.0, 12.0);
@@ -489,7 +489,7 @@ fn transport(ui: &Ui, lanes: &[Lane], s: &mut State, acts: &mut Vec<Act>) {
         (s.no_collide, s.stop) = (!collide, None);
     }
     if ui.is_item_hovered() {
-        hover_tip(ui, "Stop where a part hits another. Untick to let parts pass through.");
+        hover_tip(ui, "Stop playback on part collision. Uncheck to ignore collisions.");
     }
     ui.same_line_with_spacing(0.0, 16.0);
     let mut t = s.t as f32;
@@ -504,7 +504,7 @@ fn transport(ui: &Ui, lanes: &[Lane], s: &mut State, acts: &mut Vec<Act>) {
     let w = 220.0;
     ui.same_line_with_pos(ui.window_content_region_max()[0] - w);
     ui.set_next_item_width(w);
-    if let Some(_c) = ui.begin_combo("##add", "Add a joint") {
+    if let Some(_c) = ui.begin_combo("##add", "Add joint") {
         if ui.is_window_appearing() {
             ui.set_keyboard_focus_here();
         }

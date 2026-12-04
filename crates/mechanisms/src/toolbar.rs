@@ -34,7 +34,7 @@ pub(crate) fn mech_active() -> bool {
 pub(crate) static LABEL_ICONS: Mutex<Vec<(&'static str, u32, [f32; 4])>> = Mutex::new(Vec::new());
 
 unsafe fn append(f: &Fns, toolbar: usize, shelf: usize, ctx: usize) {
-    let desc = "Check the joints: which are locked, and how far each sub-grid moves before it hits something. Hover a part for its joint.";
+    let desc = "Inspect joints for locks and collision limits across sub-grid travel. Hover a part to see its joint status.";
     MECH_BUTTON.store(add_tool_toggle(f, toolbar, shelf, ctx, "mechanics", MECH_ID, "Mechanisms", desc), Ordering::SeqCst);
 }
 
@@ -70,10 +70,10 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
         let icons = ["warning", "action_tick", "padlock"].into_iter().filter_map(|n| Some((n, atlas_of(f, ctx, n)?.1, icon_uv(&game, n)?))).collect();
         *LABEL_ICONS.lock().unwrap_or_else(|p| p.into_inner()) = icons;
         let actions = [
-            ("cube_wrench", "Check", "Sweep every free joint through its travel and find what each sub-grid hits first. Results then follow every change while the mode is on.", ID_CHECK, false),
-            ("warning", "Labels", "Show each joint's result beside it. Point at a label, or at a part the joint moves, for the details.", ID_LABELS, true),
-            ("padlock", "Fixed", "Choose what stays put: click a part, and its sub-grid holds still while the joints move the rest about it. Shift-click to fix more than one, or to free one again. Fixed sub-grids show blue.", ID_FIXED, true),
-            ("playlist", "Sequence", "Open the sequence timeline: move joints one after another (a door opens, then the gear comes down) and play it.", ID_SEQ, true),
+            ("cube_wrench", "Check", "Sweep all free joints through their travel to find collisions. Updates automatically while this mode is active.", ID_CHECK, false),
+            ("warning", "Labels", "Show status icons on joints. Hover an icon or moving part for details.", ID_LABELS, true),
+            ("padlock", "Fixed", "Set which sub-grids remain stationary during joint movement. Click a part to fix its sub-grid, or Shift+Click to toggle additional sub-grids. Fixed sub-grids are highlighted in blue.", ID_FIXED, true),
+            ("playlist", "Sequence", "Open the sequence timeline to animate multiple joints in order.", ID_SEQ, true),
         ];
         let (shelf, btns) = build_shelf(f, iface, ctx, 0.0, &[], 0, 0, &actions);
         LABELS_BTN.store(btns.get(1).copied().unwrap_or(0), Ordering::SeqCst);

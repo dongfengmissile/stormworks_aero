@@ -327,12 +327,12 @@ impl Overlay {
                     Some(id) => {
                         ui.text_colored(WARN, format!("Watching vehicle {id}"));
                         ui.same_line_with_spacing(0.0, 12.0);
-                        if ui.small_button("Back to me") {
+                        if ui.small_button("Return to player") {
                             crate::watch::set(None);
                         }
                         ui.text_colored(DIM, "Close this list (F8) to orbit with the mouse.");
                     }
-                    None if can_watch => ui.text_colored(DIM, "Watch a vehicle to move the camera to it. One that is not loaded takes a second to appear."),
+                    None if can_watch => ui.text_colored(DIM, "Select Watch to move the camera to a vehicle. Unloaded vehicles take a moment to appear."),
                     None => ui.text_colored(WARN, "Watch camera unavailable (see aero.log)"),
                 }
                 if fixed > 0 {
@@ -676,7 +676,7 @@ impl Overlay {
                 if m.panels.is_empty() {
                     ui.text_colored(WARN, "No wings marked");
                     if ui.is_item_hovered() {
-                        hover_tip(ui, "Mark wing blocks on the Wings tab. Without wings, the reference area and length come from the fuselage.");
+                        hover_tip(ui, "Mark wing blocks using the Aero Wings toolbar tool. Without marked wings, reference area and length use the fuselage.");
                     }
                 }
                 if !m.grid.missing.is_empty() {
@@ -789,7 +789,7 @@ impl Overlay {
         let Some(s) = &self.stab else {
             ui.text_colored(DIM, "Not calculated");
             if ui.is_item_hovered() {
-                hover_tip(ui, "Trims for level flight (lift = weight) at this speed, then perturbs each state.");
+                hover_tip(ui, "Computes level-flight trim (lift = weight) at this condition, then evaluates stability derivatives.");
             }
             return;
         };
@@ -812,7 +812,7 @@ impl Overlay {
             }
         }
         if !s.trim_note.is_empty() {
-            ui.text_colored(WARN, "Can't trim: not enough lift at this speed. Shown at the closest AoA.");
+            ui.text_colored(WARN, "Cannot trim for level flight at this speed. Showing closest AoA.");
         }
         heading(ui, "Longitudinal");
         deriv_table(
@@ -952,13 +952,13 @@ impl Overlay {
             kv(ui, "Max section", &format!("{:.3} m²", b.max_area));
             kv(ui, "Wave drag area", &format!("{:.3} m²", b.sonic_drag_area));
             if ui.is_item_hovered() {
-                hover_tip(ui, "Drag area from shock waves at Mach 1. A smooth cross-section curve with little curvature keeps it low.");
+                hover_tip(ui, "Transonic wave drag area at Mach 1. A smooth cross-sectional area distribution keeps this low.");
             }
             kv(ui, "Critical Mach", &format!("{:.3}", b.critical_mach));
             if 0.75 * b.sonic_drag_area >= b.max_area && b.max_area > 0.0 {
                 ui.text_colored(WARN, "High wave drag");
                 if ui.is_item_hovered() {
-                    hover_tip(ui, "Wave drag is high for this cross-section: smooth the area curve.");
+                    hover_tip(ui, "High wave drag for this cross-section. Smooth the area distribution to reduce it.");
                 }
             }
             heading(ui, "Curves");
@@ -1441,7 +1441,7 @@ impl Overlay {
     /// colour), what each gives at its best pitch on the right.
     fn tab_props(&mut self, ui: &Ui, m: &Arc<Model>) {
         if !self.des.sw.props.unwrap_or_else(|| crate::flight::PROPS.load(Ordering::Relaxed)) {
-            ui.text_colored(WARN, "This vehicle flies with the game's own propellers and rotors (Settings): these figures do not apply.");
+            ui.text_colored(WARN, "This vehicle uses stock propeller/rotor physics (see Settings), so these figures do not apply.");
         }
         let n = m.props.len();
         if self.prop_rps.len() != n {
@@ -1479,14 +1479,14 @@ impl Overlay {
                     self.designations_changed();
                 }
                 if ui.is_item_hovered() {
-                    hover_tip(ui, "Blade shape. Propeller: cambered blades with a helical twist, rigid, for aeroplanes. Rotor: symmetric blades with a gentle twist that flap, for helicopters. Auto picks propeller for parts with a single pitch input or \"propeller\" in the name. Saved on the part.");
+                    hover_tip(ui, "Blade profile. Propeller uses cambered, twisted rigid blades for aircraft. Rotor uses symmetric, flapping blades for helicopters. Auto selects Propeller for parts with a single pitch input or \"propeller\" in the name. Saved on the part.");
                 }
                 field(ui, "Shaft speed");
                 ui.input_float(format!("##rps{k}"), &mut self.prop_rps[k]).display_format("%.1f RPS").build();
                 let rps = self.prop_rps[k] as f64;
                 let ratio = u.def.rotation_speed;
                 if ui.is_item_hovered() {
-                    hover_tip(ui, format!("Shaft RPS, as the game's sensors read it. This part turns its blades {ratio}x the shaft: {:.1} rev/s.", rps * ratio));
+                    hover_tip(ui, format!("Shaft RPS as read by sensors. Blade speed is {ratio}x shaft speed ({:.1} RPS).", rps * ratio));
                 }
                 // Tip Mach from the spin alone (static, sea level), red where propellers start losing
                 // thrust to compressibility (NACA TR 684: mild below tip Mach 0.8).
@@ -1496,7 +1496,7 @@ impl Overlay {
                 kv_col(ui, "Tip Mach", &format!("{tip:.2}"), (tip > rise).then_some(BAD));
                 if ui.is_item_hovered() {
                     hover_tip(ui, format!(
-                        "Blade tip speed from the spin alone, standing still at sea level. Past Mach {rise:.2} the tips hit the drag rise of the speed of sound: they take much more power for little more thrust, and it gets worse as the plane speeds up. Turn the shaft slower or use shorter blades."
+                        "Static sea-level blade tip Mach from rotation alone. Above Mach {rise:.2}, compressibility drag rises sharply and reduces efficiency, worsening with airspeed. Reduce shaft RPS or blade length."
                     ));
                 }
                 kv(ui, "Blades", &format!("{blades} x {:.2} m", geom.radius));
@@ -1543,7 +1543,7 @@ impl Overlay {
                         let offset = if setting != 0.0 { format!(" with blade_pitch {setting:+.0}") } else { String::new() };
                         let range = if out { "\nOutside the input's -1 to 1 range with this blade_pitch setting." } else { "" };
                         hover_tip(ui, format!(
-                            "The {input}{offset} that gives the most static thrust (standing still, sea level). More than this stalls the blades: no more thrust, for much more power.{range}"
+                            "The {input}{offset} for maximum static thrust at sea level. Higher pitch stalls the blades, increasing power draw without adding thrust.{range}"
                         ));
                     }
                 }
@@ -1555,7 +1555,7 @@ impl Overlay {
         let curves: Vec<(usize, &Vec<f64>)> =
             self.prop_curves.iter().enumerate().filter(|(k, _)| m.props[*k].airscrew).filter_map(|(k, c)| Some((k, &c.as_ref()?.2))).collect();
         if curves.is_empty() {
-            ui.text_colored(DIM, "Only parts shaped as a propeller have this curve. A rotor's thrust\ndepends on how the helicopter flies, not on airspeed alone.");
+            ui.text_colored(DIM, "Only propeller-shaped parts have a thrust curve.\nRotor thrust depends on flight state, not airspeed alone.");
             return;
         }
         // Up to just past the speed where the last propeller stops pushing.
@@ -1565,19 +1565,19 @@ impl Overlay {
         let names: Vec<String> = curves.iter().map(|(k, _)| format!("{} kN", m.comps[m.props[*k].comp].def)).collect();
         let series: Vec<(&str, [f32; 4], Vec<f64>)> = curves.iter().zip(&names).map(|((k, c), name)| (name.as_str(), color(*k), c[..len].to_vec())).collect();
         let avail = ui.content_region_avail();
-        plot(ui, "prop_curve", [avail[0], (avail[1] - 4.0).max(180.0)], &x, &series, series.len(), "Airspeed (km/h), sea level, at the best pitch and the shaft speed");
+        plot(ui, "prop_curve", [avail[0], (avail[1] - 4.0).max(180.0)], &x, &series, series.len(), "Airspeed (km/h) at sea level, best static pitch, and set shaft RPS");
     }
 
     /// Settings for all vehicles (kept in aero.xml), and the workbench vehicle's own (stored on its
     /// parts like the marks). A setting that needs another sits under it, and greys out with it.
     fn tab_settings(&mut self, ui: &Ui) {
         use crate::flight::{ENABLED, GROUND, PROPS, VRS};
-        const FLY_TIP: &str = "Replaces the game's air forces with this plugin's model (wings with their aerofoils and designations, fuselage drag and lift, propellers and rotors blade by blade). Water forces are unchanged. Off: the game's own aerodynamics.";
-        const PROPS_TIP: &str = "Propellers and rotors work blade by blade: pitch matters, blades stall, the engine feels the load, and the propwash blows over the wings and tail. Off: the game's own propellers and rotors, with the plugin's wings and fuselage.";
-        const VRS_TIP: &str = "Rotors sinking slowly and almost straight down into their own downwash lose lift: the descent speeds up, and more collective makes it worse. Fly out forwards or sideways to recover. Off: rotors stay steady in any descent.";
-        const ADDON_TIP: &str = "Vehicles that addons and missions spawn (NPC vehicles) were built for the game's own flight model. Off: they use it, unless they have designations or their own setting. Vehicles spawned by players keep the plugin's.";
-        const GROUND_TIP: &str = "Wings within about a wingspan of the ground or water make less induced drag: the aircraft floats along the runway on landing and lifts off sooner. Off: the same lift and drag at any height.";
-        const BLUR_TIP: &str = "Fast propeller and rotor blades are drawn as a faint stippled smear, like a camera or your eye sees them. Off: sharp blades.";
+        const FLY_TIP: &str = "Replace stock aerodynamics with the custom flight model (wings, aerofoils, fuselage lift/drag, and propellers/rotors). Water physics are unchanged.";
+        const PROPS_TIP: &str = "Simulate propellers and rotors with blade-element theory, including blade pitch, stall, engine load, and propwash over wings and tails. When off, stock propellers are used with custom wing and fuselage physics.";
+        const VRS_TIP: &str = "Simulate vortex ring state when a rotor descends into its own downwash, causing lift loss that worsens with collective. Recover by moving forward or sideways.";
+        const ADDON_TIP: &str = "Apply the custom flight model to addon and mission (NPC) vehicles. When off, NPC vehicles use stock aerodynamics unless they have wing marks or a per-vehicle override.";
+        const GROUND_TIP: &str = "Reduce induced drag when wings are within roughly one wingspan of the ground or water.";
+        const BLUR_TIP: &str = "Draw motion blur on fast-spinning propeller and rotor blades.";
         let hooked = crate::flight::HOOKED.load(Ordering::Relaxed);
         let props_hooked = crate::flight::PROPS_HOOKED.load(Ordering::Relaxed);
         let vehicle = self.snapshot.is_some() && editor::editor_active();
@@ -1593,22 +1593,22 @@ impl Overlay {
         heading(ui, "Flight");
         if let Some(_t) = table(ui, "##flight", &SETTING_COLS) {
             headers(ui, &SETTING_COLS, 3);
-            let fly_tip = if hooked { FLY_TIP } else { "Unavailable: the game's flight code could not be hooked, see aero.log." };
-            let props_tip = if props_hooked { PROPS_TIP } else { "Unavailable: the game's propeller code could not be hooked, see aero.log. The game's own propellers and rotors are in use." };
+            let fly_tip = if hooked { FLY_TIP } else { "Unavailable: flight hooks failed to install (see aero.log)." };
+            let props_tip = if props_hooked { PROPS_TIP } else { "Unavailable: propeller hooks failed to install (see aero.log). Using stock propellers." };
             saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, &ENABLED, (hooked && host, hooked && vehicle), Some(&mut des.sw.fly));
             saved |= setting_row(ui, 1, "Addon and mission vehicles", ADDON_TIP, &crate::flight::ADDON_VEHICLES, (fly.0 && host, false), None);
             saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, &PROPS, (props_hooked && fly.0 && host, props_hooked && fly.1 && vehicle), Some(&mut des.sw.props));
             saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, &VRS, (props.0 && host, props.1 && vehicle), Some(&mut des.sw.vrs));
             saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, &GROUND, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
-            saved |= setting_row(ui, 1, "Jet engine tweaks", "A jet engine gets more air rammed into the faster it flies, so it makes more thrust. Off: thrust depends on altitude only.", &crate::flight::JET_RAM, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
+            saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", &crate::flight::JET_RAM, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
         }
         ui.dummy([0.0, 6.0]);
         heading(ui, "Display");
         if let Some(_t) = table(ui, "##display", &SETTING_COLS) {
             saved |= setting_row(ui, 0, "Rotor blur", BLUR_TIP, &crate::blur::ENABLED, (true, false), None);
-            saved |= setting_row(ui, 0, "Jet exhaust smoke", "Off: jet engines make no exhaust smoke", &crate::hooks::JET_SMOKE, (true, false), None);
-            saved |= setting_row(ui, 0, "Aerodynamic effects", "Condensation in humid air: trails from the wingtips when the wings pull hard, and mist over the wings when the air over them speeds up enough (hard pulls, or near the speed of sound)", &crate::fx::ENABLED, (true, false), None);
-            saved |= setting_row(ui, 1, "Condensation in any weather", "Humidity will be set to the maximum for condensation effects. Off: game's humidity level is used, use the humidity sensor to see it or adjust the fog/rain setting in custom settings.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
+            saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::hooks::JET_SMOKE, (true, false), None);
+            saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails and wing condensation in humid air during high-G pulls or transonic flight.", &crate::fx::ENABLED, (true, false), None);
+            saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
         }
 
         if saved {

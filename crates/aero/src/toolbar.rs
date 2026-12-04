@@ -239,22 +239,22 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
     NEW_BTN.store(0, Ordering::SeqCst);
     let own = register_icons(f, ctx);
     let tools = [
-        (if own { "aero_wingblocks" } else { "blocks" }, "Wing blocks", "Mark the blocks that form wings."),
-        ("vehicle_control", "Control role", "Click a control surface or a hinged sub-grid to give it the role picked on the next shelf."),
+        (if own { "aero_wingblocks" } else { "blocks" }, "Wing Blocks", "Mark blocks as wing surfaces."),
+        ("vehicle_control", "Control Role", "Click a control surface or hinged sub-grid to assign the selected control role."),
         (
             if own { "aero_foil" } else { "mechanics" },
             "Aerofoil",
-            "Click a wing to give it the aerofoil picked on the next shelf.",
+            "Click a wing to assign the selected aerofoil.",
         ),
     ];
     let wing_items = [
-        ("paint_mode", "Mark blocks", "Click or drag over blocks to add them to the selected wing. Start on a block of it to unmark. Select a wing first: New wing starts one, Ctrl + click a wing selects it."),
-        ("paint_fill", "Fill body", "Click a block to mark every block of its body as wing, however thick. Click a marked block to unmark them."),
-        ("component", "Merge wings", "Click a wing, then the wing that should join it."),
+        ("paint_mode", "Mark Blocks", "Click or drag over blocks to add them to the selected wing, or start on a marked block to unmark. Use New Wing or Ctrl+Click a wing to select one first."),
+        ("paint_fill", "Fill Body", "Click a block to mark its entire sub-grid as a wing. Click a marked block to unmark the sub-grid."),
+        ("component", "Merge Wings", "Click a wing, then click another wing to merge them."),
     ];
     let wing_actions = [
-        (if own { "aero_split" } else { "new" }, "New wing", "Start a separate wing and select it: Mark blocks adds to it. Off: no wing selected.", ID_NEW_WING, true),
-        (if own { "aero_detect" } else { "mechanics" }, "Detect wings", "Mark the vehicle's thin slabs as wings and give its control surfaces a role.", ID_DETECT, false),
+        (if own { "aero_split" } else { "new" }, "New Wing", "Create and select a separate wing group for Mark Blocks.", ID_NEW_WING, true),
+        (if own { "aero_detect" } else { "mechanics" }, "Detect Wings", "Automatically detect thin wing structures and assign control surface roles.", ID_DETECT, false),
     ];
     let icons =
         if own { ["aero_role_none", "aero_pitch", "aero_roll", "aero_yaw", "aero_flap"] } else { ["action_cross", "arrows", "rotate", "orbit", "resize"] };
@@ -264,11 +264,11 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
             (
                 format!("Role: {}", r.name()),
                 match r {
-                    Role::None => "Plain wing: not a control surface.".to_string(),
-                    Role::Pitch => "Elevator / stabilator: pitch.".to_string(),
-                    Role::Roll => "Aileron: roll.".to_string(),
-                    Role::Yaw => "Rudder: yaw.".to_string(),
-                    Role::Flap => "Flap: lift and drag when lowered.".to_string(),
+                    Role::None => "Fixed wing (no control input).".to_string(),
+                    Role::Pitch => "Pitch control surface (elevator / stabilator).".to_string(),
+                    Role::Roll => "Roll control surface (aileron).".to_string(),
+                    Role::Yaw => "Yaw control surface (rudder).".to_string(),
+                    Role::Flap => "Flap (increases lift and drag when deployed).".to_string(),
                 },
             )
         })
@@ -278,18 +278,18 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
         foil_range(cat).map(|i| (if own { FOIL_ICONS[i] } else { "mechanics" }, AEROFOILS[i].name, AEROFOILS[i].note)).collect()
     };
     let cats = [
-        (if own { "aero_foil" } else { "mechanics" }, "Lifting surfaces", "Wings, tails and control surfaces built from blocks."),
+        (if own { "aero_foil" } else { "mechanics" }, "Lifting Surfaces", "Aerofoils for wings, tails, and control surfaces."),
         (
             if own { "aero_missile" } else { "mechanics" },
-            "Missile fins",
-            "Fins on rockets and missile parts, shaped from the part's mesh.",
+            "Missile Fins",
+            "Aerofoils for rocket and missile fins.",
         ),
     ];
     let pick = |cat: usize| FOIL[cat].load(Ordering::Relaxed).saturating_sub(foil_range(cat).start);
     let tool_actions = [
-        ("undo", "Undo", "Undo the last wing / role / aerofoil change.", ID_UNDO, false),
+        ("undo", "Undo", "Undo the last wing, role, or aerofoil change.", ID_UNDO, false),
         ("redo", "Redo", "Redo the last undone change.", ID_REDO, false),
-        ("action_cross", "Reset", "Remove every wing block, control role, aerofoil and separate wing from this vehicle.", ID_RESET, false),
+        ("action_cross", "Reset", "Clear all wing marks, control roles, and aerofoils on this vehicle.", ID_RESET, false),
     ];
     let (tools_shelf, b) = build_shelf(f, iface, ctx, 0.0, &tools, ID_TOOL, TOOL.load(Ordering::Relaxed), &tool_actions);
     UNDO_BTN.store(b.first().copied().unwrap_or(0), Ordering::SeqCst);
@@ -307,7 +307,7 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
 }
 
 unsafe fn append(f: &Fns, toolbar: usize, shelf: usize, ctx: usize) {
-    BUTTON.store(add_tool_toggle(f, toolbar, shelf, ctx, ICON, MY_ID, "Aero wings", "Paint wings by role or aerofoil and designate them by clicking the vehicle."), Ordering::SeqCst);
+    BUTTON.store(add_tool_toggle(f, toolbar, shelf, ctx, ICON, MY_ID, "Aero Wings", "Mark wings, assign control roles, and pick aerofoils directly on the vehicle."), Ordering::SeqCst);
 }
 
 unsafe fn event(editor: usize, i: i32) {
@@ -365,7 +365,7 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
         sh.1 = build_shelves(f, iface, editor + OFF_UI_CTX);
         sh.0 = toolbar;
         // The game's own confirm screen (as Clear vehicle's), with our text and button ids.
-        let (mut title, mut body) = (gstr(f, "RESET WINGS"), gstr(f, "Are you sure you want to remove every wing block, control role and aerofoil from this vehicle?"));
+        let (mut title, mut body) = (gstr(f, "RESET WINGS"), gstr(f, "Clear all wing marks, control roles, and aerofoils from this vehicle?"));
         let dlg = (f.op_new)(0xE8);
         if dlg >= PTR_MIN {
             (f.dialog_ctor)(dlg, &mut title, &mut body, 1, 1, ID_RESET_YES, ID_RESET_NO);

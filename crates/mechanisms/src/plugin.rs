@@ -28,8 +28,8 @@ fn settings() -> [Setting; 4] {
     [
         Setting {
             id: "mech_modifier",
-            label: "Fix several sub-grids (mechanisms click)",
-            tip: "Hold and click to fix more than one sub-grid.",
+            label: "Fix multiple sub-grids (Mechanisms)",
+            tip: "Hold and click to toggle additional fixed sub-grids.",
             value: Value::Hold(&MECH_KEY),
         },
         Setting { id: "sequence_play", label: "Play sequence (sequence window)", tip: "Play the sequence.", value: Value::Key(&PLAY_KEY) },

@@ -332,11 +332,11 @@ pub(crate) fn draw_fix_hint(ui: &imgui::Ui) {
     let ndc = [(mouse[0] / size[0] * 2.0 - 1.0) as f64, (mouse[1] / size[1] * 2.0 - 1.0) as f64];
     let Some((body, _)) = fix_target(&b, ndc) else { return };
     let text = if group(&b.report, body).len() < 2 {
-        "No joints: stays put"
+        "No joints (stationary)"
     } else if b.report.fixed.get(body) == Some(&true) {
-        "Fixed: stays put\nShift-click to free it"
+        "Fixed sub-grid\nShift+Click to unfix"
     } else {
-        "Click: hold this still instead\nShift-click: hold it still as well"
+        "Click to fix only this sub-grid\nShift+Click to add to fixed sub-grids"
     };
     let (pad, at) = (5.0, [mouse[0] + 18.0, mouse[1] + 18.0]);
     let t = ui.calc_text_size(text);
@@ -528,7 +528,7 @@ fn follow(b: &Built, s: &mut Seq) -> Vec<f64> {
             let at = t0 + (t1 - t0) * f;
             let why = match s.settler.hit {
                 Some((a, k)) => format!("{} hits {}", b.names[a as usize], b.names[k as usize]),
-                None => "can't move further".to_string(),
+                None => "travel limit reached".to_string(),
             };
             (s.shown_t, s.held) = (at, Some((at, (t1 - t0).signum())));
             s.ui.stuck = s.settler.stuck.clone();
