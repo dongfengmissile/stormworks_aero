@@ -352,3 +352,22 @@ pub const CHUNK_DRAW_PROLOGUE: [u8; 32] = [
 pub const RVA_NET_IS_MULTIPLAYER: usize = 0x00ce_f64e;
 pub const RVA_NET_IS_AUTHORITATIVE: usize = 0x00ce_f64f;
 pub const OFF_BODY_NET_STAMP: usize = 0x218; // u32 tick of the last replicated pose (clients)
+/// `netclient_apply_sync_vehicle_physics(container, u32 vehicle id, blob, _, _, u32 tick)`: a net
+/// client applies one vehicle's replicated poses and velocities (event 0x2F; build 22e792753489,
+/// knowledge/multiplayer.md "Replicated velocity hook").
+pub const RVA_NET_APPLY_SYNC_PHYSICS: usize = 0x54_A300;
+pub const NET_APPLY_SYNC_PHYSICS_PROLOGUE: [u8; 24] =
+    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+/// Vehicle container (`rcx` of the sync above): its record ring, as at `scene + OFF_SCENE_VEHICLES`.
+pub const OFF_CONTAINER_RECORDS: usize = 0x320;
+/// Physics object: the replicated velocity (f32x3, world m/s) and spin (f32x3, world rad/s),
+/// right after the sync applied them (the next step overwrites them).
+pub const OFF_OBJ_NET_LIN_VEL: usize = 0x98;
+pub const OFF_OBJ_NET_ANG_VEL: usize = 0xA4;
+/// `net_client_connect(net, u64 host SteamID64)`: a client starts joining a host; stores the id at
+/// `net + OFF_NET_HOST_STEAM_ID` (build 22e792753489, knowledge/multiplayer.md "Steam networking").
+pub const RVA_NET_CLIENT_CONNECT: usize = 0x23_EF50;
+pub const NET_CLIENT_CONNECT_PROLOGUE: [u8; 22] =
+    [0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x48, 0x89, 0x91, 0x68, 0x01, 0x00, 0x00];
+/// The net object (`app_data + 0x280`, lives as long as the game): the host's SteamID64 while a client.
+pub const OFF_NET_HOST_STEAM_ID: usize = 0x168;

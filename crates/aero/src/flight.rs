@@ -605,6 +605,125 @@ pub(crate) static JET_RAM: AtomicBool = AtomicBool::new(true);
 /// player spawned, or that carry aero designations, unless a vehicle has its own setting.
 pub(crate) static ADDON_VEHICLES: AtomicBool = AtomicBool::new(true);
 
+/// Flight settings a host sends its clients: flight model, addon vehicles, propellers, vortex ring
+/// state, ground effect, jet tweaks (indices below).
+const HOST_SETTINGS: usize = 6;
+pub(crate) const S_FLY: usize = 0;
+pub(crate) const S_ADDONS: usize = 1;
+pub(crate) const S_PROPS: usize = 2;
+pub(crate) const S_VRS: usize = 3;
+pub(crate) const S_GROUND: usize = 4;
+pub(crate) const S_JET: usize = 5;
+/// Multiplayer client: the host's flight settings, as it last sent them.
+static HOST: [AtomicBool; HOST_SETTINGS] = [const { AtomicBool::new(false) }; HOST_SETTINGS];
+static HOST_KNOWN: AtomicBool = AtomicBool::new(false);
+
+fn own_setting(i: usize) -> &'static AtomicBool {
+    [&ENABLED, &ADDON_VEHICLES, &PROPS, &VRS, &GROUND, &JET_RAM][i]
+}
+
+/// This game's own flight settings as a host sends them: `0`/`1` per setting.
+fn host_state() -> Vec<u8> {
+    (0..HOST_SETTINGS).map(|i| if own_setting(i).load(Ordering::Relaxed) { b'1' } else { b'0' }).collect()
+}
+
+/// The host's settings from its message; a newer host may send more, the known ones come first.
+fn parse_host_state(s: &[u8]) -> Option<[bool; HOST_SETTINGS]> {
+    (s.len() >= HOST_SETTINGS && s.iter().all(|&b| b == b'0' || b == b'1')).then(|| std::array::from_fn(|i| s[i] == b'1'))
+}
+
+/// The flight setting in force: on a multiplayer client the host's (once it sent them; a host
+/// without the plugin sends none), else this game's own.
+pub(crate) fn setting(i: usize) -> &'static AtomicBool {
+    if HOST_KNOWN.load(Ordering::Relaxed) && net_client() {
+        &HOST[i]
+    } else {
+        own_setting(i)
+    }
+}
+
+fn on(i: usize) -> bool {
+    setting(i).load(Ordering::Relaxed)
+}
+
+/// Client: the host's settings arrived.
+fn note_host_settings(h: [bool; HOST_SETTINGS]) {
+    let changed = !HOST_KNOWN.swap(true, Ordering::Relaxed) | HOST.iter().zip(h).fold(false, |c, (a, v)| c | (a.swap(v, Ordering::Relaxed) != v));
+    if changed {
+        let names = ["flight model", "addon and mission vehicles", "propellers", "vortex ring state", "ground effect", "jet tweaks"];
+        let list: Vec<String> = names.iter().zip(h).map(|(n, v)| format!("{n} {}", if v { "on" } else { "off" })).collect();
+        log_line(&format!("flight: the host's settings: {}", list.join(", ")));
+    }
+}
+
+/// The plugin's own Steam channel ("SWAE"; the game uses 0..=7 and 15).
+const SYNC_CHANNEL: i32 = 0x5357_4145;
+
+struct HostLink {
+    sync: stormworks_core::hostsync::HostSync,
+    role: stormworks_core::hostsync::Role,
+    hellos: u32,
+}
+
+static LINK: Mutex<HostLink> = Mutex::new(HostLink { sync: stormworks_core::hostsync::HostSync::new(), role: stormworks_core::hostsync::Role::Off, hellos: 0 });
+static LINK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps a multiplayer client's flight settings equal to the host's, over the plugin's own Steam
+/// channel: a host sends them to each client with the plugin when it joins and whenever they
+/// change. Call from the game's frame and tick hooks; runs at most every 50 ms.
+pub(crate) fn poll_host_link() {
+    use stormworks_core::hostsync::Role;
+    let now = crate::editor::now_ms();
+    let last = LINK_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 50 || LINK_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let Ok(mut link) = LINK.try_lock() else { return };
+    let role = stormworks_core::steamnet::role();
+    // Single player and menus: Steam networking is left alone.
+    if role == Role::Off && link.role == Role::Off {
+        return;
+    }
+    if link.role != role {
+        HOST_KNOWN.store(false, Ordering::Relaxed);
+        link.hellos = 0;
+        log_line(&match role {
+            Role::Off => "host link: off (left the session)".to_string(),
+            Role::Host => "host link: hosting; flight settings go to clients that have the plugin".to_string(),
+            Role::Client(h) => format!("host link: client of {h}; asking the host for its flight settings"),
+        });
+        link.role = role;
+    }
+    let state = host_state();
+    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state);
+    for c in &p.new_clients {
+        log_line(&format!("host link: client {c} has the plugin; flight settings sent"));
+    }
+    if p.broadcast > 0 {
+        log_line(&format!("host link: flight settings changed, sent to {} clients", p.broadcast));
+    }
+    if p.hello {
+        link.hellos += 1;
+        if link.hellos == 1 || link.hellos == 30 {
+            log_line(&format!(
+                "host link: hello {} sent to the host{}",
+                link.hellos,
+                if HOST_KNOWN.load(Ordering::Relaxed) { "" } else if link.hellos == 30 { "; no answer yet (the host lacks this plugin version?), own settings in use" } else { "" }
+            ));
+        }
+    }
+    if let Some(s) = p.state {
+        match parse_host_state(&s) {
+            Some(h) => note_host_settings(h),
+            None => log_line(&format!("host link: unreadable flight settings from the host: {:?}", String::from_utf8_lossy(&s))),
+        }
+    }
+    #[cfg(feature = "logging")]
+    if p.ignored > 0 {
+        log_line(&format!("host link: {} messages ignored (not from the host, or another version)", p.ignored));
+    }
+}
+
 /// The propeller tick hook is in: the plugin may take over propellers (else the game's stay).
 pub(crate) static PROPS_HOOKED: AtomicBool = AtomicBool::new(false);
 /// Vortex ring state on (F7 Settings tab; a vehicle may override it): rotors sinking into their own wake lose lift.
@@ -689,6 +808,81 @@ struct State {
     lib: Option<Arc<Mutex<Library>>>,
     /// Net client, per body: the last replicated pose (tick stamp, CoM, axes) and the motion between the last two.
     net: HashMap<usize, (u32, V3, [V3; 3], V3, V3)>,
+}
+
+/// Net client, per physics object: the host's velocity and spin (world m/s, rad/s) as last sent,
+/// and when they came (`editor::now_ms`).
+static NET_MOTION: LazyLock<Mutex<HashMap<usize, (u64, V3, V3)>>> = LazyLock::new(Default::default);
+/// Net client, for the log: body ticks with the host's velocities, and with the pose estimate.
+static NET_MOTION_USED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The host's velocities are used this long after they came (the pose they belong to is held
+/// until the next update); a vehicle updated more rarely falls back to the pose estimate.
+const NET_MOTION_MS: u64 = 2000;
+
+/// Net client, before `netclient_apply_sync_vehicle_physics` applies vehicle `id`: its bodies and
+/// their pose stamps (`note_net_motion` tells by them which bodies the update reached).
+pub(crate) unsafe fn net_bodies(container: usize, id: u32) -> Vec<(usize, u32)> {
+    let _cache = RegionCacheScope::new();
+    let Some(records) = ring(container + OFF_CONTAINER_RECORDS, 1 << 16) else { return Vec::new() };
+    let Some(rec) = records.into_iter().find(|&r| ptr_ok(r, 0x18) && read_u32_at(r + 4) == id && read_u32_at(r + 0x10) == 5) else {
+        return Vec::new();
+    };
+    let bodies = vehicle_bodies(read_usize_at(rec + 8)).unwrap_or_default();
+    bodies.into_iter().filter(|&b| ptr_ok(b, OFF_BODY_PHYS_OBJ + 8)).map(|b| (b, read_u32_at(b + OFF_BODY_NET_STAMP))).collect()
+}
+
+/// Net client, right after the update: keep each updated body's velocity and spin. The update
+/// writes them into the physics object, where the next step overwrites them. A body whose stamp
+/// moved was updated; if no stamp moved (stamps kept elsewhere), every body is taken.
+pub(crate) unsafe fn note_net_motion(id: u32, tick: u32, before: &[(usize, u32)]) {
+    let _cache = RegionCacheScope::new();
+    let moved = before.iter().any(|&(b, s0)| read_u32_at(b + OFF_BODY_NET_STAMP) != s0);
+    let now = crate::editor::now_ms();
+    let mut kept = 0;
+    let mut sample = None;
+    {
+        let mut m = NET_MOTION.lock().unwrap_or_else(|p| p.into_inner());
+        if m.len() > 8192 {
+            m.retain(|_, e| now.saturating_sub(e.0) < NET_MOTION_MS);
+        }
+        for &(b, s0) in before {
+            let s1 = read_u32_at(b + OFF_BODY_NET_STAMP);
+            let obj = read_usize_at(b + OFF_BODY_PHYS_OBJ);
+            if (moved && s1 == s0) || !ptr_ok(obj, OFF_OBJ_NET_ANG_VEL + 16) {
+                continue;
+            }
+            let (v, w) = (v3_f32(obj + OFF_OBJ_NET_LIN_VEL), v3_f32(obj + OFF_OBJ_NET_ANG_VEL));
+            if [v, w].iter().all(|a| a.x.is_finite() && a.y.is_finite() && a.z.is_finite()) {
+                m.insert(obj, (now, v, w));
+                kept += 1;
+                sample.get_or_insert((s0, s1, v));
+            }
+        }
+    }
+    #[cfg(feature = "logging")]
+    {
+        // The first few updates in full, then a count every 10 s: what the hook sees in game.
+        static N: AtomicU64 = AtomicU64::new(0);
+        static TOTALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 6 {
+            log_line(&format!(
+                "net motion: vehicle {id} tick {tick}: {} bodies, stamps moved {moved}, {kept} kept; first {:?}",
+                before.len(),
+                sample.map(|(s0, s1, v)| format!("stamp {s0} -> {s1}, {:.1} m/s", v.len()))
+            ));
+        }
+        for (t, v) in TOTALS.iter().zip([1, before.is_empty() as u64, kept as u64]) {
+            t.fetch_add(v, Ordering::Relaxed);
+        }
+        if now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) > 10_000 {
+            LAST_MS.store(now, Ordering::Relaxed);
+            let [calls, missing, bodies] = [0, 1, 2].map(|i| TOTALS[i].swap(0, Ordering::Relaxed));
+            log_line(&format!("net motion: {calls} vehicle updates, {missing} not found, {bodies} body velocities kept"));
+        }
+    }
+    #[cfg(not(feature = "logging"))]
+    let _ = (id, tick, sample, kept);
 }
 
 /// This game is a multiplayer client: the host flies the vehicles, bodies here only follow its poses.
@@ -944,11 +1138,10 @@ impl Drop for Done {
 
 /// After the game synced physics state, before it computes this tick's vehicle forces.
 pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
-    let enabled = ENABLED.load(Ordering::Relaxed);
     let step = STEP.fetch_add(1, Ordering::Relaxed) + 1;
     prop_loads().retain(|_, l| l.step + 30 >= step);
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    air_constants(&mut st, enabled && !AIR_PER_BODY.load(Ordering::Relaxed));
+    air_constants(&mut st, ENABLED.load(Ordering::Relaxed) && !AIR_PER_BODY.load(Ordering::Relaxed));
     let mut flown: HashMap<usize, (bool, bool, bool)> = HashMap::new();
     #[cfg(feature = "logging")]
     let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|p| p.into_inner()));
@@ -985,6 +1178,13 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let want_debug = DEBUG_WANTED.load(Ordering::Relaxed);
     // Effects only while the simulation draws, for vehicles near its camera.
     let fx_eye = if crate::fx::ENABLED.load(Ordering::Relaxed) { main_viewproj().and_then(|vp| crate::math::camera_eye(&vp)) } else { None };
+    #[cfg(feature = "logging")]
+    {
+        static HAD_EYE: AtomicBool = AtomicBool::new(false);
+        if HAD_EYE.swap(fx_eye.is_some(), Ordering::Relaxed) != fx_eye.is_some() {
+            log_line(&format!("effects: camera {} (effects {})", if fx_eye.is_some() { "found" } else { "lost" }, if crate::fx::ENABLED.load(Ordering::Relaxed) { "on" } else { "off" }));
+        }
+    }
     let mut fx_out: Vec<crate::fx::Snapshot> = Vec::new();
     let focus = if want_debug { debug_focus() } else { None };
     // The game's forces of the last step (applied after our previous tick, before the step).
@@ -1045,7 +1245,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.sw = d.as_ref().map(|d| d.sw).unwrap_or_default();
                 let player = crate::marks::spawned_by_player(&ptrs);
                 craft.players = player || d.is_some();
-                let addons = ADDON_VEHICLES.load(Ordering::Relaxed);
+                let (enabled, addons) = (on(S_FLY), on(S_ADDONS));
                 log_line(&format!(
                     "flight: vehicle {id}: {} parts, {} bodies, spawned by {}; plugin flight model {} ({})",
                     comps.len(),
@@ -1061,9 +1261,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 ));
             }
         }
-        let fly = craft.sw.fly.unwrap_or(enabled && (craft.players || ADDON_VEHICLES.load(Ordering::Relaxed)));
-        let props_on = PROPS_HOOKED.load(Ordering::Relaxed) && craft.sw.props.unwrap_or_else(|| PROPS.load(Ordering::Relaxed));
-        let jet = craft.sw.jet.unwrap_or_else(|| JET_RAM.load(Ordering::Relaxed));
+        let fly = craft.sw.fly.unwrap_or(on(S_FLY) && (craft.players || on(S_ADDONS)));
+        let props_on = PROPS_HOOKED.load(Ordering::Relaxed) && craft.sw.props.unwrap_or_else(|| on(S_PROPS));
+        let jet = craft.sw.jet.unwrap_or_else(|| on(S_JET));
         for &b in &bodies {
             if ptr_ok(b + OFF_BODY_PHYS_OBJ, 8) {
                 flown.insert(read_usize_at(b + OFF_BODY_PHYS_OBJ), (fly, fly && props_on, jet));
@@ -1108,8 +1308,11 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         // Live state of every body; a body that is not simulated keeps its index but no forces.
         let mut live: Vec<Option<(LiveBody, usize, f64)>> = bodies.iter().map(|&b| live_body(b, client)).collect();
         if client {
-            // The host's poses arrive every few ticks and Bullet's velocity is zero between them: the motion
-            // is the change between the last two poses, held until the next one.
+            // The host's poses arrive every few ticks and Bullet's velocity is zero between them: the
+            // velocity and spin the host sent with the pose this body holds (`note_net_motion`), else
+            // the change between the last two poses, held until the next one.
+            let motion = NET_MOTION.lock().unwrap_or_else(|p| p.into_inner());
+            let now_ms = crate::editor::now_ms();
             for (&b, l) in bodies.iter().zip(&mut live) {
                 let Some((lb, _, _)) = l else { continue };
                 let stamp = read_u32_at(b + OFF_BODY_NET_STAMP);
@@ -1124,6 +1327,14 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     (e.0, e.1, e.2) = (stamp, lb.com, lb.rot);
                 }
                 (lb.vel, lb.omega) = (e.3, e.4);
+                let sent = ptr_ok(b, OFF_BODY_PHYS_OBJ + 8)
+                    .then(|| motion.get(&read_usize_at(b + OFF_BODY_PHYS_OBJ)))
+                    .flatten()
+                    .filter(|m| now_ms.saturating_sub(m.0) < NET_MOTION_MS);
+                NET_MOTION_USED[sent.is_none() as usize].fetch_add(1, Ordering::Relaxed);
+                if let Some(&(_, v, w)) = sent {
+                    (lb.vel, lb.omega) = (v, w);
+                }
             }
         }
         let Some((mb, _, _)) = live.get(main).copied().flatten() else {
@@ -1180,7 +1391,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         let fmax = 60.0 * 9.81 * total_mass.max(1.0);
         let rbs: HashSet<usize> = live.iter().flatten().map(|l| l.1).collect();
         let jet_fill = fill_jets(&rbs, apply_force);
-        let (ground, wing_height) = if craft.sw.ground.unwrap_or_else(|| GROUND.load(Ordering::Relaxed)) {
+        let (ground, wing_height) = if craft.sw.ground.unwrap_or_else(|| on(S_GROUND)) {
             ground_factors(physics_scene, scene, &model, &lbs, main, &bodies)
         } else {
             (Vec::new(), None)
@@ -1203,7 +1414,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         let n_aero = forces.len();
         // Propellers and rotors: blade-element forces at each one's live speed and pitch.
         let step = STEP.load(Ordering::Relaxed);
-        let vrs = craft.sw.vrs.unwrap_or_else(|| VRS.load(Ordering::Relaxed));
+        let vrs = craft.sw.vrs.unwrap_or_else(|| on(S_VRS));
         let mut prop_out: Vec<(usize, crate::model::PropOut, f64)> = Vec::new();
         if !props_on {
             // Switched off: hand thrust and shaft load back to the game this tick, not when the entries age out.
@@ -1297,12 +1508,24 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             for c in &mut clouds {
                 c.body = bodies.get(c.body).copied().unwrap_or(0);
             }
-            // Every 5 s while a tip condenses: the weather and how big the trails are.
+            // Every 5 s while a tip condenses: the weather and how big the trails are. Logging
+            // builds, every 15 s for a vehicle in flight that does not: why not (host vs client).
             static FX_LOG_MS: AtomicU64 = AtomicU64::new(0);
             let ms = crate::editor::now_ms();
             let condensing = vortices.iter().any(|v| crate::fx::condensed_radius(v.gamma, v.core, v.rho, v.dp_sat) > 0.0);
-            if (condensing || !clouds.is_empty()) && ms.saturating_sub(FX_LOG_MS.load(Ordering::Relaxed)) > 5000 {
+            let busy = condensing || !clouds.is_empty();
+            let status = cfg!(feature = "logging") && vcom.len() > 30.0;
+            if (busy || status) && ms.saturating_sub(FX_LOG_MS.load(Ordering::Relaxed)) > if busy { 5000 } else { 15000 } {
                 FX_LOG_MS.store(ms, Ordering::Relaxed);
+                let g = forces[..n_aero].iter().fold(V3::ZERO, |a, f| a + f.force).len() / (total_mass.max(1.0) * 9.81);
+                let [sent, guessed] = [0, 1].map(|i| NET_MOTION_USED[i].swap(0, Ordering::Relaxed));
+                log_line(&format!(
+                    "effects ({}): vehicle {id}: aero load {g:.1} g, {:.0} m/s, condensing {busy}, condensation in any weather {}{}",
+                    if client { "client" } else { "host" },
+                    vcom.len(),
+                    crate::fx::ANY_WEATHER.load(Ordering::Relaxed),
+                    if client { format!("; body ticks with the host's velocities {sent}, estimated from poses {guessed}") } else { String::new() }
+                ));
                 let tips: Vec<String> = vortices
                     .iter()
                     .map(|v| format!("G{:.0} core {:.2} R {:.2}", v.gamma, v.core, crate::fx::condensed_radius(v.gamma, v.core, v.rho, v.dp_sat)))

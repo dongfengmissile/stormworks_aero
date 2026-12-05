@@ -33,6 +33,7 @@ unsafe extern "system" fn post_step_sync_detour(physics_scene: usize) {
         original(physics_scene);
     }
     let _ = std::panic::catch_unwind(|| crate::flight::on_post_step_sync(physics_scene));
+    let _ = std::panic::catch_unwind(crate::flight::poll_host_link);
 }
 
 type SetDamping = unsafe extern "system" fn(usize, usize, f32, f32);
@@ -72,6 +73,27 @@ unsafe extern "system" fn air_node_detour(ctx: usize, a2: usize, a3: usize, a4: 
 use crate::hook::install;
 
 /// Per-body switch for the game's hull air forces; without it the air constants are zeroed for all.
+type NetSync = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize);
+static ORIGINAL_NET_SYNC: OnceLock<NetSync> = OnceLock::new();
+
+/// Net client: a vehicle's poses and velocities from the host were just applied; keep the
+/// velocities (`flight::note_net_motion`). Never runs on a host.
+unsafe extern "system" fn net_sync_detour(container: usize, id: usize, blob: usize, a4: usize, a5: usize, tick: usize) {
+    let Some(original) = ORIGINAL_NET_SYNC.get() else { return };
+    let before = std::panic::catch_unwind(|| crate::flight::net_bodies(container, id as u32)).unwrap_or_default();
+    original(container, id, blob, a4, a5, tick);
+    let _ = std::panic::catch_unwind(|| crate::flight::note_net_motion(id as u32, tick as u32, &before));
+}
+
+unsafe fn install_net_motion_hook() {
+    stormworks_core::steamnet::install();
+    let at = MODULE_BASE.load(Ordering::SeqCst) + RVA_NET_APPLY_SYNC_PHYSICS;
+    match install("netclient_apply_sync_vehicle_physics", at, &NET_APPLY_SYNC_PHYSICS_PROLOGUE, net_sync_detour as *mut c_void, &ORIGINAL_NET_SYNC) {
+        Ok(()) => log_line("client motion hook installed (a multiplayer client uses the host's velocities)"),
+        Err(e) => log_line(&format!("{e}: a multiplayer client estimates velocities from the host's poses")),
+    }
+}
+
 unsafe fn install_air_node_hook() {
     let at = MODULE_BASE.load(Ordering::SeqCst) + RVA_AIR_NODE_FORCES;
     match install("fluid_air_node_forces", at, &AIR_NODE_FORCES_PROLOGUE, air_node_detour as *mut c_void, &ORIGINAL_AIR_NODE) {
@@ -98,6 +120,7 @@ unsafe extern "system" fn sim_render_detour(g: usize, a2: usize, a3: usize, a4: 
     crate::paint::main_view(false);
     crate::drawcap::end();
     crate::flight::note_sim_frame();
+    let _ = std::panic::catch_unwind(crate::flight::poll_host_link);
     r
 }
 
@@ -265,7 +288,7 @@ unsafe fn install_paint_hook() {
         log_line("stall paint disabled by request (aero_disable_paint)");
         return;
     }
-    let _ = crate::paint::FLIGHT_SHOWN.set(|| crate::flight::DEBUG_WANTED.load(Ordering::Relaxed) && crate::flight::ENABLED.load(Ordering::Relaxed));
+    let _ = crate::paint::FLIGHT_SHOWN.set(|| crate::flight::DEBUG_WANTED.load(Ordering::Relaxed) && crate::flight::setting(crate::flight::S_FLY).load(Ordering::Relaxed));
     crate::paint::install();
 }
 
@@ -526,6 +549,7 @@ pub(crate) unsafe fn install_flight_hooks() -> Result<(), String> {
     MinHook::enable_hook(damping as *mut c_void).map_err(|e| format!("enable damping hook: {e:?}"))?;
     MinHook::enable_hook(sync as *mut c_void).map_err(|e| format!("enable post-step hook: {e:?}"))?;
     install_air_node_hook();
+    install_net_motion_hook();
     install_thrust_hooks();
     install_prop_hook();
     // Ground effect: the game's raycast and water height (called, not hooked).

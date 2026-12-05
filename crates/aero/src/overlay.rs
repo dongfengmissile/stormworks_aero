@@ -285,7 +285,7 @@ impl Overlay {
             imgui::WindowFlags::NO_INPUTS | imgui::WindowFlags::NO_FOCUS_ON_APPEARING | imgui::WindowFlags::ALWAYS_AUTO_RESIZE | imgui::WindowFlags::NO_NAV;
         ui.window("Flight data##flight").position([12.0, 120.0], Condition::FirstUseEver).bg_alpha(0.75).flags(flags).build(|| {
             if data.is_empty() {
-                if crate::flight::ENABLED.load(Ordering::Relaxed) {
+                if crate::flight::setting(crate::flight::S_FLY).load(Ordering::Relaxed) {
                     ui.text_colored(DIM, "No vehicle in flight");
                 } else {
                     ui.text_colored(WARN, "Plugin flight model is off (F7, Settings)");
@@ -340,7 +340,7 @@ impl Overlay {
                 }
                 ui.dummy([0.0, 4.0]);
                 if rows.is_empty() {
-                    ui.text_colored(DIM, if crate::flight::ENABLED.load(Ordering::Relaxed) { "No vehicles spawned" } else { "Plugin flight model is off (F7, Settings)" });
+                    ui.text_colored(DIM, if crate::flight::setting(crate::flight::S_FLY).load(Ordering::Relaxed) { "No vehicles spawned" } else { "Plugin flight model is off (F7, Settings)" });
                     return;
                 }
                 let cols = [("Vehicle", 1.5), ("Distance", 1.0), ("Speed", 1.0), ("Altitude", 1.0), ("Mass", 0.9), ("Parts", 0.7), ("", 0.9)];
@@ -1440,7 +1440,7 @@ impl Overlay {
     /// Propellers and rotors: what the player sets on the left (one group per part, keyed by its
     /// colour), what each gives at its best pitch on the right.
     fn tab_props(&mut self, ui: &Ui, m: &Arc<Model>) {
-        if !self.des.sw.props.unwrap_or_else(|| crate::flight::PROPS.load(Ordering::Relaxed)) {
+        if !self.des.sw.props.unwrap_or_else(|| crate::flight::setting(crate::flight::S_PROPS).load(Ordering::Relaxed)) {
             ui.text_colored(WARN, "This vehicle uses stock propeller/rotor physics (see Settings), so these figures do not apply.");
         }
         let n = m.props.len();
@@ -1584,9 +1584,11 @@ impl Overlay {
         // In multiplayer only the host's plugin moves the vehicles: a client's boxes change nothing.
         let host = !crate::flight::net_client();
         let on = |f: &AtomicBool| f.load(Ordering::Relaxed);
+        // On a multiplayer client the rows show the host's settings (they arrive with its vehicles).
+        use crate::flight::{setting, S_ADDONS, S_FLY, S_GROUND, S_JET, S_PROPS, S_VRS};
         // What is in force for all vehicles, and for this one: a setting under one that is off does nothing.
-        let fly = (hooked && on(&ENABLED), hooked && self.des.sw.fly.unwrap_or(on(&ENABLED)));
-        let props = (props_hooked && fly.0 && on(&PROPS), props_hooked && fly.1 && self.des.sw.props.unwrap_or(on(&PROPS)));
+        let fly = (hooked && on(setting(S_FLY)), hooked && self.des.sw.fly.unwrap_or(on(setting(S_FLY))));
+        let props = (props_hooked && fly.0 && on(setting(S_PROPS)), props_hooked && fly.1 && self.des.sw.props.unwrap_or(on(setting(S_PROPS))));
         let mut des = self.des.clone();
         let mut saved = false;
 
@@ -1595,12 +1597,12 @@ impl Overlay {
             headers(ui, &SETTING_COLS, 3);
             let fly_tip = if hooked { FLY_TIP } else { "Unavailable: flight hooks failed to install (see aero.log)." };
             let props_tip = if props_hooked { PROPS_TIP } else { "Unavailable: propeller hooks failed to install (see aero.log). Using stock propellers." };
-            saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, &ENABLED, (hooked && host, hooked && vehicle), Some(&mut des.sw.fly));
-            saved |= setting_row(ui, 1, "Addon and mission vehicles", ADDON_TIP, &crate::flight::ADDON_VEHICLES, (fly.0 && host, false), None);
-            saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, &PROPS, (props_hooked && fly.0 && host, props_hooked && fly.1 && vehicle), Some(&mut des.sw.props));
-            saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, &VRS, (props.0 && host, props.1 && vehicle), Some(&mut des.sw.vrs));
-            saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, &GROUND, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
-            saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", &crate::flight::JET_RAM, (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
+            saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, setting(S_FLY), (hooked && host, hooked && vehicle), Some(&mut des.sw.fly));
+            saved |= setting_row(ui, 1, "Addon and mission vehicles", ADDON_TIP, setting(S_ADDONS), (fly.0 && host, false), None);
+            saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, setting(S_PROPS), (props_hooked && fly.0 && host, props_hooked && fly.1 && vehicle), Some(&mut des.sw.props));
+            saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, setting(S_VRS), (props.0 && host, props.1 && vehicle), Some(&mut des.sw.vrs));
+            saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
+            saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
         }
         ui.dummy([0.0, 6.0]);
         heading(ui, "Display");

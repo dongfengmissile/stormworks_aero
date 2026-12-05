@@ -3,8 +3,11 @@
 //! vehicle's bodies"). Four times a second, while a loop joint moves or a contact pushes, writes
 //! the loop joints' positions and every contact between the vehicle's bodies to
 //! `UserData/logs/mechanisms_contacts.log`.
+//!
+//! Opt-in (`<Mods>/mechanisms_contact_log` file or `MECH_CONTACT_LOG=1`): with many vehicles in
+//! the world it costs frame rate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -43,6 +46,7 @@ struct Contact {
 
 struct Vehicle {
     key: u64,
+    /// Empty for a vehicle without loop joints (kept so it is not read again every tick).
     bodies: Vec<usize>,
     joints: Vec<Joint>,
     /// Per manifold this window.
@@ -148,6 +152,8 @@ unsafe fn voxel(body: usize, p: usize) -> [f64; 3] {
 pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let mut l = LOG.lock().unwrap_or_else(|p| p.into_inner());
     let l = &mut *l;
+    // Physics idle on the update thread: nothing is freed during this pass.
+    let _cache = crate::memory::RegionCacheScope::new();
     let scene = physics_scene.wrapping_sub(OFF_SCENE_PHYSICS);
     if l.scene != scene {
         l.vehicles.clear(); // a world load swaps the scene: every pointer is stale
@@ -156,21 +162,21 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let start = *l.start.get_or_insert_with(Instant::now);
     let Some(records) = ring(scene + OFF_SCENE_VEHICLES, 1 << 16) else { return };
     let mut header = Vec::new();
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     for rec in records {
         if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
             continue;
         }
         let id = read_u32_at(rec + 4);
         let Some(bodies) = vehicle_bodies(read_usize_at(rec + 8)) else { continue };
-        seen.push(id);
+        seen.insert(id);
         let key = bodies.iter().flat_map(|&b| [b as u64, body_comp_count(b) as u64]).fold(0xcbf29ce484222325u64, |k, v| (k ^ v).wrapping_mul(0x100000001b3));
         if l.vehicles.get(&id).is_some_and(|v| v.key == key) {
             continue;
         }
         let joints = loop_joints(&bodies);
         if joints.is_empty() {
-            l.vehicles.remove(&id);
+            l.vehicles.insert(id, Vehicle { key, bodies: Vec::new(), joints, contacts: HashMap::new() });
             continue;
         }
         let parts: Vec<String> = bodies.iter().enumerate().map(|(i, &b)| format!("b{i} {} parts", body_comp_count(b))).collect();
@@ -182,6 +188,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         l.vehicles.insert(id, Vehicle { key, bodies, joints, contacts: HashMap::new() });
     }
     l.vehicles.retain(|id, _| seen.contains(id));
+    if l.vehicles.values().all(|v| v.joints.is_empty()) {
+        return;
+    }
     // Rigid body -> (vehicle, body index).
     let mut owner: HashMap<usize, (u32, usize)> = HashMap::new();
     for (&id, v) in &l.vehicles {

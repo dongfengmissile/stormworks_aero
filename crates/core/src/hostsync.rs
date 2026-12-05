@@ -1,0 +1,235 @@
+//! A multiplayer host's small state (a plugin's settings) kept in step on its clients, over a
+//! message channel of the plugin's own (`steamnet` on Windows). Platform independent.
+//!
+//! A client says hello to the host until the host answers; the host answers each hello with its
+//! state and sends the state again to everyone who said hello whenever it changes. A host without
+//! the plugin never answers, so its clients keep their own state.
+
+/// What this game is in the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Single player, menu, or a client that does not know its host yet.
+    Off,
+    Host,
+    /// A client of the host with this SteamID64.
+    Client(u64),
+}
+
+/// Messages to and from other players, by SteamID64.
+pub trait Transport {
+    /// Sends `data` to `to` if the game has a session with it; false if not sent.
+    fn send(&mut self, to: u64, data: &[u8]) -> bool;
+    /// Messages that arrived since the last call: (sender, data).
+    fn receive(&mut self) -> Vec<(u64, Vec<u8>)>;
+}
+
+const MAGIC: [u8; 2] = *b"SW";
+const VERSION: u8 = 1;
+const HELLO: u8 = 1;
+const STATE: u8 = 2;
+/// Hello every second until the host answers (it may still be loading the world), then rarely: a
+/// host that restarted its plugin has forgotten who said hello.
+const HELLO_FAST_MS: u64 = 1000;
+const HELLO_FAST_TRIES: u32 = 30;
+const HELLO_SLOW_MS: u64 = 30_000;
+
+fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+    [&MAGIC[..], &[VERSION, kind], payload].concat()
+}
+
+fn parse(m: &[u8]) -> Option<(u8, &[u8])> {
+    // A newer peer's version is not understood: ignored.
+    match m {
+        [a, b, VERSION, kind, rest @ ..] if [*a, *b] == MAGIC => Some((*kind, rest)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct HostSync {
+    role: Option<Role>,
+    /// Host: clients that said hello.
+    clients: Vec<u64>,
+    /// Host: the state they have.
+    sent: Option<Vec<u8>>,
+    /// Client: the host answered.
+    answered: bool,
+    hellos: u32,
+    next_hello_ms: u64,
+}
+
+/// What a poll did, for the log.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Polled {
+    /// Client: the host's state, when a new message brought it.
+    pub state: Option<Vec<u8>>,
+    /// Host: clients that said hello for the first time.
+    pub new_clients: Vec<u64>,
+    /// Host: clients the state went to because it changed.
+    pub broadcast: usize,
+    /// Messages ignored (not from the host, malformed, or another version).
+    pub ignored: usize,
+    /// Client: a hello went to the host.
+    pub hello: bool,
+}
+
+impl HostSync {
+    pub const fn new() -> Self {
+        HostSync { role: None, clients: Vec::new(), sent: None, answered: false, hellos: 0, next_hello_ms: 0 }
+    }
+
+    /// Clients the host sends to.
+    pub fn clients(&self) -> &[u64] {
+        &self.clients
+    }
+
+    /// Call often from one thread. `state`: this game's own state (sent when it is the host).
+    pub fn poll(&mut self, t: &mut impl Transport, role: Role, now_ms: u64, state: &[u8]) -> Polled {
+        if self.role != Some(role) {
+            *self = HostSync { role: Some(role), ..HostSync::new() };
+        }
+        let mut out = Polled::default();
+        let msgs = t.receive();
+        match role {
+            Role::Off => out.ignored = msgs.len(),
+            Role::Host => {
+                for (from, m) in msgs {
+                    if parse(&m).map(|p| p.0) != Some(HELLO) {
+                        out.ignored += 1;
+                        continue;
+                    }
+                    if t.send(from, &frame(STATE, state)) && !self.clients.contains(&from) {
+                        self.clients.push(from);
+                        out.new_clients.push(from);
+                    }
+                }
+                if self.sent.as_deref() != Some(state) {
+                    let msg = frame(STATE, state);
+                    // A client whose session is gone is dropped (it says hello again if it rejoins).
+                    self.clients.retain(|&c| t.send(c, &msg));
+                    out.broadcast = self.clients.len();
+                    self.sent = Some(state.to_vec());
+                }
+            }
+            Role::Client(host) => {
+                for (from, m) in msgs {
+                    match parse(&m) {
+                        Some((STATE, s)) if from == host => {
+                            self.answered = true;
+                            out.state = Some(s.to_vec());
+                        }
+                        _ => out.ignored += 1,
+                    }
+                }
+                if now_ms >= self.next_hello_ms {
+                    if t.send(host, &frame(HELLO, &[])) {
+                        self.hellos += 1;
+                        out.hello = true;
+                    }
+                    let fast = !self.answered && self.hellos < HELLO_FAST_TRIES;
+                    self.next_hello_ms = now_ms + if fast { HELLO_FAST_MS } else { HELLO_SLOW_MS };
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Players by SteamID64, each with an inbox; `connected` lists the sessions.
+    #[derive(Default)]
+    struct Net {
+        inbox: HashMap<u64, Vec<(u64, Vec<u8>)>>,
+        connected: Vec<(u64, u64)>,
+    }
+
+    struct Port<'a>(&'a mut Net, u64);
+
+    impl Transport for Port<'_> {
+        fn send(&mut self, to: u64, data: &[u8]) -> bool {
+            let ok = self.0.connected.iter().any(|&(a, b)| (a, b) == (self.1, to) || (b, a) == (self.1, to));
+            if ok {
+                self.0.inbox.entry(to).or_default().push((self.1, data.to_vec()));
+            }
+            ok
+        }
+        fn receive(&mut self) -> Vec<(u64, Vec<u8>)> {
+            self.0.inbox.remove(&self.1).unwrap_or_default()
+        }
+    }
+
+    const HOST: u64 = 1;
+    const A: u64 = 2;
+    const B: u64 = 3;
+
+    #[test]
+    fn client_gets_the_state_and_its_changes() {
+        let mut net = Net { connected: vec![(HOST, A)], ..Default::default() };
+        let (mut h, mut c) = (HostSync::new(), HostSync::new());
+        let s1 = b"hs:101011".to_vec();
+        // Client hello -> host answers -> client has it.
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"own").state, None);
+        let p = h.poll(&mut Port(&mut net, HOST), Role::Host, 0, &s1);
+        assert_eq!(p.new_clients, vec![A]);
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 10, b"own").state, Some(s1.clone()));
+        // Nothing new: nothing sent.
+        h.poll(&mut Port(&mut net, HOST), Role::Host, 20, &s1);
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 30, b"own").state, None);
+        // A change reaches the client on the host's next poll.
+        let s2 = b"hs:001011".to_vec();
+        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 40, &s2).broadcast, 1);
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 50, b"own").state, Some(s2));
+    }
+
+    #[test]
+    fn hellos_slow_down_and_stop_without_a_session() {
+        let mut net = Net { connected: vec![(HOST, A)], ..Default::default() };
+        let mut c = HostSync::new();
+        let mut sent = 0;
+        for ms in (0..200_000).step_by(100) {
+            c.poll(&mut Port(&mut net, A), Role::Client(HOST), ms, b"");
+            sent += net.inbox.remove(&HOST).map_or(0, |v| v.len());
+        }
+        // A host without the plugin: 30 fast hellos, then one per 30 s.
+        assert_eq!(sent, HELLO_FAST_TRIES as usize + 5);
+        // No session with the host: nothing is sent.
+        let mut net = Net::default();
+        let mut c = HostSync::new();
+        c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"");
+        assert!(net.inbox.is_empty());
+    }
+
+    #[test]
+    fn only_the_host_is_believed_and_departed_clients_are_dropped() {
+        let mut net = Net { connected: vec![(HOST, A), (HOST, B), (A, B)], ..Default::default() };
+        let (mut h, mut a, mut b) = (HostSync::new(), HostSync::new(), HostSync::new());
+        // Another client pretending to be the host.
+        Port(&mut net, B).send(A, &frame(STATE, b"fake"));
+        let p = a.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"");
+        assert_eq!((p.state, p.ignored), (None, 1));
+        b.poll(&mut Port(&mut net, B), Role::Client(HOST), 0, b"");
+        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 0, b"x").new_clients, vec![A, B]);
+        // B leaves; the next change goes to A only.
+        net.connected.retain(|&(x, y)| x != B && y != B);
+        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 10, b"y").broadcast, 1);
+        assert_eq!(h.clients(), &[A]);
+        // Leaving host mode forgets the clients.
+        h.poll(&mut Port(&mut net, HOST), Role::Off, 20, b"y");
+        assert!(h.clients().is_empty());
+    }
+
+    #[test]
+    fn other_versions_and_junk_are_ignored() {
+        let mut net = Net { connected: vec![(HOST, A)], ..Default::default() };
+        let mut c = HostSync::new();
+        for m in [&b"SW\x02\x02new"[..], b"", b"S", b"XX\x01\x02"] {
+            Port(&mut net, HOST).send(A, m);
+        }
+        let p = c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"");
+        assert_eq!((p.state, p.ignored), (None, 4));
+    }
+}
