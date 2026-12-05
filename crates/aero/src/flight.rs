@@ -541,6 +541,8 @@ struct Craft {
     in_debug_range: bool,
     /// Main body CoM last tick and the measured physics step, s.
     prev_com: Option<V3>,
+    /// Host: when its motion last went to clients (`editor::now_ms`).
+    stream_ms: u64,
     dt: f64,
     /// Main body's centre of mass when forces were last applied: unchanged = no step since.
     last_com: [f64; 3],
@@ -695,10 +697,15 @@ pub(crate) fn poll_host_link() {
         link.role = role;
     }
     let state = host_state();
-    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state);
+    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION]);
+    let motion = if role == Role::Host { link.sync.clients_with(CAP_MOTION) } else { Vec::new() };
     for c in &p.new_clients {
-        log_line(&format!("host link: client {c} has the plugin; flight settings sent"));
+        log_line(&format!(
+            "host link: client {c} has the plugin; flight settings sent{}",
+            if motion.contains(c) { ", vehicle motion streamed to it" } else { " (an older version: no motion stream)" }
+        ));
     }
+    *MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()) = motion;
     if p.broadcast > 0 {
         log_line(&format!("host link: flight settings changed, sent to {} clients", p.broadcast));
     }
@@ -806,83 +813,151 @@ struct State {
     saved: Option<[f32; 6]>,
     scene: usize,
     lib: Option<Arc<Mutex<Library>>>,
-    /// Net client, per body: the last replicated pose (tick stamp, CoM, axes) and the motion between the last two.
-    net: HashMap<usize, (u32, V3, [V3; 3], V3, V3)>,
+    /// Net client, per body: the poses the host sent (`sent_motion`).
+    net: HashMap<usize, NetBody>,
 }
 
-/// Net client, per physics object: the host's velocity and spin (world m/s, rad/s) as last sent,
-/// and when they came (`editor::now_ms`).
-static NET_MOTION: LazyLock<Mutex<HashMap<usize, (u64, V3, V3)>>> = LazyLock::new(Default::default);
-/// Net client, for the log: body ticks with the host's velocities, and with the pose estimate.
-static NET_MOTION_USED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// The host's velocities are used this long after they came (the pose they belong to is held
-/// until the next update); a vehicle updated more rarely falls back to the pose estimate.
-const NET_MOTION_MS: u64 = 2000;
-
-/// Net client, before `netclient_apply_sync_vehicle_physics` applies vehicle `id`: its bodies and
-/// their pose stamps (`note_net_motion` tells by them which bodies the update reached).
-pub(crate) unsafe fn net_bodies(container: usize, id: u32) -> Vec<(usize, u32)> {
-    let _cache = RegionCacheScope::new();
-    let Some(records) = ring(container + OFF_CONTAINER_RECORDS, 1 << 16) else { return Vec::new() };
-    let Some(rec) = records.into_iter().find(|&r| ptr_ok(r, 0x18) && read_u32_at(r + 4) == id && read_u32_at(r + 0x10) == 5) else {
-        return Vec::new();
-    };
-    let bodies = vehicle_bodies(read_usize_at(rec + 8)).unwrap_or_default();
-    bodies.into_iter().filter(|&b| ptr_ok(b, OFF_BODY_PHYS_OBJ + 8)).map(|b| (b, read_u32_at(b + OFF_BODY_NET_STAMP))).collect()
+/// Net client, per body: the last pose the host sent and the motion between the last two.
+struct NetBody {
+    /// `body + OFF_BODY_NET_STAMP` of that pose; when it arrived (`STEP`).
+    stamp: u32,
+    arrived: u64,
+    /// Ticks between the last two poses: also how far the drawn pose lags the host.
+    interval: u32,
+    com: V3,
+    rot: [V3; 3],
+    vel: V3,
+    omega: V3,
 }
 
-/// Net client, right after the update: keep each updated body's velocity and spin. The update
-/// writes them into the physics object, where the next step overwrites them. A body whose stamp
-/// moved was updated; if no stamp moved (stamps kept elsewhere), every body is taken.
-pub(crate) unsafe fn note_net_motion(id: u32, tick: u32, before: &[(usize, u32)]) {
-    let _cache = RegionCacheScope::new();
-    let moved = before.iter().any(|&(b, s0)| read_u32_at(b + OFF_BODY_NET_STAMP) != s0);
-    let now = crate::editor::now_ms();
-    let mut kept = 0;
-    let mut sample = None;
-    {
-        let mut m = NET_MOTION.lock().unwrap_or_else(|p| p.into_inner());
-        if m.len() > 8192 {
-            m.retain(|_, e| now.saturating_sub(e.0) < NET_MOTION_MS);
-        }
-        for &(b, s0) in before {
-            let s1 = read_u32_at(b + OFF_BODY_NET_STAMP);
-            let obj = read_usize_at(b + OFF_BODY_PHYS_OBJ);
-            if (moved && s1 == s0) || !ptr_ok(obj, OFF_OBJ_NET_ANG_VEL + 16) {
-                continue;
-            }
-            let (v, w) = (v3_f32(obj + OFF_OBJ_NET_LIN_VEL), v3_f32(obj + OFF_OBJ_NET_ANG_VEL));
-            if [v, w].iter().all(|a| a.x.is_finite() && a.y.is_finite() && a.z.is_finite()) {
-                m.insert(obj, (now, v, w));
-                kept += 1;
-                sample.get_or_insert((s0, s1, v));
-            }
-        }
+/// Net client: the last pose the host sent for `body` (CoM and axes), from `OFF_BODY_NET_POSE`.
+/// The drawn pose `lb` places the CoM in the body's frame.
+unsafe fn sent_pose(body: usize, lb: &LiveBody) -> Option<(V3, [V3; 3])> {
+    let at = body + OFF_BODY_NET_POSE;
+    if !ptr_ok(at, 128) {
+        return None;
     }
+    let m: [f64; 16] = std::array::from_fn(|k| f64_at(at + 8 * k));
+    if !m.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let rot = [v3(m[0], m[1], m[2]), v3(m[4], m[5], m[6]), v3(m[8], m[9], m[10])];
+    let d = lb.com - lb.trans;
+    let com = v3(m[12], m[13], m[14]) + rot[0] * d.dot(lb.rot[0]) + rot[1] * d.dot(lb.rot[1]) + rot[2] * d.dot(lb.rot[2]);
+    Some((com, rot))
+}
+
+/// Net client: velocity and spin of `body` from the poses the host sent. The drawn pose glides
+/// from one sent pose to the next over the interval between their stamps, so the change between
+/// the last two, over that interval, is how the drawn body moves now.
+unsafe fn sent_motion(net: &mut HashMap<usize, NetBody>, body: usize, lb: &LiveBody, step: u64) -> (V3, V3) {
+    let stamp = read_u32_at(body + OFF_BODY_NET_STAMP);
+    let Some((com, rot)) = sent_pose(body, lb) else { return (V3::ZERO, V3::ZERO) };
+    let e = net.entry(body).or_insert(NetBody { stamp, arrived: step, interval: 0, com, rot, vel: V3::ZERO, omega: V3::ZERO });
+    if stamp != e.stamp {
+        let ticks = stamp.wrapping_sub(e.stamp);
+        (e.vel, e.omega) = (V3::ZERO, V3::ZERO);
+        if (1..=720).contains(&ticks) {
+            let (v, w) = crate::model::pose_motion(e.com, &e.rot, com, &rot, ticks as f64 / 60.0);
+            // A jump (respawn, teleport) is not motion.
+            if v.len() < 2000.0 && w.len() < 60.0 {
+                (e.vel, e.omega) = (v, w);
+            }
+            e.interval = ticks;
+        }
+        (e.stamp, e.arrived, e.com, e.rot) = (stamp, step, com, rot);
+    }
+    // The drawn pose stops at the last sent one, and the host sends none while a body rests.
+    if step > e.arrived + 2 * e.interval.max(5) as u64 + 10 {
+        return (V3::ZERO, V3::ZERO);
+    }
+    (e.vel, e.omega)
+}
+
+/// The host's motion stream (`hostsync::motion_frame`) on its own channel: unreliable, so a lost
+/// message is simply replaced by the next ("SWAF"; the game uses 0..=7 and 15).
+const MOTION_CHANNEL: i32 = 0x5357_4146;
+/// Hello capability: this client takes the motion stream.
+const CAP_MOTION: u8 = b'M';
+/// Host: clients that take the motion stream (from `poll_host_link`).
+static MOTION_TO: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Host: moving vehicles are sent this often, resting ones every `MOTION_REST_MS`.
+const MOTION_MS: u64 = 50;
+const MOTION_REST_MS: u64 = 500;
+/// Net client, per vehicle id: the host's motion as it arrived (`STEP`, per body velocity and spin
+/// in the body's frame), oldest first, kept `MOTION_KEEP` steps (the drawn pose lags up to 720).
+static NET_STREAM: LazyLock<Mutex<HashMap<u32, std::collections::VecDeque<(u64, Vec<[f32; 6]>)>>>> = LazyLock::new(Default::default);
+const MOTION_KEEP: u64 = 800;
+/// Net client, for the log: body ticks with the host's motion, and with the sent-pose estimate.
+static NET_MOTION_USED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Net client: takes the host's motion messages that arrived (each step, so that when one came
+/// matches the game's poses).
+fn drain_motion(step: u64) {
+    use stormworks_core::hostsync::{parse_motion, Role, Transport};
+    let mut streams = NET_STREAM.lock().unwrap_or_else(|p| p.into_inner());
+    let Role::Client(host) = stormworks_core::steamnet::role() else {
+        streams.clear();
+        return;
+    };
+    let msgs = stormworks_core::steamnet::Channel(MOTION_CHANNEL).receive();
     #[cfg(feature = "logging")]
     {
-        // The first few updates in full, then a count every 10 s: what the hook sees in game.
-        static N: AtomicU64 = AtomicU64::new(0);
-        static TOTALS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        static FIRST: AtomicBool = AtomicBool::new(true);
+        static COUNT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
         static LAST_MS: AtomicU64 = AtomicU64::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 6 {
-            log_line(&format!(
-                "net motion: vehicle {id} tick {tick}: {} bodies, stamps moved {moved}, {kept} kept; first {:?}",
-                before.len(),
-                sample.map(|(s0, s1, v)| format!("stamp {s0} -> {s1}, {:.1} m/s", v.len()))
-            ));
+        let bad = msgs.iter().filter(|(from, m)| *from != host || parse_motion(m).is_none()).count();
+        COUNT[0].fetch_add((msgs.len() - bad) as u64, Ordering::Relaxed);
+        COUNT[1].fetch_add(bad as u64, Ordering::Relaxed);
+        if let Some((id, b)) = msgs.iter().find_map(|(from, m)| (*from == host).then(|| parse_motion(m)).flatten()) {
+            if FIRST.swap(false, Ordering::Relaxed) {
+                log_line(&format!("host motion: first message: vehicle {id}, {} bodies", b.len()));
+            }
         }
-        for (t, v) in TOTALS.iter().zip([1, before.is_empty() as u64, kept as u64]) {
-            t.fetch_add(v, Ordering::Relaxed);
-        }
-        if now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) > 10_000 {
-            LAST_MS.store(now, Ordering::Relaxed);
-            let [calls, missing, bodies] = [0, 1, 2].map(|i| TOTALS[i].swap(0, Ordering::Relaxed));
-            log_line(&format!("net motion: {calls} vehicle updates, {missing} not found, {bodies} body velocities kept"));
+        let ms = crate::editor::now_ms();
+        if ms.saturating_sub(LAST_MS.load(Ordering::Relaxed)) > 15_000 && COUNT[0].load(Ordering::Relaxed) + COUNT[1].load(Ordering::Relaxed) > 0 {
+            LAST_MS.store(ms, Ordering::Relaxed);
+            let [ok, bad] = [0, 1].map(|i| COUNT[i].swap(0, Ordering::Relaxed));
+            log_line(&format!("host motion: {ok} messages for {} vehicles, {bad} ignored", streams.len()));
         }
     }
-    #[cfg(not(feature = "logging"))]
-    let _ = (id, tick, sample, kept);
+    for (from, m) in msgs {
+        if from != host {
+            continue;
+        }
+        if let Some((id, bodies)) = parse_motion(&m) {
+            let q = streams.entry(id).or_default();
+            q.push_back((step, bodies));
+            if q.len() > 400 {
+                q.pop_front();
+            }
+        }
+    }
+    streams.retain(|_, q| {
+        while q.front().is_some_and(|s| s.0 + MOTION_KEEP < step) {
+            q.pop_front();
+        }
+        !q.is_empty()
+    });
+}
+
+/// Net client: the host's motion of vehicle `id` at the moment its drawn pose shows: the one that
+/// arrived `delay` steps ago, when the game's pose for it did. None if there is none near then, or
+/// it is for another body count.
+fn stream_sample(streams: &HashMap<u32, std::collections::VecDeque<(u64, Vec<[f32; 6]>)>>, id: u32, step: u64, delay: u64, bodies: usize) -> Option<&Vec<[f32; 6]>> {
+    let q = streams.get(&id)?;
+    let want = step.saturating_sub(delay);
+    let s = q.iter().rev().find(|s| s.0 <= want).or(q.front())?;
+    (s.0.abs_diff(want) <= 20 && s.1.len() == bodies).then_some(&s.1)
+}
+
+/// A world vector in a body's frame (`rot`: the images of its axes), as the host sends it.
+fn to_body(v: V3, rot: &[V3; 3]) -> [f32; 3] {
+    [v.dot(rot[0]) as f32, v.dot(rot[1]) as f32, v.dot(rot[2]) as f32]
+}
+
+fn from_body(v: &[f32], rot: &[V3; 3]) -> V3 {
+    rot[0] * v[0] as f64 + rot[1] * v[1] as f64 + rot[2] * v[2] as f64
 }
 
 /// This game is a multiplayer client: the host flies the vehicles, bodies here only follow its poses.
@@ -1175,6 +1250,18 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         log_line(if client { "flight: multiplayer client: flight data from the host's poses, no forces applied" } else { "flight: host or single player: forces applied" });
     }
     let mut net = std::mem::take(&mut st.net);
+    if client {
+        drain_motion(step);
+    }
+    let streams = NET_STREAM.lock().unwrap_or_else(|p| p.into_inner());
+    // Host: clients to stream vehicle motion to, those the game still has a session with.
+    let motion_to: Vec<u64> = if client {
+        Vec::new()
+    } else {
+        let to = MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        to.into_iter().filter(|&c| stormworks_core::steamnet::connected(c)).collect()
+    };
+    let now_ms = crate::editor::now_ms();
     let want_debug = DEBUG_WANTED.load(Ordering::Relaxed);
     // Effects only while the simulation draws, for vehicles near its camera.
     let fx_eye = if crate::fx::ENABLED.load(Ordering::Relaxed) { main_viewproj().and_then(|vp| crate::math::camera_eye(&vp)) } else { None };
@@ -1225,6 +1312,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             thrust: 0.0,
             in_debug_range: false,
             prev_com: None,
+            stream_ms: 0,
             dt: 1.0 / 60.0,
             last_com: [f64::NAN; 3],
             warned: false,
@@ -1308,32 +1396,46 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         // Live state of every body; a body that is not simulated keeps its index but no forces.
         let mut live: Vec<Option<(LiveBody, usize, f64)>> = bodies.iter().map(|&b| live_body(b, client)).collect();
         if client {
-            // The host's poses arrive every few ticks and Bullet's velocity is zero between them: the
-            // velocity and spin the host sent with the pose this body holds (`note_net_motion`), else
-            // the change between the last two poses, held until the next one.
-            let motion = NET_MOTION.lock().unwrap_or_else(|p| p.into_inner());
-            let now_ms = crate::editor::now_ms();
+            // The drawn pose glides toward the last pose the host sent and Bullet's velocity is
+            // zero: the host's own motion (its stream, from when the drawn pose shows), else the
+            // motion between the last two poses it sent.
             for (&b, l) in bodies.iter().zip(&mut live) {
-                let Some((lb, _, _)) = l else { continue };
-                let stamp = read_u32_at(b + OFF_BODY_NET_STAMP);
-                let e = net.entry(b).or_insert((stamp, lb.com, lb.rot, V3::ZERO, V3::ZERO));
-                if lb.com != e.1 || lb.rot != e.2 {
-                    let ticks = stamp.wrapping_sub(e.0);
-                    if (1..=120).contains(&ticks) {
-                        let (v, w) = crate::model::pose_motion(e.1, &e.2, lb.com, &lb.rot, ticks as f64 / 60.0);
-                        // A jump (respawn, teleport) is not motion.
-                        (e.3, e.4) = if v.len() < 2000.0 && w.len() < 60.0 { (v, w) } else { (V3::ZERO, V3::ZERO) };
-                    }
-                    (e.0, e.1, e.2) = (stamp, lb.com, lb.rot);
+                if let Some((lb, _, _)) = l {
+                    (lb.vel, lb.omega) = sent_motion(&mut net, b, lb, step);
                 }
-                (lb.vel, lb.omega) = (e.3, e.4);
-                let sent = ptr_ok(b, OFF_BODY_PHYS_OBJ + 8)
-                    .then(|| motion.get(&read_usize_at(b + OFF_BODY_PHYS_OBJ)))
-                    .flatten()
-                    .filter(|m| now_ms.saturating_sub(m.0) < NET_MOTION_MS);
-                NET_MOTION_USED[sent.is_none() as usize].fetch_add(1, Ordering::Relaxed);
-                if let Some(&(_, v, w)) = sent {
-                    (lb.vel, lb.omega) = (v, w);
+            }
+            let delay = bodies.get(main).and_then(|b| net.get(b)).map_or(5, |e| e.interval.clamp(1, 720)) as u64;
+            let sent = stream_sample(&streams, id, step, delay, bodies.len());
+            for (k, l) in live.iter_mut().enumerate() {
+                let Some((lb, _, _)) = l else { continue };
+                let m = sent.and_then(|s| s.get(k)).filter(|m| m.iter().all(|x| x.is_finite()));
+                NET_MOTION_USED[m.is_none() as usize].fetch_add(1, Ordering::Relaxed);
+                if let Some(m) = m {
+                    (lb.vel, lb.omega) = (from_body(&m[..3], &lb.rot), from_body(&m[3..], &lb.rot));
+                }
+            }
+        } else if !motion_to.is_empty() {
+            // Host: this vehicle's motion to the clients that take it (`stream_sample`).
+            let moving = live.iter().flatten().any(|(lb, _, _)| lb.vel.len() > 0.3 || lb.omega.len() > 0.05);
+            if now_ms.saturating_sub(craft.stream_ms) >= if moving { MOTION_MS } else { MOTION_REST_MS } {
+                craft.stream_ms = now_ms;
+                let per_body: Vec<[f32; 6]> = live
+                    .iter()
+                    .map(|l| match l {
+                        Some((lb, _, _)) => {
+                            let (v, w) = (to_body(lb.vel, &lb.rot), to_body(lb.omega, &lb.rot));
+                            [v[0], v[1], v[2], w[0], w[1], w[2]]
+                        }
+                        None => [f32::NAN; 6],
+                    })
+                    .collect();
+                let msg = stormworks_core::hostsync::motion_frame(id, &per_body);
+                for &c in &motion_to {
+                    let r = stormworks_core::steamnet::Channel(MOTION_CHANNEL).send_unreliable(c, &msg);
+                    static FAILS: AtomicU64 = AtomicU64::new(0);
+                    if r != 1 && FAILS.fetch_add(1, Ordering::Relaxed) % 500 == 0 {
+                        log_line(&format!("host motion: send to {c} failed (EResult {r}; logged every 500th)"));
+                    }
                 }
             }
         }
@@ -1519,12 +1621,17 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 FX_LOG_MS.store(ms, Ordering::Relaxed);
                 let g = forces[..n_aero].iter().fold(V3::ZERO, |a, f| a + f.force).len() / (total_mass.max(1.0) * 9.81);
                 let [sent, guessed] = [0, 1].map(|i| NET_MOTION_USED[i].swap(0, Ordering::Relaxed));
+                let interval = bodies.get(main).and_then(|b| net.get(b)).map_or(0, |e| e.interval);
                 log_line(&format!(
                     "effects ({}): vehicle {id}: aero load {g:.1} g, {:.0} m/s, condensing {busy}, condensation in any weather {}{}",
                     if client { "client" } else { "host" },
                     vcom.len(),
                     crate::fx::ANY_WEATHER.load(Ordering::Relaxed),
-                    if client { format!("; body ticks with the host's velocities {sent}, estimated from poses {guessed}") } else { String::new() }
+                    if client {
+                        format!("; body ticks with the host's motion {sent}, estimated from its poses {guessed}; poses every {interval} ticks")
+                    } else {
+                        String::new()
+                    }
                 ));
                 let tips: Vec<String> = vortices
                     .iter()

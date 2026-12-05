@@ -4,6 +4,9 @@
 //! A client says hello to the host until the host answers; the host answers each hello with its
 //! state and sends the state again to everyone who said hello whenever it changes. A host without
 //! the plugin never answers, so its clients keep their own state.
+//!
+//! A hello carries the client's capabilities (one byte each): the host sends extra streams (such
+//! as `motion_frame`, on another channel) only to clients that have them.
 
 /// What this game is in the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +30,7 @@ const MAGIC: [u8; 2] = *b"SW";
 const VERSION: u8 = 1;
 const HELLO: u8 = 1;
 const STATE: u8 = 2;
+const MOTION: u8 = 3;
 /// Hello every second until the host answers (it may still be loading the world), then rarely: a
 /// host that restarted its plugin has forgotten who said hello.
 const HELLO_FAST_MS: u64 = 1000;
@@ -48,8 +52,8 @@ fn parse(m: &[u8]) -> Option<(u8, &[u8])> {
 #[derive(Debug, Default)]
 pub struct HostSync {
     role: Option<Role>,
-    /// Host: clients that said hello.
-    clients: Vec<u64>,
+    /// Host: clients that said hello, with the capabilities in their last hello.
+    clients: Vec<(u64, Vec<u8>)>,
     /// Host: the state they have.
     sent: Option<Vec<u8>>,
     /// Client: the host answered.
@@ -79,12 +83,18 @@ impl HostSync {
     }
 
     /// Clients the host sends to.
-    pub fn clients(&self) -> &[u64] {
-        &self.clients
+    pub fn clients(&self) -> Vec<u64> {
+        self.clients.iter().map(|c| c.0).collect()
     }
 
-    /// Call often from one thread. `state`: this game's own state (sent when it is the host).
-    pub fn poll(&mut self, t: &mut impl Transport, role: Role, now_ms: u64, state: &[u8]) -> Polled {
+    /// Clients whose hello listed capability `cap`.
+    pub fn clients_with(&self, cap: u8) -> Vec<u64> {
+        self.clients.iter().filter(|c| c.1.contains(&cap)).map(|c| c.0).collect()
+    }
+
+    /// Call often from one thread. `state`: this game's own state (sent when it is the host);
+    /// `caps`: its capabilities (sent in hellos when it is a client).
+    pub fn poll(&mut self, t: &mut impl Transport, role: Role, now_ms: u64, state: &[u8], caps: &[u8]) -> Polled {
         if self.role != Some(role) {
             *self = HostSync { role: Some(role), ..HostSync::new() };
         }
@@ -94,19 +104,24 @@ impl HostSync {
             Role::Off => out.ignored = msgs.len(),
             Role::Host => {
                 for (from, m) in msgs {
-                    if parse(&m).map(|p| p.0) != Some(HELLO) {
+                    let Some((HELLO, caps)) = parse(&m) else {
                         out.ignored += 1;
                         continue;
-                    }
-                    if t.send(from, &frame(STATE, state)) && !self.clients.contains(&from) {
-                        self.clients.push(from);
-                        out.new_clients.push(from);
+                    };
+                    if t.send(from, &frame(STATE, state)) {
+                        match self.clients.iter_mut().find(|c| c.0 == from) {
+                            Some(c) => c.1 = caps.to_vec(),
+                            None => {
+                                self.clients.push((from, caps.to_vec()));
+                                out.new_clients.push(from);
+                            }
+                        }
                     }
                 }
                 if self.sent.as_deref() != Some(state) {
                     let msg = frame(STATE, state);
                     // A client whose session is gone is dropped (it says hello again if it rejoins).
-                    self.clients.retain(|&c| t.send(c, &msg));
+                    self.clients.retain(|c| t.send(c.0, &msg));
                     out.broadcast = self.clients.len();
                     self.sent = Some(state.to_vec());
                 }
@@ -122,7 +137,7 @@ impl HostSync {
                     }
                 }
                 if now_ms >= self.next_hello_ms {
-                    if t.send(host, &frame(HELLO, &[])) {
+                    if t.send(host, &frame(HELLO, caps)) {
                         self.hellos += 1;
                         out.hello = true;
                     }
@@ -133,6 +148,30 @@ impl HostSync {
         }
         out
     }
+}
+
+/// One vehicle's motion as a host sends it: per body, velocity and spin in the body's own frame
+/// (m/s, rad/s; NaN: the host has none for that body), in the vehicle's body order.
+pub fn motion_frame(vehicle: u32, bodies: &[[f32; 6]]) -> Vec<u8> {
+    let n = bodies.len().min(u16::MAX as usize);
+    let mut p = Vec::with_capacity(6 + 24 * n);
+    p.extend_from_slice(&vehicle.to_le_bytes());
+    p.extend_from_slice(&(n as u16).to_le_bytes());
+    for b in &bodies[..n] {
+        b.iter().for_each(|x| p.extend_from_slice(&x.to_le_bytes()));
+    }
+    frame(MOTION, &p)
+}
+
+/// `motion_frame`'s vehicle and bodies; None for anything else.
+pub fn parse_motion(m: &[u8]) -> Option<(u32, Vec<[f32; 6]>)> {
+    let Some((MOTION, [a, b, c, d, n0, n1, rest @ ..])) = parse(m) else { return None };
+    let n = u16::from_le_bytes([*n0, *n1]) as usize;
+    if rest.len() != 24 * n {
+        return None;
+    }
+    let f = |i: usize| f32::from_le_bytes(rest[4 * i..4 * i + 4].try_into().unwrap());
+    Some((u32::from_le_bytes([*a, *b, *c, *d]), (0..n).map(|k| std::array::from_fn(|j| f(6 * k + j))).collect()))
 }
 
 #[cfg(test)]
@@ -172,17 +211,17 @@ mod tests {
         let (mut h, mut c) = (HostSync::new(), HostSync::new());
         let s1 = b"hs:101011".to_vec();
         // Client hello -> host answers -> client has it.
-        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"own").state, None);
-        let p = h.poll(&mut Port(&mut net, HOST), Role::Host, 0, &s1);
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"own", b"M").state, None);
+        let p = h.poll(&mut Port(&mut net, HOST), Role::Host, 0, &s1, b"M");
         assert_eq!(p.new_clients, vec![A]);
-        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 10, b"own").state, Some(s1.clone()));
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 10, b"own", b"M").state, Some(s1.clone()));
         // Nothing new: nothing sent.
-        h.poll(&mut Port(&mut net, HOST), Role::Host, 20, &s1);
-        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 30, b"own").state, None);
+        h.poll(&mut Port(&mut net, HOST), Role::Host, 20, &s1, b"M");
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 30, b"own", b"M").state, None);
         // A change reaches the client on the host's next poll.
         let s2 = b"hs:001011".to_vec();
-        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 40, &s2).broadcast, 1);
-        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 50, b"own").state, Some(s2));
+        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 40, &s2, b"M").broadcast, 1);
+        assert_eq!(c.poll(&mut Port(&mut net, A), Role::Client(HOST), 50, b"own", b"M").state, Some(s2));
     }
 
     #[test]
@@ -191,7 +230,7 @@ mod tests {
         let mut c = HostSync::new();
         let mut sent = 0;
         for ms in (0..200_000).step_by(100) {
-            c.poll(&mut Port(&mut net, A), Role::Client(HOST), ms, b"");
+            c.poll(&mut Port(&mut net, A), Role::Client(HOST), ms, b"", b"M");
             sent += net.inbox.remove(&HOST).map_or(0, |v| v.len());
         }
         // A host without the plugin: 30 fast hellos, then one per 30 s.
@@ -199,7 +238,7 @@ mod tests {
         // No session with the host: nothing is sent.
         let mut net = Net::default();
         let mut c = HostSync::new();
-        c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"");
+        c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"", b"M");
         assert!(net.inbox.is_empty());
     }
 
@@ -209,17 +248,35 @@ mod tests {
         let (mut h, mut a, mut b) = (HostSync::new(), HostSync::new(), HostSync::new());
         // Another client pretending to be the host.
         Port(&mut net, B).send(A, &frame(STATE, b"fake"));
-        let p = a.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"");
+        let p = a.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"", b"M");
         assert_eq!((p.state, p.ignored), (None, 1));
-        b.poll(&mut Port(&mut net, B), Role::Client(HOST), 0, b"");
-        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 0, b"x").new_clients, vec![A, B]);
+        b.poll(&mut Port(&mut net, B), Role::Client(HOST), 0, b"", b"M");
+        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 0, b"x", b"M").new_clients, vec![A, B]);
         // B leaves; the next change goes to A only.
         net.connected.retain(|&(x, y)| x != B && y != B);
-        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 10, b"y").broadcast, 1);
-        assert_eq!(h.clients(), &[A]);
+        assert_eq!(h.poll(&mut Port(&mut net, HOST), Role::Host, 10, b"y", b"M").broadcast, 1);
+        assert_eq!(h.clients(), vec![A]);
         // Leaving host mode forgets the clients.
-        h.poll(&mut Port(&mut net, HOST), Role::Off, 20, b"y");
+        h.poll(&mut Port(&mut net, HOST), Role::Off, 20, b"y", b"M");
         assert!(h.clients().is_empty());
+    }
+
+    #[test]
+    fn capabilities_and_motion_frames() {
+        let mut net = Net { connected: vec![(HOST, A), (HOST, B)], ..Default::default() };
+        let (mut h, mut a, mut b) = (HostSync::new(), HostSync::new(), HostSync::new());
+        a.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"", b"M");
+        b.poll(&mut Port(&mut net, B), Role::Client(HOST), 0, b"", b"");
+        h.poll(&mut Port(&mut net, HOST), Role::Host, 0, b"x", b"");
+        assert_eq!((h.clients_with(b'M'), h.clients().len()), (vec![A], 2));
+        let bodies = [[1.0, -2.5, 3.0, 0.1, 0.0, -0.2], [f32::NAN; 6]];
+        let m = motion_frame(7, &bodies);
+        let (id, got) = parse_motion(&m).unwrap();
+        assert_eq!((id, got.len(), got[0]), (7, 2, bodies[0]));
+        assert!(got[1].iter().all(|x| x.is_nan()));
+        assert_eq!(parse_motion(&m[..m.len() - 1]), None);
+        assert_eq!(parse_motion(&frame(STATE, b"x")), None);
+        assert_eq!(parse_motion(&motion_frame(1, &[])), Some((1, vec![])));
     }
 
     #[test]
@@ -229,7 +286,7 @@ mod tests {
         for m in [&b"SW\x02\x02new"[..], b"", b"S", b"XX\x01\x02"] {
             Port(&mut net, HOST).send(A, m);
         }
-        let p = c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"");
+        let p = c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"", b"M");
         assert_eq!((p.state, p.ignored), (None, 4));
     }
 }

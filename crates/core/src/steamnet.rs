@@ -21,8 +21,9 @@ const OFF_MSG_PEER: usize = 0x10;
 const OFF_MSG_RELEASE: usize = 0xB8;
 const IDENTITY_STEAM_ID: i32 = 16;
 const SEND_RELIABLE: i32 = 8;
+const SEND_UNRELIABLE_NO_NAGLE: i32 = 1;
 const STATE_CONNECTED: i32 = 3;
-const MAX_MESSAGE: usize = 4096;
+const MAX_MESSAGE: usize = 1 << 16;
 
 /// `SteamNetworkingIdentity` (136 bytes): type, size of the value, then the value.
 #[repr(C)]
@@ -91,6 +92,16 @@ pub fn connected(peer: u64) -> bool {
 
 /// One of the plugin's channels. Pick a number the game does not use (it uses 0..=3, knowledge/multiplayer.md).
 pub struct Channel(pub i32);
+
+impl Channel {
+    /// Sends `data` to `to` unreliably and at once (a stream whose next message replaces this
+    /// one). Check `connected(to)` first: a send to a peer without a session opens one. Returns
+    /// Steam's EResult (1 = OK, 0 = no interface).
+    pub fn send_unreliable(&self, to: u64, data: &[u8]) -> i32 {
+        let Some(i) = iface() else { return 0 };
+        unsafe { std::mem::transmute::<usize, Send>(slot(i, SLOT_SEND))(i, &Identity::steam(to), data.as_ptr(), data.len() as u32, SEND_UNRELIABLE_NO_NAGLE, self.0) }
+    }
+}
 
 impl Transport for Channel {
     fn send(&mut self, to: u64, data: &[u8]) -> bool {
