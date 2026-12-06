@@ -14,6 +14,7 @@ use stormworks_core::hang;
 pub mod body;
 pub mod fx;
 pub mod fxwing;
+pub mod gforce;
 pub mod marks;
 pub mod model;
 pub mod prop;
@@ -35,7 +36,11 @@ mod fxdraw;
 /// The effects' shaders (public for tools/wingsim, which draws them outside the game).
 pub mod fxglsl;
 #[cfg(windows)]
+mod gload;
+#[cfg(windows)]
 mod hooks;
+#[cfg(windows)]
+mod mechlink;
 #[cfg(windows)]
 mod overlay;
 #[cfg(windows)]

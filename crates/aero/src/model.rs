@@ -11,6 +11,17 @@ use crate::defs::Library;
 use crate::math::{v3, V3};
 use crate::vehicle::Comp;
 pub use crate::joints::{all_joint_links, joint_links, track_travel, turned_round, JointLink};
+
+/// The workbench joint settings the mechanisms plugin holds, by the joint's parent half position.
+#[derive(Clone, Debug, Default)]
+pub struct JointSettings {
+    /// Turning joints, degrees.
+    pub angles: HashMap<[i32; 3], f64>,
+    /// Sliding joints, metres.
+    pub offsets: HashMap<[i32; 3], f64>,
+    /// Parts whose sub-grid stays put.
+    pub fixed: HashSet<[i32; 3]>,
+}
 use crate::voxel::{Grid, EMPTY, INTERIOR, VOXEL_M};
 use crate::wing::{build_panels, panel_forces, skin_friction, Key, Panel, Role, WingFlow, MAX_DEFLECT};
 
@@ -526,19 +537,20 @@ impl Slipstream {
         const LINES: usize = 6;
         const STEPS: usize = 32;
         let len = 8.0 * self.radius;
-        // A weak wash (idling) is fainter: full strength from 30 m/s over the free stream.
-        let strength = (2.0 * self.vi / 30.0).clamp(0.15, 1.0);
+        // A weak wash (idling, or cruising: a few m/s over the free stream) is fainter, but stays
+        // readable; full strength from 30 m/s over the free stream.
+        let strength = 0.5 + 0.5 * (2.0 * self.vi / 30.0).clamp(0.0, 1.0);
         let side = if self.axis.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) };
         let e1 = self.axis.cross(side).norm();
         let e2 = self.axis.cross(e1);
         let at = |x: f64, r: f64, th: f64| self.hub - self.axis * x + (e1 * th.cos() + e2 * th.sin()) * r;
-        let fade = |x: f64| (1.0 - x / len).max(0.0).powi(2);
+        let fade = |x: f64| (1.0 - x / len).max(0.0).powf(1.5);
         let mut out = Vec::with_capacity(RINGS * AROUND + LINES * STEPS);
         for i in 0..RINGS {
             let x = len * i as f64 / RINGS as f64;
             let r = self.section(x).1;
             for k in 0..AROUND {
-                out.push((at(x, r, TAU * k as f64 / AROUND as f64), at(x, r, TAU * (k + 1) as f64 / AROUND as f64), (0.7 * strength * fade(x)) as f32, 2.0));
+                out.push((at(x, r, TAU * k as f64 / AROUND as f64), at(x, r, TAU * (k + 1) as f64 / AROUND as f64), (0.8 * strength * fade(x)) as f32, 2.0));
             }
         }
         let dx = len / STEPS as f64;
@@ -555,7 +567,7 @@ impl Slipstream {
                 th += circ / (r * r * speed) * dx;
                 let p = at(x, r, th);
                 let band = 0.5 + 0.5 * (TAU * (x - drift) / (1.5 * self.radius)).cos();
-                out.push((prev, p, (0.9 * strength * fade(x - 0.5 * dx) * (0.3 + 0.7 * band)) as f32, 2.0));
+                out.push((prev, p, (strength * fade(x - 0.5 * dx) * (0.4 + 0.6 * band)) as f32, 2.5));
                 prev = p;
             }
         }
@@ -574,6 +586,10 @@ impl Slipstream {
         (rv.len() <= tube).then_some((speed, rv))
     }
 }
+
+/// Blade angle at 0.75 R per unit pitch input (collective), rad: full input feathers the blades
+/// at 90°. The game's own is 0.75 (43°, `knowledge/vehicle-model.md`); `blur` draws ours.
+pub const BLADE_PITCH_RAD: f64 = std::f64::consts::FRAC_PI_2;
 
 /// Cyclic blade angle per unit input, rad.
 const CYCLIC_RAD: f64 = 0.2;
@@ -821,7 +837,7 @@ impl Model {
         // The game has no left-handed blades, so the trailing edge leading is not held against it.
         let back = s.w < 0.0;
         let spin = u.spin * if back { -1.0 } else { 1.0 } * if s.flip { -1.0 } else { 1.0 };
-        let beta = 0.75 * s.pitch.clamp(-1.0, 1.0);
+        let beta = BLADE_PITCH_RAD * s.pitch.clamp(-1.0, 1.0);
         let mut cyclic = V3::ZERO;
         if u.def.rotor() {
             let t = lb.dir_to_world(u.ex) * s.cyclic[0] + lb.dir_to_world(u.ez) * s.cyclic[1];
@@ -1175,16 +1191,24 @@ impl Model {
         Model { comps, grid, body, panels, panel_of, wing_of, separate, wing_rank, fin_live, fin_comp, fin_of, mass, com, inertia, s_ref, mac_ref, b_ref, props, bluff, main_body, silhouette, tips, joints, poses: Vec::new(), settings: Vec::new() }
     }
 
-    /// The workbench's vehicle with its joints at their workbench angles (`pose::vehicle_poses`):
+    /// The workbench's vehicle with its joints at their workbench angles (`pose::vehicle_poses`),
+    /// grown out from the sub-grids chosen to stay put as the mechanisms plugin does (`Report::new`):
     /// panels, centre of mass and inertia move with their bodies, and `eval` places the bluff
     /// bodies the same way. Workbench only: in flight the game poses the bodies.
     /// shortcut: interactions between panels, wing roots on the fuselage and the fuselage's
     /// sections stay as built (flight does the same with a swung wing).
-    /// `angles` (degrees) and `offsets` (metres) by the joint's parent half position.
-    pub fn posed(mut self, angles: &HashMap<[i32; 3], f64>, offsets: &HashMap<[i32; 3], f64>, lib: &mut Library) -> Model {
-        self.settings = crate::pose::joint_settings(&self.joints, &self.comps, angles, offsets);
+    pub fn posed(mut self, js: &JointSettings, lib: &mut Library) -> Model {
+        let all = all_joint_links(&self.comps, lib);
+        let mut chosen: Vec<usize> = self.comps.iter().filter(|c| js.fixed.contains(&c.pos)).map(|c| c.body as usize).collect();
+        chosen.sort_unstable();
+        chosen.dedup();
+        if !chosen.is_empty() {
+            self.joints = crate::joints::tree_links(all.clone(), &self.comps, &chosen);
+        }
+        let links: Vec<JointLink> = all.into_iter().chain(crate::joints::welds(&self.joints, &chosen)).collect();
+        self.settings = crate::pose::joint_settings(&self.joints, &self.comps, &js.angles, &js.offsets);
         let n = crate::pose::body_count(&self.comps);
-        self.settings = crate::pose::workbench_settings(&self.joints, &all_joint_links(&self.comps, lib), n, &self.settings).0;
+        self.settings = crate::pose::workbench_settings(&self.joints, &links, n, &self.settings).0;
         let poses = crate::pose::body_poses(&self.joints, n, &|i, _| self.settings[i]);
         if poses.iter().all(|p| *p == crate::pose::Pose::IDENTITY) {
             return self;
@@ -1797,7 +1821,7 @@ mod tests {
         let piston = links.iter().find(|l| l.child == 2).unwrap();
         assert!(piston.slide && (piston.axis - v3(0.0, 0.0, -1.0)).len() < 1e-9 && piston.travel == (-0.5, 0.5), "{piston:?}");
         let offsets = HashMap::from([([0, 0, 0], 3.0), ([10, 0, 0], -0.2)]);
-        let m = Model::build(comps, &mut lib, &Designations::default()).posed(&HashMap::new(), &offsets, &mut lib);
+        let m = Model::build(comps, &mut lib, &Designations::default()).posed(&JointSettings { offsets, ..Default::default() }, &mut lib);
         assert!((m.poses[1].trans - v3(-0.25, 0.0, 0.0)).len() < 1e-9, "clamped to the track's end: {:?}", m.poses[1]);
         assert!((m.poses[2].trans - v3(0.0, 0.0, 0.2)).len() < 1e-9, "piston pulled in 0.2 m: {:?}", m.poses[2]);
     }
@@ -1815,13 +1839,32 @@ mod tests {
         let c0 = flat.eval(&cond, &mut flat.fresh_stall());
         for deg in [-30.0, 30.0] {
             let angles: HashMap<[i32; 3], f64> = swing.iter().map(|l| (flat.comps[l.comp].pos, deg)).collect();
-            let m = build(&mut lib).posed(&angles, &HashMap::new(), &mut lib);
+            let m = build(&mut lib).posed(&JointSettings { angles, ..Default::default() }, &mut lib);
             let c = m.eval(&cond, &mut m.fresh_stall());
             eprintln!("{deg:+}°: com {:.3?} (was {:.3?}), CL {:.4} (was {:.4}), Cm {:.4} (was {:.4}), Croll {:.5} (was {:.5})", m.com, flat.com, c.cl, c0.cl, c.cm, c0.cm, c.croll, c0.croll);
             assert!((m.com.y - flat.com.y).abs() < 1e-6 && (m.com.x - flat.com.x).abs() > 1e-3, "CoM moves along, not across");
             assert!((c.cl - c0.cl).abs() > 1e-4 && (c.croll - c0.croll).abs() < 2e-4, "the lift changes, the roll does not");
         }
-        assert_eq!(build(&mut lib).posed(&HashMap::new(), &HashMap::new(), &mut lib).poses.len(), 0, "unposed stays as built");
+        assert_eq!(build(&mut lib).posed(&JointSettings::default(), &mut lib).poses.len(), 0, "unposed stays as built");
+    }
+
+    #[test]
+    fn the_sub_grid_chosen_fixed_stays_put() {
+        let (mut lib, appdata) = crate::defs::test_library();
+        let Ok(text) = std::fs::read_to_string(appdata.join("data/vehicles/swing wing mechanism.xml")) else { return };
+        let comps = crate::vehicle::parse_vehicle_xml(&text);
+        let m = Model::build(comps.clone(), &mut lib, &Designations::default());
+        let link = m.joints.iter().find(|l| l.slide).expect("a sliding joint").clone();
+        let offsets = HashMap::from([(m.comps[link.comp].pos, 0.25)]);
+        let moved = |m: &Model| (0..m.poses.len()).filter(|&b| m.poses[b] != crate::pose::Pose::IDENTITY).collect::<Vec<_>>();
+        let free = Model::build(comps.clone(), &mut lib, &Designations::default()).posed(&JointSettings { offsets: offsets.clone(), ..Default::default() }, &mut lib);
+        let lowest = (0..free.poses.len()).find(|b| !moved(&free).contains(b)).unwrap();
+        // Fix a part on a sub-grid that moved without a choice: that one stays, the rest move.
+        let pick = moved(&free)[0];
+        let fixed = std::collections::HashSet::from([m.comps.iter().find(|c| c.body as usize == pick).unwrap().pos]);
+        let held = Model::build(comps, &mut lib, &Designations::default()).posed(&JointSettings { offsets, fixed, ..Default::default() }, &mut lib);
+        eprintln!("moved without a choice {:?}, with body {pick} fixed {:?}", moved(&free), moved(&held));
+        assert!(!moved(&held).contains(&pick) && moved(&held).contains(&lowest), "the fixed sub-grid stays, the other moves");
     }
 
     #[test]

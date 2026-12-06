@@ -90,6 +90,9 @@ pub(crate) struct Overlay {
     model: Option<Arc<Model>>,
     faces: Arc<Vec<Face>>,
     model_dirty: bool,
+    /// The mechanisms plugin's marks generation last seen (None: not loaded), and when polled.
+    mech_gen: Option<u64>,
+    mech_polled: Option<std::time::Instant>,
     building: Arc<AtomicBool>,
     built: Arc<Mutex<Option<Built>>>,
 
@@ -196,6 +199,8 @@ impl Overlay {
             faces_gen: None,
             merge_from: None,
             model_dirty: false,
+            mech_gen: None,
+            mech_polled: None,
             building: Arc::new(AtomicBool::new(false)),
             built: Arc::new(Mutex::new(None)),
             sweep_mach: false,
@@ -596,6 +601,15 @@ impl Overlay {
             self.model_dirty = true;
             self.sync_marks();
         }
+        // Joint settings changed in the mechanisms plugin (or it was loaded or unloaded).
+        if self.mech_polled.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(250)) {
+            self.mech_polled = Some(std::time::Instant::now());
+            let g = crate::mechlink::gen();
+            if g != self.mech_gen {
+                self.mech_gen = g;
+                self.model_dirty = true;
+            }
+        }
         if !self.model_dirty || self.building.load(Ordering::Acquire) {
             return;
         }
@@ -606,14 +620,19 @@ impl Overlay {
         self.building.store(true, Ordering::Release);
         let (lib, des, building, built) = (self.lib.clone(), self.des.clone(), self.building.clone(), self.built.clone());
         let gen = self.snapshot.as_ref().map_or(0, |s| s.gen as u64);
+        let ptrs = self.snapshot.as_ref().map(|s| s.ptrs.clone()).unwrap_or_default();
         let _ = std::thread::Builder::new().name("aero-build".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _fault = crate::fault::enter(crate::fault::stage::ANALYSIS);
                 let mut lib = lib.lock().unwrap_or_else(|p| p.into_inner());
                 let t = std::time::Instant::now();
-                // shortcut: as built; the joints' workbench settings live in the mechanisms plugin's
-                // `mech` attribute. To analyse at the pose, export them from its DLL into `Model::posed`.
+                // At the workbench joint settings the mechanisms plugin holds; as built without it.
+                let joints = crate::mechlink::joints(&comps, &ptrs);
                 let model = Model::build(comps, &mut lib, &des);
+                let model = match &joints {
+                    Some(js) => model.posed(js, &mut lib),
+                    None => model,
+                };
                 let mut faces = view::faces(&model.grid);
                 // Workbench pose: each face where its body is turned to (`Model::posed`).
                 for f in &mut faces {
@@ -623,12 +642,16 @@ impl Overlay {
                     }
                 }
                 log_line(&format!(
-                    "model: {} comps, {} voxels, {} panels, {} faces, missing defs {:?}, {} ms",
+                    "model: {} comps, {} voxels, {} panels, {} faces, missing defs {:?}, {}, {} ms",
                     model.comps.len(),
                     model.grid.count_filled(),
                     model.panels.len(),
                     faces.len(),
                     model.grid.missing,
+                    match &joints {
+                        None => "as built (mechanisms plugin not loaded)".to_string(),
+                        Some(_) => format!("{} of {} bodies posed", model.poses.iter().filter(|p| **p != crate::pose::Pose::IDENTITY).count(), model.poses.len()),
+                    },
                     t.elapsed().as_millis()
                 ));
                 Built { model, faces, gen }
@@ -1535,7 +1558,7 @@ impl Overlay {
                 }
                 let need = p - setting;
                 let out = !(-1.0..=1.0).contains(&need);
-                let vals = [format!("{need:.2}"), format!("{:.1}°", (0.75 * p).to_degrees()), format!("{:.1} kN", thrust / 1000.0), format!("{:.0} kW", power / 1000.0)];
+                let vals = [format!("{need:.2}"), format!("{:.1}°", (crate::model::BLADE_PITCH_RAD * p).to_degrees()), format!("{:.1} kN", thrust / 1000.0), format!("{:.0} kW", power / 1000.0)];
                 for (i, v) in vals.iter().enumerate() {
                     ui.table_set_column_index(1 + i);
                     right(ui, v, if i > 0 { None } else if out { Some(WARN) } else { Some(CL_COLOR) });
@@ -1573,7 +1596,7 @@ impl Overlay {
     fn tab_settings(&mut self, ui: &Ui) {
         use crate::flight::{ENABLED, GROUND, PROPS, VRS};
         const FLY_TIP: &str = "Replace stock aerodynamics with the custom flight model (wings, aerofoils, fuselage lift/drag, and propellers/rotors). Water physics are unchanged.";
-        const PROPS_TIP: &str = "Simulate propellers and rotors with blade-element theory, including blade pitch, stall, engine load, and propwash over wings and tails. When off, stock propellers are used with custom wing and fuselage physics.";
+        const PROPS_TIP: &str = "Simulate propellers and rotors with blade-element theory, including blade pitch, stall, engine load, and propwash over wings and tails.";
         const VRS_TIP: &str = "Simulate vortex ring state when a rotor descends into its own downwash, causing lift loss that worsens with collective. Recover by moving forward or sideways.";
         const ADDON_TIP: &str = "Apply the custom flight model to addon and mission (NPC) vehicles. When off, NPC vehicles use stock aerodynamics unless they have wing marks or a per-vehicle override.";
         const GROUND_TIP: &str = "Reduce induced drag when wings are within roughly one wingspan of the ground or water.";
@@ -1603,6 +1626,8 @@ impl Overlay {
             saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, setting(S_VRS), (props.0 && host, props.1 && vehicle), Some(&mut des.sw.vrs));
             saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
             saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
+            const G_TIP: &str = "Simulate G-force vision effects, blackout, and damage on seated players.";
+            saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(crate::flight::S_GFORCE), (fly.0 && host, false), None);
         }
         ui.dummy([0.0, 6.0]);
         heading(ui, "Display");
@@ -2127,7 +2152,7 @@ fn draw_force_arrows(ui: &Ui) {
                 arrow(hub, scaled(dir(p.force), 4.0), if p.thrust < 0.0 { [1.0, 0.25, 0.2, 1.0] } else { [1.0, 0.3, 1.0, 1.0] }, 4.0);
             }
             if let Some((axis, [radius, v0, vi, circ])) = p.wash {
-                draw_propwash(ui, &vp, size, crate::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
+                draw_propwash(&dl, ui.time(), &vp, size, crate::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
             }
         }
         let lift = v.arrows.iter().fold(V3::ZERO, |s, a| s + a.lift);
@@ -2137,11 +2162,11 @@ fn draw_force_arrows(ui: &Ui) {
     }
 }
 
-/// A propeller's slipstream (`Slipstream::wash_lines`) through the main camera.
-fn draw_propwash(ui: &Ui, vp: &[f64; 16], size: [f32; 2], sl: crate::model::Slipstream, circ: f64) {
-    let dl = ui.get_background_draw_list();
+/// A propeller's slipstream (`Slipstream::wash_lines`) through the main camera, on the arrows'
+/// draw list (imgui allows one borrow of the background list at a time: a second panics).
+fn draw_propwash(dl: &imgui::DrawListMut, time: f64, vp: &[f64; 16], size: [f32; 2], sl: crate::model::Slipstream, circ: f64) {
     let (mut drawn, mut total) = (0u32, 0u32);
-    for (a, b, alpha, thick) in sl.wash_lines(circ, ui.time()) {
+    for (a, b, alpha, thick) in sl.wash_lines(circ, time) {
         total += 1;
         if let (Some(a), Some(b)) = (view::project(vp, a, size), view::project(vp, b, size)) {
             drawn += 1;

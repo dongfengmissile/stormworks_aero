@@ -280,12 +280,192 @@ void main() {
 }
 ");
 
+/// Floats per vertex of a propeller disc's box (`DISC_VERTEX`).
+pub const DISC_ATTRS: [usize; 2] = [3, 3];
+const _: () = assert!(crate::defs::DISC_BANDS == 48, "DISC_FRAGMENT's ring count");
+
+pub const DISC_VERTEX: &str = "#version 330
+layout(location = 0) in vec3 pos;
+layout(location = 1) in vec3 local;
+uniform mat4 view_proj;
+out vec3 v_local;
+out float v_w;
+void main() {
+    gl_Position = view_proj * vec4(pos, 1.0);
+    v_w = gl_Position.w;
+    v_local = local;
+}
+";
+
+// A spinning propeller as the eye sees it (`blur::Disc`): the slab the blades sweep, each ring as
+// deep along the shaft as its blade section at the drawn pitch, marched through along the view
+// ray. Each ring in the blades' colour, covered as much as the blades sweep over it while the eye
+// takes the picture (blurred blades at low revs, an even disc with a faint trace of them at high),
+// lit with the blades' own face angle there (the sun glints off the side where they face it), in
+// fine concentric streaks. Drawn on the box's far faces only, so it shows with the eye inside.
+pub const DISC_FRAGMENT: &str = concat!("#version 330
+in vec3 v_local; // in the disc's frame, tip radii: along disc_e1, disc_up × disc_e1, disc_up
+in float v_w;
+uniform sampler2D gdepth;
+uniform vec2 target_size;
+uniform float fog_density;
+uniform vec4 rings[48];   // linear colour, share of the ring one blade covers seen along the shaft
+uniform vec4 normals[48]; // the blades' face normal: across the ring, along disc_up, along the turn
+uniform vec4 slabs[48];   // the blades' depth along the shaft, its middle (tip radii)
+uniform vec3 disc_up;
+uniform vec3 disc_e1;
+uniform vec4 disc_spin;   // first blade's angle from disc_e1, smear angle (signed: the way they turn), angle between blades, fade-in
+uniform vec4 disc_eye;    // the eye in the disc's frame
+uniform vec4 disc_box;    // slab bottom and top along the shaft
+uniform vec3 sun_dir;     // the way the light travels
+uniform vec3 sun_rgb;
+uniform vec3 moon_dir;
+uniform vec3 moon_rgb;
+uniform vec3 amb_low;
+uniform vec3 amb_high;
+out vec4 color_out;
+", noise_glsl!(), scene_w_glsl!(), "
+// Drawn this much stronger than the real time-average (1: as faint as the eye sees it).
+const float GAIN = 2.0;
+// The blade pattern left at full speed (0: an even disc, as the eye sees it).
+const float TRACE = 0.35;
+// Blade paint: gloss and reflectance at normal incidence.
+const float ROUGH = 0.45;
+const float F0 = 0.04;
+const float PI = 3.14159265;
+// Steps along the view ray: one per four rings crossed or fifth of the slab's depth.
+const int MAX_STEPS = 24;
+
+float overlap(float a, float b, float c, float d) {
+    return max(0.0, min(b, d) - max(a, c));
+}
+
+// The game's sun term (light.glslf: diffuse + GGX specular, l·n applied twice to the specular).
+vec3 lit(vec3 dir, vec3 rgb, vec3 n, vec3 v, vec3 albedo, float gloss) {
+    float l_dot_n = max(0.0, -dot(dir, n));
+    vec3 h = normalize(v - dir);
+    float n_dot_h = max(0.0, dot(n, h));
+    float l_dot_h = max(0.0, -dot(dir, h));
+    float a2 = ROUGH * ROUGH * ROUGH * ROUGH;
+    float d = (n_dot_h * a2 - n_dot_h) * n_dot_h + 1.0;
+    float spec = F0 + (1.0 - F0) * pow(1.0 - l_dot_h, 5.0);
+    spec *= a2 / (PI * d * d);
+    return rgb * l_dot_n * (albedo + PI * spec * l_dot_n * gloss);
+}
+
+void main() {
+    vec3 e = disc_eye.xyz;
+    vec3 d = v_local - e;
+    float t_frag = length(d);
+    d /= max(t_frag, 1e-6);
+    // The ray through the box: only its far face draws (once per pixel, the eye in it or not).
+    vec3 safe = vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
+    vec3 t_lo = (vec3(-1.0, -1.0, disc_box.x) - e) / safe;
+    vec3 t_hi = (vec3(1.0, 1.0, disc_box.y) - e) / safe;
+    vec3 t_near = min(t_lo, t_hi);
+    vec3 t_far = max(t_lo, t_hi);
+    float t_out = min(min(t_far.x, t_far.y), t_far.z);
+    float t_in = max(max(max(t_near.x, t_near.y), t_near.z), 0.0);
+    if (abs(t_frag - t_out) > 1e-3 * t_frag + 1e-4) discard;
+    // Within the tip circle.
+    float qa = dot(d.xy, d.xy);
+    float qb = dot(e.xy, d.xy);
+    float qc = dot(e.xy, e.xy) - 1.0;
+    if (qa > 1e-9) {
+        float q = qb * qb - qa * qc;
+        if (q <= 0.0) discard;
+        q = sqrt(q);
+        t_in = max(t_in, (-qb - q) / qa);
+        t_out = min(t_out, (-qb + q) / qa);
+    } else if (qc > 0.0) {
+        discard;
+    }
+    // Not past the scene: view depth grows along the ray as at this pixel.
+    float scene = scene_w();
+    float w_per_t = v_w / max(t_frag, 1e-6);
+    t_out = min(t_out, scene / max(w_per_t, 1e-9));
+    if (t_out <= t_in) discard;
+
+    float period = disc_spin.z;
+    float s = abs(disc_spin.y);
+    float sx = max(min(s, 0.75 * period), 1e-3);
+    float keep = mix(1.0, TRACE, clamp((s - 0.5 * period) / (0.25 * period), 0.0, 1.0));
+    float turn = disc_spin.y < 0.0 ? -1.0 : 1.0;
+    vec3 side = cross(disc_up, disc_e1);
+    float span = t_out - t_in;
+    int steps = clamp(int(ceil(length(d.xy) * span * 12.0 + abs(d.z) * span / max(0.2 * (disc_box.y - disc_box.x), 1e-4))), 3, MAX_STEPS);
+    float dt = span / float(steps);
+    // Fine concentric streaks, wavering round the disc (fixed to the part: no flicker); how they
+    // waver and how strong they are taken once, at the middle of the ray's way through.
+    vec2 mid = (e + d * (t_in + 0.5 * span)).xy;
+    float waver = 2.0 * noise(mid * 3.0 + 11.0);
+    float streaky = noise(mid * 2.0 + 5.0);
+    float trans = 1.0;
+    vec3 albedo = vec3(0.0);
+    vec3 normal = vec3(0.0);
+    float gloss = 0.0;
+    for (int k = 0; k < MAX_STEPS; k++) {
+        if (k >= steps) break;
+        float t = t_in + (float(k) + 0.5) * dt;
+        vec3 p = e + d * t;
+        float r = length(p.xy);
+        float fr = r * 48.0 - 0.5;
+        if (fr >= 48.0) continue;
+        int i = int(floor(fr));
+        float u = i < 0 ? 0.0 : fr - float(i);
+        int lo = clamp(i, 0, 47);
+        int hi = min(i + 1, 47);
+        vec4 ring = mix(rings[lo], i + 1 < 48 ? rings[hi] : vec4(rings[lo].rgb, 0.0), u);
+        if (ring.a <= 0.0) continue;
+        vec2 slab = mix(slabs[lo].xy, slabs[hi].xy, u);
+        float depth = max(slab.x, 1e-4);
+        float dz = abs(p.z - slab.y);
+        float wz = 1.0 - smoothstep(0.25 * depth, 0.75 * depth, dz);
+        if (wz <= 0.0) continue;
+        float streak = mix(1.0, 0.55 + 0.9 * noise(vec2(r * 55.0 + waver, 0.5)), streaky);
+        // Time-averaged cover: each blade smeared over the angle it turned through. Past 3/4 of
+        // the angle between blades the smear stops growing and fades to an even disc but for TRACE.
+        float w = min(2.0 * PI * ring.a, period);
+        float behind = mod(turn * (disc_spin.x - atan(p.y, p.x)), period);
+        float sector = 0.0;
+        for (int j = -1; j <= 1; j++) {
+            float c = behind + float(j) * period;
+            sector += overlap(c - 0.5 * w, c + 0.5 * w, 0.0, sx);
+        }
+        float f = min(mix(w / period, sector / sx, keep) * mix(1.0, streak, 0.4), 0.97);
+        // Spread through the blades' depth: straight along the shaft it adds up to f.
+        float sigma = -log(1.0 - f) * GAIN / depth;
+        float soft = clamp((scene - w_per_t * t) / 0.05, 0.0, 1.0);
+        float a = (1.0 - exp(-sigma * wz * dt)) * soft;
+        if (a <= 0.0) continue;
+        vec3 radial = r > 1e-4 ? (p.x * disc_e1 + p.y * side) / r : disc_e1;
+        vec3 nb = mix(normals[lo].xyz, normals[hi].xyz, u);
+        float wt = trans * a;
+        albedo += wt * ring.rgb;
+        normal += wt * (nb.x * radial + nb.y * disc_up + nb.z * cross(disc_up, radial));
+        gloss += wt * streak;
+        trans *= 1.0 - a;
+        if (trans < 0.005) break;
+    }
+    float cover = 1.0 - trans;
+    float alpha = cover * disc_spin.w;
+    if (alpha <= 0.002) discard;
+    albedo /= cover;
+    gloss /= cover;
+    vec3 n = dot(normal, normal) > 1e-10 ? normalize(normal) : disc_up;
+    vec3 v = -normalize(d.x * disc_e1 + d.y * side + d.z * disc_up);
+    vec3 col = albedo * mix(amb_low, amb_high, n.y * 0.5 + 0.5) + lit(sun_dir, sun_rgb, n, v, albedo, gloss) + lit(moon_dir, moon_rgb, n, v, albedo, gloss);
+    float k = 1.0 / exp(w_per_t * t_in * fog_density);
+    color_out = vec4(col * alpha, alpha) * k;
+}
+");
+
 #[cfg(test)]
 mod tests {
     /// The shaders compile (skipped without glslangValidator).
     #[test]
     fn shaders_compile() {
-        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT)] {
+        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT), ("d.vert", super::DISC_VERTEX), ("d.frag", super::DISC_FRAGMENT)] {
             let path = std::env::temp_dir().join(format!("aero_fx_{name}"));
             std::fs::write(&path, src).unwrap();
             let Ok(out) = std::process::Command::new("glslangValidator").arg(&path).output() else { return };

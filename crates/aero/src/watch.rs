@@ -223,6 +223,8 @@ pub(crate) unsafe extern "system" fn sync_detour(c: usize, block: usize, a3: usi
 /// streaming and the listener read it outside this call).
 pub(crate) unsafe extern "system" fn build_frame_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> usize {
     let Some(&orig) = ORIGINAL_BUILD_FRAME.get() else { return 0 };
+    // The g-force vision edits the view this call publishes.
+    let _building = crate::gload::BuildFrame::enter(s);
     let at = (s + OFF_SIM_SCENE_ANCHOR_POS) as *mut [f64; 3];
     let pos = TARGET
         .lock()

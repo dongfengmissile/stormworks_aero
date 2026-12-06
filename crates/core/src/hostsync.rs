@@ -31,6 +31,7 @@ const VERSION: u8 = 1;
 const HELLO: u8 = 1;
 const STATE: u8 = 2;
 const MOTION: u8 = 3;
+const GLOAD: u8 = 4;
 /// Hello every second until the host answers (it may still be loading the world), then rarely: a
 /// host that restarted its plugin has forgotten who said hello.
 const HELLO_FAST_MS: u64 = 1000;
@@ -174,6 +175,42 @@ pub fn parse_motion(m: &[u8]) -> Option<(u32, Vec<[f32; 6]>)> {
     Some((u32::from_le_bytes([*a, *b, *c, *d]), (0..n).map(|k| std::array::from_fn(|j| f(6 * k + j))).collect()))
 }
 
+/// One seated player's g state as a host sends it: vision darkening, colour loss, red tint and
+/// control (0..=255 each for 0..1), and whether the pilot is out cold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GState {
+    /// The player's character id (the game's own, the same on every machine).
+    pub char_id: u32,
+    pub dark: u8,
+    pub desat: u8,
+    pub red: u8,
+    pub control: u8,
+    pub out: bool,
+}
+
+/// The g state of every seated player that has one.
+pub fn gload_frame(states: &[GState]) -> Vec<u8> {
+    let n = states.len().min(u16::MAX as usize);
+    let mut p = Vec::with_capacity(2 + 9 * n);
+    p.extend_from_slice(&(n as u16).to_le_bytes());
+    for g in &states[..n] {
+        p.extend_from_slice(&g.char_id.to_le_bytes());
+        p.extend_from_slice(&[g.dark, g.desat, g.red, g.control, g.out as u8]);
+    }
+    frame(GLOAD, &p)
+}
+
+/// `gload_frame`'s states; None for anything else.
+pub fn parse_gload(m: &[u8]) -> Option<Vec<GState>> {
+    let Some((GLOAD, [n0, n1, rest @ ..])) = parse(m) else { return None };
+    let n = u16::from_le_bytes([*n0, *n1]) as usize;
+    (rest.len() == 9 * n).then(|| {
+        rest.chunks_exact(9)
+            .map(|c| GState { char_id: u32::from_le_bytes([c[0], c[1], c[2], c[3]]), dark: c[4], desat: c[5], red: c[6], control: c[7], out: c[8] & 1 != 0 })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +325,19 @@ mod tests {
         }
         let p = c.poll(&mut Port(&mut net, A), Role::Client(HOST), 0, b"", b"M");
         assert_eq!((p.state, p.ignored), (None, 4));
+    }
+
+    #[test]
+    fn gload_round_trip() {
+        let g = [
+            GState { char_id: 7, dark: 255, desat: 128, red: 0, control: 0, out: true },
+            GState { char_id: 0x0102_0304, dark: 1, desat: 2, red: 3, control: 255, out: false },
+        ];
+        let m = gload_frame(&g);
+        assert_eq!(parse_gload(&m).unwrap(), g);
+        assert_eq!(parse_gload(&gload_frame(&[])).unwrap(), vec![]);
+        assert!(parse_gload(&m[..m.len() - 1]).is_none());
+        assert!(parse_gload(&motion_frame(1, &[])).is_none());
+        assert!(parse_motion(&m).is_none());
     }
 }

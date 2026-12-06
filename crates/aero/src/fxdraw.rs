@@ -52,6 +52,9 @@ extern "system" {
 }
 
 /// Hooks `gl_set_depth_test_mask` for the effects. `Err`: the log line.
+/// The pass is hooked in (and its shaders not known to have failed): propeller discs can be drawn.
+pub(crate) static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     use crate::offsets::*;
     let (at, site) = (base + RVA_GL_SET_DEPTH_TEST_MASK, base + RVA_FX_CALL_SITE);
@@ -63,6 +66,7 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     RET_SITE.store(site + FX_CALL_SITE_BYTES.len() + 4, Ordering::SeqCst);
     minhook::MinHook::enable_hook(at as *mut c_void).map_err(|e| format!("effects: enable hook: {e:?}"))?;
     log_line(&format!("effects: drawing at {site:#x}"));
+    INSTALLED.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -87,8 +91,14 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
             }
         }
     }
+    let discs = crate::blur::live_discs();
+    for d in &discs {
+        if d.body != 0 && !track.contains(&d.body) {
+            track.push(d.body);
+        }
+    }
     *crate::drawcap::TRACK_FX.lock().unwrap_or_else(|p| p.into_inner()) = track;
-    if snaps.is_empty() {
+    if snaps.is_empty() && discs.is_empty() {
         return;
     }
     let (Some(vp), Some((alpha, _))) = (crate::flight::main_viewproj(), crate::flight::render_frame()) else {
@@ -135,7 +145,16 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
     let mesh = crate::fx::ribbon_mesh(&snaps, eye, alpha as f64, &head);
     let anchor = |body: usize, local: crate::math::V3| drawn(body, local).map(|d| d.0);
     let clouds = crate::fxwing::cloud_mesh(&snaps, eye, alpha as f64, &anchor);
-    if mesh.is_empty() && clouds.is_empty() {
+    let disc_draws: Vec<_> = discs.iter().map(|d| disc_draw(d, eye, alpha as f64, &anchor)).collect();
+    if log_now {
+        log_line(&format!(
+            "rotor blur: {} discs, hub moved within its body by up to {} mm between frame builds (0: placed exactly); at 0.75 R: {}",
+            discs.len(),
+            crate::blur::DISC_DRIFT_MM.swap(0, Ordering::Relaxed),
+            discs.iter().map(|d| format!("{:.0} mm deep, cover {:.3}", d.slabs[36][0] as f64 * d.radius * 1000.0, d.rings[0][36][3])).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if mesh.is_empty() && clouds.is_empty() && disc_draws.is_empty() {
         return;
     }
     let target = read_usize_at(rt_set + 8);
@@ -155,8 +174,67 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
             log_line(&format!("effects: light sun {:.2?} ambient {:.2?}..{:.2?}", light.sun, light.amb_low, light.amb_high));
         }
         // Mist under the trails: both are see-through, the trails mostly off the wing.
-        r.draw(&r.clouds, clouds.as_flattened(), &CLOUD_ATTRS, &rel, size, depth, fog, &light);
-        r.draw(&r.ribbons, mesh.as_flattened(), &RIBBON_ATTRS, &rel, size, depth, fog, &light);
+        r.draw(&r.clouds, clouds.as_flattened(), &CLOUD_ATTRS, &rel, size, depth, fog, &light, None);
+        r.draw(&r.ribbons, mesh.as_flattened(), &RIBBON_ATTRS, &rel, size, depth, fog, &light, None);
+        for d in &disc_draws {
+            r.draw(&r.discs, &d.box_mesh, &DISC_ATTRS, &rel, size, depth, fog, &light, Some(d));
+        }
+    }
+}
+
+/// A propeller disc's box (`DISC_ATTRS`, camera-relative) and the uniforms of the side the eye
+/// is on (`fxglsl::DISC_FRAGMENT`).
+struct DiscDraw<'a> {
+    box_mesh: [f32; 216],
+    rings: &'a crate::blur::DiscRings,
+    normals: &'a crate::blur::DiscRings,
+    slabs: &'a crate::blur::DiscRings,
+    up: [f32; 3],
+    e1: [f32; 3],
+    spin: [f32; 4],
+    eye: [f32; 4],
+    slab: [f32; 4],
+}
+
+/// A propeller disc (`blur::Disc`) round its hub: on its body where the game draws it (`anchor`),
+/// else between its last two builds by `alpha`; the blades turned by `alpha` between builds too.
+fn disc_draw<'a>(d: &'a crate::blur::Disc, eye: crate::math::V3, alpha: f64, anchor: &dyn Fn(usize, crate::math::V3) -> Option<crate::math::V3>) -> DiscDraw<'a> {
+    let centre = anchor(d.body, d.local);
+    let dir = |l: crate::math::V3| centre.and_then(|c| anchor(d.body, d.local + l).map(|a| a - c)).filter(|v| v.len() > 0.5).map(|v| v.norm());
+    let up = dir(d.up_local).unwrap_or(d.up_world);
+    let e1 = dir(d.ref_local).unwrap_or(d.ref_world);
+    let e1 = (e1 - up * e1.dot(up)).norm();
+    let e2 = up.cross(e1);
+    let centre = centre.unwrap_or(d.world.0 + (d.world.1 - d.world.0) * alpha);
+    let rel = centre - eye;
+    // The box round the slab, two triangles a face (no culling: the shader keeps the far faces).
+    let corner = |c: usize| {
+        let l = [if c & 1 == 0 { -1.0 } else { 1.0 }, if c & 2 == 0 { -1.0 } else { 1.0 }, if c & 4 == 0 { d.slab.0 as f64 } else { d.slab.1 as f64 }];
+        let p = rel + (e1 * l[0] + e2 * l[1] + up * l[2]) * d.radius;
+        [p.x as f32, p.y as f32, p.z as f32, l[0] as f32, l[1] as f32, l[2] as f32]
+    };
+    let faces = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
+    let mut box_mesh = [0.0; 216];
+    for (f, q) in faces.iter().enumerate() {
+        for (k, c) in [q[0], q[1], q[2], q[0], q[2], q[3]].into_iter().enumerate() {
+            box_mesh[36 * f + 6 * k..36 * f + 6 * k + 6].copy_from_slice(&corner(c));
+        }
+    }
+    let turn = (d.phase.1 - d.phase.0 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    // The eye on the up side sees the faces turned up (side 0).
+    let s = (rel.dot(up) > 0.0) as usize;
+    let f = |v: crate::math::V3| [v.x as f32, v.y as f32, v.z as f32];
+    let r = d.radius.max(1e-3);
+    DiscDraw {
+        box_mesh,
+        rings: &d.rings[s],
+        normals: &d.normals[s],
+        slabs: &d.slabs,
+        up: f(up),
+        e1: f(e1),
+        spin: [(d.phase.0 + turn * alpha) as f32, d.sweep as f32, d.period as f32, d.fade],
+        eye: [(-rel.dot(e1) / r) as f32, (-rel.dot(e2) / r) as f32, (-rel.dot(up) / r) as f32, 0.0],
+        slab: [d.slab.0, d.slab.1, 0.0, 0.0],
     }
 }
 
@@ -164,9 +242,14 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
 /// as the light pass uploads them.
 #[derive(Clone, Copy, Default)]
 struct Light {
+    /// Sun and moon together (the mist and trails), then each with its direction (the discs).
     sun: [f32; 3],
     amb_low: [f32; 3],
     amb_high: [f32; 3],
+    sun_dir: [f32; 3],
+    sun_rgb: [f32; 3],
+    moon_dir: [f32; 3],
+    moon_rgb: [f32; 3],
 }
 
 unsafe fn read_light(view: usize) -> Light {
@@ -179,14 +262,22 @@ unsafe fn read_light(view: usize) -> Light {
     };
     let sun_i = (1.0 - (1.0 - f(OFF_VIEW_SUN_DIM_A)) * f(OFF_VIEW_SUN_DIM_B)) * f(OFF_VIEW_SUN_INTENSITY);
     let (sun, moon, moon_i) = (v3(OFF_VIEW_SUN_COLOR), v3(OFF_VIEW_MOON_COLOR), f(OFF_VIEW_MOON_INTENSITY));
+    let unit = |v: [f32; 3]| {
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if l > 1e-3 { v.map(|c| c / l) } else { [0.0, -1.0, 0.0] }
+    };
     Light {
         sun: std::array::from_fn(|i| (sun[i] * sun_i + moon[i] * moon_i).max(0.0)),
         amb_low: rgb(OFF_VIEW_AMBIENT_LOW),
         amb_high: rgb(OFF_VIEW_AMBIENT_HIGH),
+        sun_dir: unit(v3(OFF_VIEW_SUN_DIR)),
+        sun_rgb: sun.map(|c| (c * sun_i).max(0.0)),
+        moon_dir: unit(v3(OFF_VIEW_MOON_DIR)),
+        moon_rgb: moon.map(|c| (c * moon_i).max(0.0)),
     }
 }
 
-use crate::fxglsl::{CLOUD_ATTRS, CLOUD_FRAGMENT, CLOUD_VERTEX, FRAGMENT, RIBBON_ATTRS, VERTEX};
+use crate::fxglsl::{CLOUD_ATTRS, CLOUD_FRAGMENT, CLOUD_VERTEX, DISC_ATTRS, DISC_FRAGMENT, DISC_VERTEX, FRAGMENT, RIBBON_ATTRS, VERTEX};
 
 
 macro_rules! gl_fns {
@@ -216,6 +307,7 @@ gl_fns! {
     Uniform1f = c"glUniform1f": fn(i32, f32);
     Uniform2f = c"glUniform2f": fn(i32, f32, f32);
     Uniform3f = c"glUniform3f": fn(i32, f32, f32, f32);
+    Uniform4fv = c"glUniform4fv": fn(i32, i32, *const f32);
     GenBuffers = c"glGenBuffers": fn(i32, *mut u32);
     BindBuffer = c"glBindBuffer": fn(u32, u32);
     BufferData = c"glBufferData": fn(u32, isize, *const c_void, u32);
@@ -241,6 +333,18 @@ struct Program {
     u_sun: i32,
     u_amb_low: i32,
     u_amb_high: i32,
+    u_rings: i32,
+    u_normals: i32,
+    u_slabs: i32,
+    u_disc_eye: i32,
+    u_disc_box: i32,
+    u_disc_up: i32,
+    u_disc_e1: i32,
+    u_disc_spin: i32,
+    u_sun_dir: i32,
+    u_sun_rgb: i32,
+    u_moon_dir: i32,
+    u_moon_rgb: i32,
 }
 
 struct Renderer {
@@ -248,6 +352,7 @@ struct Renderer {
     vbo: u32,
     ribbons: Program,
     clouds: Program,
+    discs: Program,
 }
 
 /// Made on the first draw (the render thread, the only GL thread); None if it failed (logged).
@@ -260,6 +365,7 @@ fn renderer_gl() -> Option<&'static Renderer> {
         let r = unsafe { make_renderer() };
         if let Err(e) = &r {
             log_line(&format!("effects: {e}"));
+            INSTALLED.store(false, Ordering::Relaxed);
         }
         Shared(r.ok())
     })
@@ -271,10 +377,11 @@ unsafe fn make_renderer() -> Result<Renderer, String> {
     let gl = load_gl().ok_or("GL entry points missing")?;
     let ribbons = link(&gl, VERTEX, FRAGMENT).map_err(|e| format!("trail {e}"))?;
     let clouds = link(&gl, CLOUD_VERTEX, CLOUD_FRAGMENT).map_err(|e| format!("wing mist {e}"))?;
+    let discs = link(&gl, DISC_VERTEX, DISC_FRAGMENT).map_err(|e| format!("propeller disc {e}"))?;
     let mut vbo = 0;
     (gl.GenBuffers)(1, &mut vbo);
     log_line("effects: shaders ready");
-    Ok(Renderer { gl, vbo, ribbons, clouds })
+    Ok(Renderer { gl, vbo, ribbons, clouds, discs })
 }
 
 unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String> {
@@ -316,6 +423,18 @@ unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String>
         u_sun: u(c"sun_col"),
         u_amb_low: u(c"amb_low"),
         u_amb_high: u(c"amb_high"),
+        u_rings: u(c"rings"),
+        u_normals: u(c"normals"),
+        u_slabs: u(c"slabs"),
+        u_disc_eye: u(c"disc_eye"),
+        u_disc_box: u(c"disc_box"),
+        u_disc_up: u(c"disc_up"),
+        u_disc_e1: u(c"disc_e1"),
+        u_disc_spin: u(c"disc_spin"),
+        u_sun_dir: u(c"sun_dir"),
+        u_sun_rgb: u(c"sun_rgb"),
+        u_moon_dir: u(c"moon_dir"),
+        u_moon_rgb: u(c"moon_rgb"),
     })
 }
 
@@ -340,7 +459,8 @@ impl Renderer {
     /// G-buffer depth), so no depth test. Leaves the state the game expects after its own passes
     /// (it sets depth, cull and blend itself right after this call).
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw(&self, p: &Program, data: &[f32], attrs: &[usize], view_proj: &[f32; 16], size: (f32, f32), depth: u32, fog: f32, light: &Light) {
+    /// `disc`: the disc shader's own uniforms.
+    unsafe fn draw(&self, p: &Program, data: &[f32], attrs: &[usize], view_proj: &[f32; 16], size: (f32, f32), depth: u32, fog: f32, light: &Light, disc: Option<&DiscDraw>) {
         let stride: usize = attrs.iter().sum();
         if data.len() < stride {
             return;
@@ -355,6 +475,20 @@ impl Renderer {
         v3(p.u_sun, light.sun);
         v3(p.u_amb_low, light.amb_low);
         v3(p.u_amb_high, light.amb_high);
+        v3(p.u_sun_dir, light.sun_dir);
+        v3(p.u_sun_rgb, light.sun_rgb);
+        v3(p.u_moon_dir, light.moon_dir);
+        v3(p.u_moon_rgb, light.moon_rgb);
+        if let Some(d) = disc {
+            (gl.Uniform4fv)(p.u_rings, d.rings.len() as i32, d.rings.as_flattened().as_ptr());
+            (gl.Uniform4fv)(p.u_normals, d.normals.len() as i32, d.normals.as_flattened().as_ptr());
+            v3(p.u_disc_up, d.up);
+            v3(p.u_disc_e1, d.e1);
+            (gl.Uniform4fv)(p.u_disc_spin, 1, d.spin.as_ptr());
+            (gl.Uniform4fv)(p.u_slabs, d.slabs.len() as i32, d.slabs.as_flattened().as_ptr());
+            (gl.Uniform4fv)(p.u_disc_eye, 1, d.eye.as_ptr());
+            (gl.Uniform4fv)(p.u_disc_box, 1, d.slab.as_ptr());
+        }
         (gl.ActiveTexture)(GL_TEXTURE0);
         (gl.BindTexture)(GL_TEXTURE_2D, depth);
         (gl.BindBuffer)(GL_ARRAY_BUFFER, self.vbo);

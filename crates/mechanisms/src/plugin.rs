@@ -169,3 +169,25 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_
     }
     1
 }
+
+/// Aero plugin: this plugin's marks generation, bumped on every change to its marks.
+#[no_mangle]
+pub extern "C" fn stormworks_mech_gen() -> u64 {
+    crate::marks::GEN.load(Ordering::Relaxed)
+}
+
+/// Aero plugin: each component's workbench joint angle (degrees), sliding offset (metres), NaN
+/// when unset, and 1 if its sub-grid is chosen to stay put (else 0), into `out` as `n` triples.
+/// # Safety
+/// `ptrs` holds `n` component pointers and `out` room for `3 * n` values.
+#[no_mangle]
+pub unsafe extern "C" fn stormworks_mech_joints(ptrs: *const usize, n: usize, out: *mut f64) {
+    let (ptrs, out) = (std::slice::from_raw_parts(ptrs, n), std::slice::from_raw_parts_mut(out, 3 * n));
+    let t = stormworks_core::marks::table();
+    for (p, o) in ptrs.iter().zip(out.chunks_exact_mut(3)) {
+        let m = t.get(p).map(|s| crate::marks::Mark::decode(s)).unwrap_or_default();
+        o[0] = m.joint_angle.map_or(f64::NAN, |a| a as f64);
+        o[1] = m.joint_offset.map_or(f64::NAN, |a| a as f64);
+        o[2] = if m.fixed { 1.0 } else { 0.0 };
+    }
+}

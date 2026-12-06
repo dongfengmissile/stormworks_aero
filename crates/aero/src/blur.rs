@@ -10,11 +10,12 @@
 //! `push_render_item_232` later on the same thread, where the tag picks the route.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::logging::log_line;
+use crate::math::{v3, V3};
 use crate::memory::{read_u32_at, read_usize_at, readable};
 use crate::offsets::*;
 
@@ -36,6 +37,62 @@ pub(crate) static ORIGINAL_232: OnceLock<Push232> = OnceLock::new();
 pub(crate) static ORIGINAL_SHADOW_A: OnceLock<PushShadow> = OnceLock::new();
 pub(crate) static ORIGINAL_SHADOW_B: OnceLock<PushShadow> = OnceLock::new();
 pub(crate) static PUSH_DITHER: OnceLock<PushDither> = OnceLock::new();
+/// 14 arguments (a8 light factor, a9 colour, a14 dither opacity read from the stack), plus two
+/// spare forwarded unread: a detour that passes fewer leaves the opacity as stack garbage.
+pub(crate) type DitherDraw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+pub(crate) static ORIGINAL_DITHER_DRAW: OnceLock<DitherDraw> = OnceLock::new();
+/// `render_scene_with_cameras`' trampoline, for `render_scene_shim`.
+pub(crate) static ORIGINAL_RENDER_SCENE: AtomicUsize = AtomicUsize::new(0);
+/// The frame state of the view being drawn (render thread).
+static RENDER_VIEW: AtomicUsize = AtomicUsize::new(0);
+
+/// `render_scene_with_cameras` entry: note its view (r8), then on to the original, arguments untouched.
+#[unsafe(naked)]
+pub(crate) unsafe extern "system" fn render_scene_shim() {
+    core::arch::naked_asm!("mov [rip + {view}], r8", "jmp qword ptr [rip + {orig}]", view = sym RENDER_VIEW, orig = sym ORIGINAL_RENDER_SCENE);
+}
+
+/// `opaque_dither_draw_item`: the game draws dither items at their current matrix, up to one physics
+/// tick ahead of the vehicle, which is drawn between its last two poses. Move them back by the
+/// view's alpha, translation only: the blade copies turn far between ticks and may be scaled
+/// unevenly (`FLAT`), which the game's rotation blend (`matrix_interp_prev_cur`) is not made for
+/// (with it the disc showed only in some frames).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "system" fn dither_draw_detour(
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
+    a11: usize,
+    a12: usize,
+    a13: usize,
+    a14: usize,
+    a15: usize,
+    a16: usize,
+) -> usize {
+    let Some(orig) = ORIGINAL_DITHER_DRAW.get() else { return 0 };
+    let view = RENDER_VIEW.load(Ordering::Relaxed);
+    // Checked once per view (the pointer is stable), not per item.
+    let ok = view != 0 && CHECKED_VIEW.with(|c| c.get() == view || (readable(view + OFF_FRAME_ALPHA, 4) && { c.set(view); true }));
+    if ok && a5 != 0 && a6 != 0 {
+        let alpha = f32::from_bits(read_u32_at(view + OFF_FRAME_ALPHA));
+        if (0.0..1.0).contains(&alpha) {
+            let (prev, mut out) = ((a6 as *const [f32; 16]).read_unaligned(), (a5 as *const [f32; 16]).read_unaligned());
+            for i in 12..15 {
+                out[i] = prev[i] + (out[i] - prev[i]) * alpha;
+            }
+            let p = out.as_ptr() as usize;
+            return orig(a1, a2, a3, a4, p, a6, p, a8, a9, a10, a11, a12, a13, a14, a15, a16);
+        }
+    }
+    orig(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16)
+}
 
 /// Colour tag: alpha 0xB1 (game colours have 0xFF, paint tints 0x5A), bit 23 copy/keep,
 /// bits 8..23 table index, low byte dither opacity.
@@ -48,8 +105,224 @@ const EXPOSURE: f64 = 1.0 / 20.0;
 const MIN_SWEEP: f64 = 0.15;
 /// A blade's angular width (rad) for its smeared opacity, and the copy spacing.
 const BLADE_WIDTH: f64 = 0.12;
-const STEP: f64 = 0.08;
-const MAX_COPIES: usize = 24;
+/// Least pixels of each 4x4 the disc covers. The copies share one screen-fixed Bayer pattern
+/// (`opaque.glslf`: drawn where `k/17 <= opacity`), so the disc shows at this density however
+/// many overlap; the blade's true share of its sweep (under 0.1 for a fast rotor) left it hard
+/// to see. Only 4, 8 and 12 of 16 make an even 2-pixel grid (8: a checkerboard); the others
+/// leave a coarse 4-pixel pattern of dots.
+const MIN_PIXELS: f64 = 8.0;
+const STEP: f64 = 0.05;
+const MAX_COPIES: usize = 40;
+/// Sweep (rad) at which a propeller is a disc alone (its sharp blades dropped), or a little under
+/// the angle between blades if that is less; the disc fades in from `MIN_SWEEP`.
+const DISC_FULL_SWEEP: f64 = 0.6;
+/// One side of a disc for the shader (`fxglsl::DISC_FRAGMENT`), per ring: linear colour and the
+/// share one blade covers; the blades' face normal there (across the ring, along the disc's up,
+/// along the turn).
+pub(crate) type DiscRings = [[f32; 4]; crate::defs::DISC_BANDS];
+
+/// A blurred propeller drawn as a see-through disc (`fxdraw`), placed on its body where the game
+/// draws that body. Its fixed frame: `up` (the blade mesh's +y) and `ref` across it; angles turn
+/// from `ref` towards `up × ref`.
+#[derive(Clone, Copy)]
+pub(crate) struct Disc {
+    pub body: usize,
+    /// Hub centre (in the blades' plane), up and ref in the body's frame (`math::xf_point` rows).
+    pub local: V3,
+    pub up_local: V3,
+    pub ref_local: V3,
+    /// The same in the world, the hub at the last build and this one: used when the body is not placed.
+    pub world: (V3, V3),
+    pub up_world: V3,
+    pub ref_world: V3,
+    /// The first blade's angle at the last build and this one (rad).
+    pub phase: (f64, f64),
+    /// Angle the blades smear over (rad, the way they turn), the angle between them, fade-in 0..1.
+    pub sweep: f64,
+    pub period: f64,
+    pub fade: f32,
+    pub radius: f64,
+    /// Seen from the up side, then from below: colours and cover, normals.
+    pub rings: [DiscRings; 2],
+    pub normals: [DiscRings; 2],
+    /// Per ring, tip radii: how deep the blades reach along the shaft (pitch and thickness) and
+    /// the middle of that from the hub point; the slab all of them fill (bottom, top).
+    pub slabs: DiscRings,
+    pub slab: (f32, f32),
+    pub ms: u64,
+}
+
+/// A blade's matrices as `mesh1_detour` gets them: this build's and the last.
+type BladePair = ([f64; 16], [f64; 16]);
+
+/// The discs by part, from the latest frame builds (update thread), drawn by `fxdraw`.
+static DISCS: LazyLock<Mutex<HashMap<usize, Disc>>> = LazyLock::new(Default::default);
+/// Largest move (mm) of a disc's hub within its body between frame builds since the last log: 0
+/// when the hub and body poses read at the build are of one moment.
+pub(crate) static DISC_DRIFT_MM: AtomicU64 = AtomicU64::new(0);
+
+/// A disc's shape (`defs::PropDef`): tip radius at scale 1, rings seen from mesh +y and −y.
+pub(crate) type DiscShape = (f64, [Vec<crate::defs::DiscBand>; 2]);
+
+fn row(m: &[f64; 16], i: usize) -> V3 {
+    v3(m[4 * i], m[4 * i + 1], m[4 * i + 2])
+}
+
+/// A world direction in a body's frame (rows of its matrix).
+fn to_local(m: &[f64; 16], d: V3) -> V3 {
+    v3(d.dot(row(m, 0)) / row(m, 0).dot(row(m, 0)), d.dot(row(m, 1)) / row(m, 1).dot(row(m, 1)), d.dot(row(m, 2)) / row(m, 2).dot(row(m, 2)))
+}
+
+/// From the first blade's matrices (`ba` this build, `bb` the last; `mesh1_detour`): where the
+/// disc is and how it turns. `up`: the part's y (the blade mesh's +y) in the world.
+#[allow(clippy::too_many_arguments)]
+fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, shape: &DiscShape, blades: u32, paint: [u32; 3], forced: bool, fade: f32, sweep: f64) {
+    let body = unsafe { read_usize_at(comp + 0x28) };
+    // The poses the blade matrices were made from (submit: matA = `body+0x2C8` · `vehicle+0x190`,
+    // matB = `body+0x308` · `vehicle+0x210`, which still holds the last build here).
+    let Some(m) = crate::flight::body_render_matrix(body) else { return };
+    let mp = crate::flight::body_built_matrix(body).unwrap_or(m);
+    let (cur, prev) = (v3(ba[12], ba[13], ba[14]), v3(bb[12], bb[13], bb[14]));
+    let local = to_local(&m, cur - v3(m[12], m[13], m[14]));
+    let up_local = to_local(&m, up).norm();
+    // The body axis most across the shaft: a reference fixed to the part.
+    let flat = |d: V3| d - up_local * d.dot(up_local);
+    let ref_local = [v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0)].map(flat).into_iter().max_by(|a, b| a.len().total_cmp(&b.len())).unwrap_or(v3(1.0, 0.0, 0.0)).norm();
+    let side_local = up_local.cross(ref_local);
+    // The first blade points along its mesh −x.
+    let angle = |body_m: &[f64; 16], blade: &[f64; 16]| {
+        let e = flat(to_local(body_m, -row(blade, 0)));
+        e.dot(side_local).atan2(e.dot(ref_local))
+    };
+    let phase = (angle(&mp, bb), angle(&m, ba));
+    let turn = (phase.1 - phase.0 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    let world_dir = |d: V3| (row(&m, 0) * d.x + row(&m, 1) * d.y + row(&m, 2) * d.z).norm();
+    // Ring normals in the blade's own frame (across, up, along the turn): the same at every angle.
+    let e1 = (-row(ba, 0) - up * (-row(ba, 0)).dot(up)).norm();
+    let e3 = up.cross(e1);
+    let rot = [0, 1, 2].map(|i| row(ba, i).norm());
+    let lin = |c: u32| {
+        let b = c.to_le_bytes();
+        [b[0], b[1], b[2]].map(|v| (v as f32 / 255.0).powf(2.2))
+    };
+    let paint = paint.map(lin);
+    let n = crate::defs::DISC_BANDS;
+    // Each ring's blade section as a plate: its chord from the mesh's own footprint and face angle,
+    // turned to the drawn pitch (`ba` is the game's, before `mesh1_detour` lays it flat).
+    let tip = shape.0.max(1e-3);
+    let mut slabs = [[0.0f32; 4]; crate::defs::DISC_BANDS];
+    let mut cover = [0.0f32; crate::defs::DISC_BANDS];
+    let mut slab = (f32::MAX, f32::MIN);
+    for k in 0..n {
+        let (Some(top), Some(bottom)) = (shape.1[0].get(k), shape.1[1].get(k)) else { continue };
+        let r = (k as f64 + 0.5) / n as f64;
+        let footprint = std::f64::consts::TAU * r * top.cover.max(bottom.cover) as f64;
+        if footprint <= 0.0 {
+            continue;
+        }
+        let face = v3(top.normal[0] as f64, top.normal[1] as f64, top.normal[2] as f64);
+        let cos_a = if face.len() > 0.5 { face.y.abs().max(0.2) } else { 1.0 };
+        let thick = ((top.height - bottom.height).max(0.0) as f64 / tip) * cos_a;
+        let chord = footprint / cos_a;
+        let drawn = rot[0] * face.x + rot[1] * face.y + rot[2] * face.z;
+        let cos_d = if face.len() > 0.5 { drawn.dot(up).abs().min(1.0) } else { 1.0 };
+        let sin_d = (1.0 - cos_d * cos_d).sqrt();
+        cover[k] = ((chord * cos_d + thick * sin_d) / (std::f64::consts::TAU * r)) as f32;
+        let depth = (chord * sin_d + thick * cos_d).max(0.002);
+        let mid = (rot[1] * (0.5 * (top.height + bottom.height)) as f64 + rot[2] * top.across as f64).dot(up) / tip;
+        slabs[k] = [depth as f32, mid as f32, 0.0, 0.0];
+        slab = (slab.0.min((mid - 0.75 * depth) as f32), slab.1.max((mid + 0.75 * depth) as f32));
+    }
+    if slab.0 > slab.1 {
+        return;
+    }
+    let side = |bands: &[crate::defs::DiscBand]| -> (DiscRings, DiscRings) {
+        let mut rings = [[0.0; 4]; crate::defs::DISC_BANDS];
+        let mut normals = [[0.0; 4]; crate::defs::DISC_BANDS];
+        for (k, b) in bands.iter().enumerate().take(crate::defs::DISC_BANDS) {
+            let rgb: [f32; 3] = if forced { paint[0] } else { std::array::from_fn(|c| b.rgb[c] + (0..3).map(|s| b.paint[s] * paint[s][c]).sum::<f32>()) };
+            rings[k] = [rgb[0], rgb[1], rgb[2], cover[k]];
+            let n = rot[0] * b.normal[0] as f64 + rot[1] * b.normal[1] as f64 + rot[2] * b.normal[2] as f64;
+            normals[k] = [n.dot(e1) as f32, n.dot(up) as f32, n.dot(e3) as f32, 0.0];
+        }
+        (rings, normals)
+    };
+    let ((r0, n0), (r1, n1)) = (side(&shape.1[0]), side(&shape.1[1]));
+    let ms = crate::editor::now_ms();
+    let disc = Disc {
+        body,
+        local,
+        up_local,
+        ref_local,
+        world: (prev, cur),
+        up_world: up,
+        ref_world: world_dir(ref_local),
+        phase,
+        sweep: if turn < 0.0 { -sweep } else { sweep },
+        period: std::f64::consts::TAU / blades.max(1) as f64,
+        fade,
+        radius: shape.0 * row(ba, 0).len(),
+        rings: [r0, r1],
+        normals: [n0, n1],
+        slabs,
+        slab,
+        ms,
+    };
+    let mut discs = DISCS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(old) = discs.get(&comp).filter(|o| o.body == body && ms.saturating_sub(o.ms) < 200) {
+        DISC_DRIFT_MM.fetch_max(((local - old.local).len() * 1000.0) as u64, Ordering::Relaxed);
+    }
+    if discs.len() > 256 {
+        discs.retain(|_, d| ms.saturating_sub(d.ms) < 1000);
+    }
+    discs.insert(comp, disc);
+}
+
+/// The discs drawn in the last 150 ms.
+pub(crate) fn live_discs() -> Vec<Disc> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let ms = crate::editor::now_ms();
+    DISCS.lock().map(|d| d.values().filter(|d| ms.saturating_sub(d.ms) < 150).copied().collect()).unwrap_or_default()
+}
+
+/// A blade definition's disc (`defs::PropDef::disc`) and tip radius at scale 1, read from its file
+/// on a worker thread the first time: None until then, or if it has none.
+fn disc_shape(def: usize) -> Option<Arc<DiscShape>> {
+    type Shapes = HashMap<usize, Option<Arc<DiscShape>>>;
+    static SHAPES: LazyLock<Mutex<Shapes>> = LazyLock::new(Default::default);
+    static LIB: OnceLock<Option<Mutex<crate::defs::Library>>> = OnceLock::new();
+    let mut shapes = SHAPES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = shapes.get(&def) {
+        return s.clone();
+    }
+    shapes.insert(def, None);
+    let name = unsafe { crate::editor::def_name(def) }?;
+    let _ = std::thread::Builder::new().name("aero-disc".into()).spawn(move || {
+        let lib = LIB.get_or_init(|| crate::flight::PATHS.get().map(|(g, a)| Mutex::new(crate::defs::Library::new(g, a))));
+        let prop = lib.as_ref().and_then(|l| l.lock().unwrap_or_else(|p| p.into_inner()).get(&name)).and_then(|d| d.prop.clone());
+        let shape = prop.filter(|p| p.radius > 0.05 && p.disc.iter().all(|s| !s.is_empty())).map(|p| Arc::new((p.radius, p.disc)));
+        let text = shape.as_ref().map_or("no blade colours, drawn as blade copies".into(), |s| {
+            let cover: Vec<String> = s.1[0].iter().step_by(8).map(|b| format!("{:.2}", b.cover)).collect();
+            format!("disc, tip {:.2} m at scale 1, one blade covers {} (hub to tip)", s.0, cover.join(" "))
+        });
+        log_line(&format!("rotor blur: {name}: {text}"));
+        SHAPES.lock().unwrap_or_else(|p| p.into_inner()).insert(def, shape);
+    });
+    None
+}
+
+/// The part's matrices turned by `phi` about its shaft (hinged rotors).
+fn ka_kb(m_a: &[f64; 16], m_b: &[f64; 16], axis: [f64; 3], phi: f64) -> ([f64; 16], [f64; 16]) {
+    (crate::math::rotated4(m_a, axis, phi), crate::math::rotated4(m_b, axis, phi))
+}
+
+/// Sweep (rad) from which a blurred blade's copies are flattened the most (`FLAT`).
+const FLAT_SWEEP: f64 = 0.6;
+/// Share of the blade angle a fully flattened copy keeps: some, so the disc keeps depth seen from
+/// the side.
+const FLAT_PITCH: f64 = 0.3;
 
 /// Hinged rotors (`comp+0x2F0`): the hub is drawn at the hinge's physical angle, which turns
 /// slower than the blades' real speed. Per part: last hinge angle, and the extra drawn angle (rad)
@@ -113,12 +386,25 @@ thread_local! {
     static SWALLOW: Cell<usize> = const { Cell::new(0) };
     /// While a propeller part draws: its definition and blade width (x the mesh's own).
     static WIDEN: Cell<(usize, f64)> = const { Cell::new((0, 1.0)) };
+    /// While a propeller the plugin flies draws: its definition and the part's spin axis (world,
+    /// this frame's and the previous frame's matrix), for `mesh1_detour` to set the blade angle.
+    static PITCH: Cell<(usize, [f64; 3], [f64; 3])> = const { Cell::new((0, [0.0; 3], [0.0; 3])) };
+    /// While a blurred part draws its copies: its definition, how flat (0..1) and its spin axis
+    /// (world, both matrices). Pitched, lit copies each show a bright leading edge, so a disc of
+    /// them read as a turbine of a hundred blades; nearer the disc plane they shade more alike
+    /// and merge into one disc (`FLAT_PITCH`).
+    static CHECKED_VIEW: Cell<usize> = const { Cell::new(0) };
+    /// While a part draws for its disc: its definition and its first blade's matrix translation
+    /// (this frame's, the previous frame's) and scale, taken in `mesh1_detour`.
+    static CAPTURE: Cell<(usize, Option<BladePair>)> = const { Cell::new((0, None)) };
+    static FLAT: Cell<(usize, f64, [f64; 3], [f64; 3])> = const { Cell::new((0, 0.0, [0.0; 3], [0.0; 3])) };
 }
 
 /// Diagnostics: copy items routed as blade / dropped as hub.
 static N_BLADE: AtomicU64 = AtomicU64::new(0);
 static N_HUB: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicBool = AtomicBool::new(false);
+static PITCH_MISFIT: AtomicBool = AtomicBool::new(false);
 
 fn new_slot(s: Slot) -> u32 {
     let i = NEXT.with(|n| {
@@ -172,7 +458,9 @@ unsafe fn blur_of(comp: usize) -> Option<(usize, [f64; 3], f64, usize, f32)> {
     }
     let axis = force_dir(comp)?;
     let copies = ((sweep / STEP).ceil() as usize).clamp(2, MAX_COPIES);
-    let opacity = (BLADE_WIDTH / sweep).clamp(0.1, 1.0) as f32;
+    // Square root: thinner as the sweep grows, but kept visible; snapped to a 2-pixel grid level.
+    let pixels = (((BLADE_WIDTH / sweep).sqrt() * 4.0).round() * 4.0).clamp(MIN_PIXELS, 16.0);
+    let opacity = ((pixels + 0.5) / 17.0) as f32;
     Some((blade, axis, sweep, copies, opacity))
 }
 
@@ -189,7 +477,44 @@ unsafe fn force_dir(comp: usize) -> Option<[f64; 3]> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn draw_detour(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize) -> usize {
-    widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10))
+    pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10)))
+}
+
+/// The game draws blades at `0.75 · input` rad; the plugin flies them at
+/// `model::BLADE_PITCH_RAD · input`. Ratio less one: the extra turn per radian drawn.
+const PITCH_EXTRA: f64 = crate::model::BLADE_PITCH_RAD / 0.75 - 1.0;
+
+/// Run a part's draw with its spin axis set for `mesh1_detour`, if the plugin flies it (or, on
+/// the workbench, would). `ma`/`mb`: the part's matrices (row vectors; row 1 is the part's y, the
+/// spin axis of every blade `force_emitter_draw` places).
+unsafe fn pitched(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) -> usize {
+    let ours = crate::flight::prop_modeled(c) || (crate::editor::editor_active() && crate::flight::props_on_by_default());
+    if !ours || !readable(c + 0x58, 8) || !readable(ma, 128) || !readable(mb, 128) {
+        return draw();
+    }
+    let row1 = |p: usize| {
+        let m = (p as *const [f64; 16]).read_unaligned();
+        let n = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
+        [m[4] / n, m[5] / n, m[6] / n]
+    };
+    PITCH.with(|x| x.set((read_usize_at(c + 0x58), row1(ma), row1(mb))));
+    let r = draw();
+    PITCH.with(|x| x.set((0, [0.0; 3], [0.0; 3])));
+    r
+}
+
+/// A blade matrix turned about its span (mesh x) to `mult` times the game's blade angle. The
+/// game's angle is read back from the matrix: rows 1 and 2 are the spin axis `r1` and the chord
+/// turned by it, `s·(cos φ r1 + sin φ r2)` and `s·(−sin φ r1 + cos φ r2)`. None if the rows do
+/// not fit that.
+fn repitched(m: &[f64; 16], r1: [f64; 3], mult: f64) -> Option<[f64; 16]> {
+    let dot = |i: usize| (0..3).map(|k| m[4 * i + k] * r1[k]).sum::<f64>();
+    let s = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    let (c, sn) = (dot(1), -dot(2));
+    if !(s > 1e-6) || ((c * c + sn * sn).sqrt() / s - 1.0).abs() > 0.02 || dot(0).abs() > 0.02 * s {
+        return None;
+    }
+    Some(crate::math::rotated4(m, [1.0, 0.0, 0.0], (mult - 1.0) * sn.atan2(c)))
 }
 
 /// The editor's highlight copy (Select tool): widened like the part itself.
@@ -218,18 +543,44 @@ unsafe fn widened(c: usize, draw: impl FnOnce() -> usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn mesh1_detour(def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let Some(orig) = ORIGINAL_MESH1.get() else { return 0 };
+    CAPTURE.with(|x| {
+        if let (cd, None) = x.get() {
+            if cd == def && readable(ma, 128) && readable(mb, 128) {
+                x.set((cd, Some(((ma as *const [f64; 16]).read_unaligned(), (mb as *const [f64; 16]).read_unaligned()))));
+            }
+        }
+    });
     let (d, w) = WIDEN.with(|x| x.get());
-    if d != def || w == 1.0 || !readable(ma, 128) || !readable(mb, 128) {
+    let (pd, mut r1a, mut r1b) = PITCH.with(|x| x.get());
+    let (fd, flat, fa, fb) = FLAT.with(|x| x.get());
+    let flat = if fd == def { flat } else { 0.0 };
+    if flat > 0.0 {
+        (r1a, r1b) = (fa, fb);
+    }
+    let (widen, pitch) = (d == def && w != 1.0, pd == def);
+    if !(widen || pitch || flat > 0.0) || !readable(ma, 128) || !readable(mb, 128) {
         return orig(def, q, ma, mb, a5, a6, a7, a8, a9);
     }
-    let widen = |p: usize| {
+    // The blade angle (the plugin's, laid flat as the blur grows) and thickness first, then the
+    // width across the turned blade's own chord.
+    let mult = if pitch { 1.0 + PITCH_EXTRA } else { 1.0 } * (1.0 - (1.0 - FLAT_PITCH) * flat);
+    let fix = |p: usize, r1: [f64; 3]| {
         let mut m = (p as *const [f64; 16]).read_unaligned();
-        for j in 4..12 {
-            m[j] *= w;
+        if mult != 1.0 {
+            match repitched(&m, r1, mult) {
+                Some(t) => m = t,
+                None if !PITCH_MISFIT.swap(true, Ordering::Relaxed) => log_line("blade matrix does not fit the spin axis: drawn at the game's blade angle"),
+                None => {}
+            }
+        }
+        if widen {
+            for x in &mut m[4..12] {
+                *x *= w;
+            }
         }
         m
     };
-    let (wa, wb) = (widen(ma), widen(mb));
+    let (wa, wb) = (fix(ma, r1a), fix(mb, r1b));
     orig(def, q, wa.as_ptr() as usize, wb.as_ptr() as usize, a5, a6, a7, a8, a9)
 }
 
@@ -250,15 +601,44 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     };
     // Hub in its own colours (or the caller's override), blades dropped.
     let colours = if a8 & 0xFF != 0 { [a10 as u32; 3] } else { [read_u32_at(c + 0x60), read_u32_at(c + 0x64), read_u32_at(c + 0x68)] };
+    let def = read_usize_at(c + 0x58);
+    if let Some(shape) = crate::fxdraw::INSTALLED.load(Ordering::Relaxed).then(|| disc_shape(def)).flatten() {
+        // A see-through disc (`fxdraw`), fading in over the sharp blades, then alone.
+        let blades = read_u32_at(c + OFF_PROP_BLADES).clamp(1, 8) as f64;
+        let full = (0.9 * std::f64::consts::TAU / blades).min(DISC_FULL_SWEEP);
+        let t = ((sweep - MIN_SWEEP) / (full - MIN_SWEEP)).clamp(0.0, 1.0);
+        CAPTURE.with(|x| x.set((def, None)));
+        let (ra, rb) = ka_kb(&m_a, &m_b, axis, phi);
+        let r = if t >= 1.0 {
+            let keep = MAGIC | new_slot(Slot { blade, colours }) << 8;
+            orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, 1, a9, keep as usize)
+        } else {
+            orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, a8, a9, a10)
+        };
+        if let (_, Some((ba, bb))) = CAPTURE.with(|x| x.replace((0, None))) {
+            let up: [f64; 3] = std::array::from_fn(|j| m_a[4 + j]);
+            note_disc(c, &ba, &bb, v3(up[0], up[1], up[2]).norm(), &shape, blades as u32, colours, a8 & 0xFF != 0, t as f32, sweep);
+        }
+        return r;
+    }
     let keep = MAGIC | new_slot(Slot { blade, colours }) << 8;
     let (ka, kb) = (crate::math::rotated4(&m_a, axis, phi), crate::math::rotated4(&m_b, axis, phi));
     let r = orig(c, q, ka.as_ptr() as usize, kb.as_ptr() as usize, a5, a6, a7, 1, a9, keep as usize);
     let tag = MAGIC | COPY | new_slot(Slot { blade, colours }) << 8 | (opacity * 255.0).round().clamp(1.0, 255.0) as u32;
+    // The spin axis in the world: the part's axis through its matrix (rows: the part's x, y, z).
+    let world_axis = |m: &[f64; 16]| {
+        let v: [f64; 3] = std::array::from_fn(|j| (0..3).map(|k| axis[k] * m[4 * k + j]).sum());
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+        v.map(|x| x / n)
+    };
+    let flat = ((sweep - MIN_SWEEP) / (FLAT_SWEEP - MIN_SWEEP)).clamp(0.0, 1.0);
+    FLAT.with(|x| x.set((read_usize_at(c + 0x58), flat, world_axis(&m_a), world_axis(&m_b))));
     for k in 0..copies {
         let delta = phi + sweep * (k as f64 / (copies - 1) as f64 - 0.5);
         let (ra, rb) = (crate::math::rotated4(&m_a, axis, delta), crate::math::rotated4(&m_b, axis, delta));
         orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, 1, a9, tag as usize);
     }
+    FLAT.with(|x| x.set((0, 0.0, [0.0; 3], [0.0; 3])));
     r
 }
 

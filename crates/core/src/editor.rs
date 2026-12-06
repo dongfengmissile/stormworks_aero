@@ -172,7 +172,7 @@ unsafe fn read_vehicle_raw(vehicle: usize) -> Option<(Vec<(usize, [i32; 3], [i32
     Some((out, bodies, ptrs))
 }
 
-unsafe fn def_name(def: usize) -> Option<String> {
+pub unsafe fn def_name(def: usize) -> Option<String> {
     def_string(def, OFF_DEF_NAME)
 }
 

@@ -33,6 +33,7 @@ unsafe extern "system" fn post_step_sync_detour(physics_scene: usize) {
         original(physics_scene);
     }
     let _ = std::panic::catch_unwind(|| crate::flight::on_post_step_sync(physics_scene));
+    let _ = std::panic::catch_unwind(|| crate::gload::on_tick(physics_scene));
     let _ = std::panic::catch_unwind(crate::flight::poll_host_link);
 }
 
@@ -293,6 +294,24 @@ unsafe fn install_blur_hooks() {
         MinHook::enable_hook(at).map_err(|e| log_line(&format!("rotor blur: enable hook {rva:#x}: {e:?}"))).ok()?;
         Some(o)
     };
+    // Blurred blades drawn where the vehicle is drawn, not a tick ahead (`blur::dither_draw_detour`).
+    if crate::hook::verify(base + RVA_DITHER_DRAW, &DITHER_DRAW_PROLOGUE) && crate::hook::verify(base + RVA_RENDER_SCENE, &RENDER_SCENE_PROLOGUE) {
+        let at = (base + RVA_RENDER_SCENE) as *mut c_void;
+        // The shim jumps through the trampoline slot: fill it before the hook goes live.
+        match MinHook::create_hook(at, crate::blur::render_scene_shim as *mut c_void) {
+            Ok(o) => {
+                crate::blur::ORIGINAL_RENDER_SCENE.store(o as usize, Ordering::SeqCst);
+                if let Err(e) = MinHook::enable_hook(at) {
+                    log_line(&format!("rotor blur: enable render scene hook: {e:?}"));
+                } else if let Some(o) = hook(RVA_DITHER_DRAW, crate::blur::dither_draw_detour as *mut c_void) {
+                    let _ = crate::blur::ORIGINAL_DITHER_DRAW.set(std::mem::transmute::<*mut c_void, crate::blur::DitherDraw>(o));
+                }
+            }
+            Err(e) => log_line(&format!("rotor blur: create render scene hook: {e:?}")),
+        }
+    } else {
+        log_line("rotor blur: dither draw prologue mismatch; blurred blades lead the vehicle by up to a tick");
+    }
     let Some(o) = hook(RVA_PUSH_232, crate::blur::push232_detour as *mut c_void) else { return };
     let _ = crate::blur::ORIGINAL_232.set(std::mem::transmute::<*mut c_void, crate::blur::Push232>(o));
     for (rva, detour, slot) in [
@@ -529,6 +548,7 @@ pub(crate) unsafe fn install_flight_hooks() -> Result<(), String> {
     MinHook::enable_hook(sync as *mut c_void).map_err(|e| format!("enable post-step hook: {e:?}"))?;
     install_air_node_hook();
     stormworks_core::steamnet::install();
+    crate::gload::install();
     install_thrust_hooks();
     install_prop_hook();
     // Ground effect: the game's raycast and water height (called, not hooked).

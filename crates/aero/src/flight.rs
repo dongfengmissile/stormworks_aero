@@ -606,22 +606,27 @@ pub(crate) static JET_RAM: AtomicBool = AtomicBool::new(true);
 /// The plugin flies vehicles that addons and missions spawn (NPC vehicles). Off: only vehicles a
 /// player spawned, or that carry aero designations, unless a vehicle has its own setting.
 pub(crate) static ADDON_VEHICLES: AtomicBool = AtomicBool::new(true);
+/// G-force effects on seated players: vision, G-LOC, g damage (`gload`).
+pub(crate) static G_FORCE: AtomicBool = AtomicBool::new(true);
 
 /// Flight settings a host sends its clients: flight model, addon vehicles, propellers, vortex ring
-/// state, ground effect, jet tweaks (indices below).
-const HOST_SETTINGS: usize = 6;
+/// state, ground effect, jet tweaks, g-force effects (indices below).
+const HOST_SETTINGS: usize = 7;
+/// Settings an older host sends; the rest read as off from it.
+const HOST_SETTINGS_V1: usize = 6;
 pub(crate) const S_FLY: usize = 0;
 pub(crate) const S_ADDONS: usize = 1;
 pub(crate) const S_PROPS: usize = 2;
 pub(crate) const S_VRS: usize = 3;
 pub(crate) const S_GROUND: usize = 4;
 pub(crate) const S_JET: usize = 5;
+pub(crate) const S_GFORCE: usize = 6;
 /// Multiplayer client: the host's flight settings, as it last sent them.
 static HOST: [AtomicBool; HOST_SETTINGS] = [const { AtomicBool::new(false) }; HOST_SETTINGS];
 static HOST_KNOWN: AtomicBool = AtomicBool::new(false);
 
 fn own_setting(i: usize) -> &'static AtomicBool {
-    [&ENABLED, &ADDON_VEHICLES, &PROPS, &VRS, &GROUND, &JET_RAM][i]
+    [&ENABLED, &ADDON_VEHICLES, &PROPS, &VRS, &GROUND, &JET_RAM, &G_FORCE][i]
 }
 
 /// This game's own flight settings as a host sends them: `0`/`1` per setting.
@@ -631,7 +636,7 @@ fn host_state() -> Vec<u8> {
 
 /// The host's settings from its message; a newer host may send more, the known ones come first.
 fn parse_host_state(s: &[u8]) -> Option<[bool; HOST_SETTINGS]> {
-    (s.len() >= HOST_SETTINGS && s.iter().all(|&b| b == b'0' || b == b'1')).then(|| std::array::from_fn(|i| s[i] == b'1'))
+    (s.len() >= HOST_SETTINGS_V1 && s.iter().all(|&b| b == b'0' || b == b'1')).then(|| std::array::from_fn(|i| s.get(i) == Some(&b'1')))
 }
 
 /// The flight setting in force: on a multiplayer client the host's (once it sent them; a host
@@ -648,11 +653,16 @@ fn on(i: usize) -> bool {
     setting(i).load(Ordering::Relaxed)
 }
 
+/// Whether the plugin flies propellers by default (the workbench draws their blades at its angle).
+pub(crate) fn props_on_by_default() -> bool {
+    PROPS_HOOKED.load(Ordering::Relaxed) && on(S_PROPS)
+}
+
 /// Client: the host's settings arrived.
 fn note_host_settings(h: [bool; HOST_SETTINGS]) {
     let changed = !HOST_KNOWN.swap(true, Ordering::Relaxed) | HOST.iter().zip(h).fold(false, |c, (a, v)| c | (a.swap(v, Ordering::Relaxed) != v));
     if changed {
-        let names = ["flight model", "addon and mission vehicles", "propellers", "vortex ring state", "ground effect", "jet tweaks"];
+        let names = ["flight model", "addon and mission vehicles", "propellers", "vortex ring state", "ground effect", "jet tweaks", "g-force effects"];
         let list: Vec<String> = names.iter().zip(h).map(|(n, v)| format!("{n} {}", if v { "on" } else { "off" })).collect();
         log_line(&format!("flight: the host's settings: {}", list.join(", ")));
     }
@@ -697,7 +707,7 @@ pub(crate) fn poll_host_link() {
         link.role = role;
     }
     let state = host_state();
-    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION]);
+    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::gload::CAP_GLOAD]);
     let motion = if role == Role::Host { link.sync.clients_with(CAP_MOTION) } else { Vec::new() };
     for c in &p.new_clients {
         log_line(&format!(
@@ -706,6 +716,7 @@ pub(crate) fn poll_host_link() {
         ));
     }
     *MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()) = motion;
+    *crate::gload::SEND_TO.lock().unwrap_or_else(|p| p.into_inner()) = if role == Role::Host { link.sync.clients_with(crate::gload::CAP_GLOAD) } else { Vec::new() };
     if p.broadcast > 0 {
         log_line(&format!("host link: flight settings changed, sent to {} clients", p.broadcast));
     }
@@ -778,6 +789,18 @@ pub(crate) unsafe fn prop_after_tick(comp: usize, w_in: f32) {
         next = 0.0;
     }
     ((comp + OFF_PROP_SPEED) as *mut f32).write_unaligned(next as f32);
+}
+
+/// F9 open: log when a propeller's slipstream state changes (shown or why not).
+fn note_wash(comp: usize, def: &str, why: &'static str) {
+    static SEEN: LazyLock<Mutex<HashMap<usize, &'static str>>> = LazyLock::new(Default::default);
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    if seen.len() > 4096 {
+        seen.clear();
+    }
+    if seen.insert(comp, why) != Some(why) {
+        log_line(&format!("propwash: {def} {comp:#x} {why}"));
+    }
 }
 
 /// Live state of a propeller part.
@@ -1507,7 +1530,25 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 let u = &model.props[k];
                 let lb = live.get(u.body as usize).copied().flatten()?.0;
                 let (s, linked, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
-                (props_on && linked && lb.to_world(u.hub).y > 0.0).then(|| model.slipstream(k, &lb, &s, craft.prop_v[k])).flatten()
+                let below = lb.to_world(u.hub).y <= 0.0;
+                let slip = (props_on && linked && !below).then(|| model.slipstream(k, &lb, &s, craft.prop_v[k])).flatten();
+                if want_debug && craft.in_debug_range {
+                    let why = if slip.is_some() {
+                        "has a slipstream"
+                    } else if !props_on {
+                        "no slipstream: the plugin's propeller model is off for it"
+                    } else if !linked {
+                        "no slipstream: not driven by a shaft"
+                    } else if below {
+                        "no slipstream: below sea level"
+                    } else if !u.airscrew {
+                        "no slipstream: rotor blades (only propellers have one)"
+                    } else {
+                        "no slipstream: inflow under 0.5 m/s"
+                    };
+                    note_wash(craft.comp_ptrs[u.comp], &model.comps[u.comp].def, why);
+                }
+                slip
             })
             .collect();
         let washes: Vec<crate::model::Slipstream> = slips.iter().flatten().copied().collect();

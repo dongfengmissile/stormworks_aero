@@ -70,10 +70,10 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
         let icons = ["warning", "action_tick", "padlock"].into_iter().filter_map(|n| Some((n, atlas_of(f, ctx, n)?.1, icon_uv(&game, n)?))).collect();
         *LABEL_ICONS.lock().unwrap_or_else(|p| p.into_inner()) = icons;
         let actions = [
-            ("cube_wrench", "Check", "Sweep all free joints through their travel to find collisions. Updates automatically while this mode is active.", ID_CHECK, false),
+            ("cube_wrench", "Check", "Sweep all free joints through their travel to find collisions.", ID_CHECK, false),
             ("warning", "Labels", "Show status icons on joints. Hover an icon or moving part for details.", ID_LABELS, true),
-            ("padlock", "Fixed", "Set which sub-grids remain stationary during joint movement. Click a part to fix its sub-grid, or Shift+Click to toggle additional sub-grids. Fixed sub-grids are highlighted in blue.", ID_FIXED, true),
-            ("playlist", "Sequence", "Open the sequence timeline to animate multiple joints in order.", ID_SEQ, true),
+            ("padlock", "Fixed", "Set which sub-grids remain stationary during joint movement.", ID_FIXED, true),
+            ("playlist", "Sequence", "Sequence timeline to animate multiple joints in order.", ID_SEQ, true),
         ];
         let (shelf, btns) = build_shelf(f, iface, ctx, 0.0, &[], 0, 0, &actions);
         LABELS_BTN.store(btns.get(1).copied().unwrap_or(0), Ordering::SeqCst);

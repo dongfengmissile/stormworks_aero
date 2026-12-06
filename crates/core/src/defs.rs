@@ -213,6 +213,153 @@ pub struct PropDef {
     pub radius: f64,
     pub root: f64,
     pub chord: f64,
+    /// The blades' disc when spinning fast, seen from mesh +y and from −y (`disc_profile`); empty
+    /// if the mesh has no colours.
+    pub disc: [Vec<DiscBand>; 2],
+}
+
+/// Rings a propeller disc is split into, hub to tip (`disc_profile`).
+pub const DISC_BANDS: usize = 48;
+
+/// One ring of a spinning blade's disc, seen from one side: what one blade covers of it, and in
+/// what colours (time-averaged, the way the eye sees a fast propeller).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DiscBand {
+    /// Fraction of the ring one blade covers.
+    pub cover: f32,
+    /// Mean linear colour of the covered part from the mesh's own colours, weighted by their share.
+    pub rgb: [f32; 3],
+    /// Share of the covered part in the part's paint colours 1, 2, 3.
+    pub paint: [f32; 3],
+    /// Mean normal of the faces seen there (mesh frame, unit; zero if none).
+    pub normal: [f32; 3],
+    /// Mean mesh y of the faces seen there and mean mesh z across the covered part (metres at
+    /// scale 1): with the other side's, the blade's thickness and centre in the ring.
+    pub height: f32,
+    pub across: f32,
+}
+
+/// The game's paint markers in mesh vertex colours (`opaque.glslv`): vertices this close to
+/// them take the part's paint colour 1, 2 or 3.
+const PAINT_MARKERS: [[f32; 3]; 3] = [[1.0, 0.494, 0.0], [0.608, 0.494, 0.0], [0.216, 0.494, 0.0]];
+
+/// A blade mesh (spin axis y, origin on it) seen spinning, from +y then from −y: per ring of
+/// `DISC_BANDS` out to the tip, the share one blade covers and its colours there (the face
+/// nearest the viewer). None without blade.
+pub fn disc_profile(tris: &[Tri], colours: &[[[u8; 4]; 3]]) -> Option<[Vec<DiscBand>; 2]> {
+    const ANGLES: usize = 1024;
+    let radial = |p: &V3| (p.x * p.x + p.z * p.z).sqrt();
+    let tip = tris.iter().flat_map(|t| t.0.iter()).map(radial).fold(0.0, f64::max);
+    if tip <= 1e-3 || tris.len() != colours.len() {
+        return None;
+    }
+    // A vertex colour: paint slot (1..3) or 0 with its linear colour.
+    let class = |c: [u8; 4]| -> (usize, [f32; 3]) {
+        let f = [c[0], c[1], c[2]].map(|b| b as f32 / 255.0);
+        let slot = PAINT_MARKERS.iter().position(|m| (0..3).map(|i| (f[i] - m[i]).powi(2)).sum::<f32>() < 0.01);
+        slot.map_or((0, f.map(|v| v.powf(2.2))), |s| (s + 1, [0.0; 3]))
+    };
+    let side = |sign: f64| {
+        // Per cell (ring, angle): height towards the viewer and colour of the nearest face.
+        // Height towards the viewer, paint slot or 0, own colour, face normal.
+        type Cell = Option<(f64, usize, [f32; 3], V3)>;
+        let mut best: Vec<Cell> = vec![None; DISC_BANDS * ANGLES];
+        for (t, col) in tris.iter().zip(colours) {
+            if t.1.y * sign < 0.05 {
+                continue;
+            }
+            let p = t.0.map(|v| (v.x, v.z));
+            let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
+            if area.abs() < 1e-12 {
+                continue;
+            }
+            let bary = |x: f64, z: f64| {
+                let w = |a: (f64, f64), b: (f64, f64)| ((b.0 - a.0) * (z - a.1) - (x - a.0) * (b.1 - a.1)) / area;
+                [w(p[1], p[2]), w(p[2], p[0]), w(p[0], p[1])]
+            };
+            let has_origin = bary(0.0, 0.0).iter().all(|w| *w >= 0.0);
+            let seg = |a: (f64, f64), b: (f64, f64)| {
+                let d = (b.0 - a.0, b.1 - a.1);
+                let u = (-(a.0 * d.0 + a.1 * d.1) / (d.0 * d.0 + d.1 * d.1).max(1e-18)).clamp(0.0, 1.0);
+                (a.0 + u * d.0).hypot(a.1 + u * d.1)
+            };
+            let r_lo = if has_origin { 0.0 } else { seg(p[0], p[1]).min(seg(p[1], p[2])).min(seg(p[2], p[0])) };
+            let r_hi = t.0.iter().map(radial).fold(0.0, f64::max);
+            let (b0, b1) = ((r_lo / tip * DISC_BANDS as f64).floor() as usize, ((r_hi / tip * DISC_BANDS as f64).ceil() as usize).min(DISC_BANDS));
+            // Angles: all round if it holds the hub, else the span of its corners (under half a turn).
+            let (a0, a1) = if has_origin {
+                (0, ANGLES as i64)
+            } else {
+                let th0 = p[0].1.atan2(p[0].0);
+                let rel = p.map(|q| (q.1.atan2(q.0) - th0 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI);
+                let (lo, hi) = rel.iter().fold((0.0f64, 0.0f64), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
+                let k = ANGLES as f64 / std::f64::consts::TAU;
+                (((th0 + lo) * k).floor() as i64 - 1, ((th0 + hi) * k).ceil() as i64 + 1)
+            };
+            let cls = col.map(class);
+            for b in b0..b1 {
+                let r = (b as f64 + 0.5) / DISC_BANDS as f64 * tip;
+                for a in a0..a1 {
+                    let ai = a.rem_euclid(ANGLES as i64) as usize;
+                    let th = (ai as f64 + 0.5) / ANGLES as f64 * std::f64::consts::TAU;
+                    let w = bary(r * th.cos(), r * th.sin());
+                    if w.iter().any(|w| *w < 0.0) {
+                        continue;
+                    }
+                    let h = sign * (w[0] * t.0[0].y + w[1] * t.0[1].y + w[2] * t.0[2].y);
+                    let cell = &mut best[b * ANGLES + ai];
+                    if cell.is_none_or(|c| h > c.0) {
+                        let k = (0..3).max_by(|i, j| w[*i].total_cmp(&w[*j])).unwrap_or(0);
+                        *cell = Some((h, cls[k].0, cls[k].1, t.1));
+                    }
+                }
+            }
+        }
+        best.chunks(ANGLES)
+            .enumerate()
+            .map(|(b, ring)| {
+                let r = (b as f64 + 0.5) / DISC_BANDS as f64 * tip;
+                let mut across = 0.0;
+                for (ai, c) in ring.iter().enumerate() {
+                    if c.is_some() {
+                        across += r * ((ai as f64 + 0.5) / ANGLES as f64 * std::f64::consts::TAU).sin();
+                    }
+                }
+                let hit: Vec<_> = ring.iter().flatten().collect();
+                let n = hit.len().max(1) as f32;
+                let mut band = DiscBand { cover: hit.len() as f32 / ANGLES as f32, ..Default::default() };
+                band.height = hit.iter().map(|h| (sign * h.0) as f32).sum::<f32>() / n;
+                band.across = across as f32 / n;
+                let normal = hit.iter().fold(V3::ZERO, |a, h| a + h.3);
+                if normal.len() > 1e-9 {
+                    let n = normal.norm();
+                    band.normal = [n.x as f32, n.y as f32, n.z as f32];
+                }
+                for (_, slot, rgb, _) in hit {
+                    if *slot == 0 {
+                        (0..3).for_each(|i| band.rgb[i] += rgb[i] / n);
+                    } else {
+                        band.paint[slot - 1] += 1.0 / n;
+                    }
+                }
+                band
+            })
+            .collect::<Vec<_>>()
+    };
+    Some([side(1.0), side(-1.0)])
+}
+
+/// Each triangle's vertex colours (RGBA), in `mesh_triangles` order; None if not that format.
+pub fn mesh_triangle_colours(b: &[u8]) -> Option<Vec<[[u8; 4]; 3]>> {
+    if b.get(..8)? != b"mesh\x07\x00\x01\x00" {
+        return None;
+    }
+    let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as usize);
+    let vc = u16_at(8)?;
+    let o = 14 + 28 * vc;
+    let ic = u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize;
+    let colour = |k: usize| -> Option<[u8; 4]> { b.get(14 + 28 * u16_at(o + 4 + 2 * k)? + 12..)?.get(..4)?.try_into().ok() };
+    (0..ic / 3).map(|t| Some([colour(3 * t)?, colour(3 * t + 1)?, colour(3 * t + 2)?])).collect()
 }
 
 impl PropDef {
@@ -893,8 +1040,10 @@ impl Library {
                 .collect();
             let moving: Vec<Vec<Tri>> = tagged.iter().map(|t| t.0.clone()).collect();
             if let Some(p) = def.prop.as_mut() {
-                let blade = get(&p.mesh).unwrap_or_default();
+                let raw = (!p.mesh.is_empty()).then(|| bin_mesh(bytes, &p.mesh).filter(|b| mesh_triangles(b).is_some()).map(<[u8]>::to_vec).or_else(|| rom_mesh(&p.mesh))).flatten();
+                let blade = raw.as_deref().and_then(mesh_triangles).unwrap_or_default();
                 p.blade = blade.iter().flat_map(|t| t.0).collect();
+                p.disc = raw.as_deref().and_then(mesh_triangle_colours).and_then(|c| disc_profile(&blade, &c)).unwrap_or_default();
                 if !p.measure() {
                     def.prop = None;
                 }
@@ -1141,5 +1290,44 @@ mod tests {
         assert_eq!((two.len(), two.iter().filter(|p| p[1] == 1).count()), (18, 9));
         // A block is not a wheel, whatever its wheel_radius attribute says.
         assert!(parse_def(r#"<definition type="0" wheel_radius="0.25"><voxels><voxel flags="1"/><voxel flags="2"><position x="1"/></voxel></voxels></definition>"#).wheel.is_none());
+    }
+}
+
+#[cfg(test)]
+mod disc_tests {
+    use super::*;
+
+    /// A flat blade 0.1 m wide from 0.2 to 1 m along −x, its outer 0.2 m in paint colour 1: each
+    /// ring covers chord / circumference, the tip rings are paint.
+    #[test]
+    fn flat_blade_disc() {
+        // Top faces at y = 0, bottom ones 2 cm under.
+        let quad = |x0: f64, x1: f64, up: f64, c: [u8; 4]| {
+            let y = if up > 0.0 { 0.0 } else { -0.02 };
+            let (a, b, cc, d) = (v3(x0, y, -0.05), v3(x1, y, -0.05), v3(x1, y, 0.05), v3(x0, y, 0.05));
+            let n = v3(0.0, up, 0.0);
+            vec![(([a, b, cc], n), [c; 3]), (([a, cc, d], n), [c; 3])]
+        };
+        let (grey, paint) = ([86, 86, 86, 255], [255, 125, 0, 255]);
+        let parts: Vec<_> = [quad(-0.8, -0.2, 1.0, grey), quad(-1.0, -0.8, 1.0, paint), quad(-0.8, -0.2, -1.0, grey), quad(-1.0, -0.8, -1.0, paint)].concat();
+        let (tris, cols): (Vec<Tri>, Vec<[[u8; 4]; 3]>) = parts.into_iter().unzip();
+        let p = disc_profile(&tris, &cols).unwrap();
+        for (k, side) in p.iter().enumerate() {
+            for (b, band) in side.iter().enumerate() {
+                let r = (b as f64 + 0.5) / DISC_BANDS as f64;
+                if r < 0.18 {
+                    assert_eq!(band.cover, 0.0);
+                } else if r > 0.22 && r < 0.78 {
+                    let want = 0.1 / (std::f64::consts::TAU * r);
+                    assert!((band.cover as f64 - want).abs() < 0.15 * want + 0.002, "ring {b}: {} vs {want}", band.cover);
+                    assert!(band.paint[0] == 0.0 && (band.rgb[0] - (86.0f32 / 255.0).powf(2.2)).abs() < 1e-3);
+                    assert!((band.normal[1].abs() - 1.0).abs() < 1e-5);
+                    let y = if k == 0 { 0.0 } else { -0.02 };
+                    assert!((band.height - y).abs() < 1e-5 && band.across.abs() < 0.01, "ring {b}: {} {}", band.height, band.across);
+                } else if r > 0.82 {
+                    assert!((band.paint[0] - 1.0).abs() < 1e-4 && band.paint[1] == 0.0, "ring {b}: {:?}", band.paint);
+                }
+            }
+        }
     }
 }
