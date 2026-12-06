@@ -2151,6 +2151,16 @@ fn draw_force_arrows(ui: &Ui) {
             if p.thrust < 0.0 || v.props.len() > 1 {
                 arrow(hub, scaled(dir(p.force), 4.0), if p.thrust < 0.0 { [1.0, 0.25, 0.2, 1.0] } else { [1.0, 0.3, 1.0, 1.0] }, 4.0);
             }
+            // The load the drive has to meet: the air's torque and power, the 2 s peak, the stalled share.
+            if let Some(sp) = view::project(&vp, hub, size) {
+                let mut text = format!("{:.1} kNm  {:.0} kW (peak {:.0})", p.torque / 1000.0, p.power / 1000.0, p.peak_power / 1000.0);
+                if p.stalled > 0.05 {
+                    text += &format!("  stall {:.0}%", p.stalled * 100.0);
+                }
+                let at = [sp[0] + 12.0, sp[1] + 6.0];
+                dl.add_text([at[0] + 1.0, at[1] + 1.0], [0.0, 0.0, 0.0, 0.9], &text);
+                dl.add_text(at, [1.0, 0.85, 0.6, 1.0], &text);
+            }
             if let Some((axis, [radius, v0, vi, circ])) = p.wash {
                 draw_propwash(&dl, ui.time(), &vp, size, crate::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
             }

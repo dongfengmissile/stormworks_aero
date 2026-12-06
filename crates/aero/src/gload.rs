@@ -460,7 +460,9 @@ unsafe extern "system" fn player_health_detour(a1: usize, a2: usize, a3: usize, 
     let Some(&orig) = O_PLAYER_HEALTH.get() else { return 0 };
     if !crate::flight::net_client() && ptr_ok(player + OFF_PLAYER_DAMAGE_RATE, 4) {
         if let Some(s) = char_id_of(player).and_then(applied).filter(|s| s.damage > 0.0) {
-            ((player + OFF_PLAYER_DAMAGE_RATE) as *mut f32).write_unaligned(-s.damage);
+            // The game's one other writer (a -1200 hp/s kill) must not be softened.
+            let rate = (player + OFF_PLAYER_DAMAGE_RATE) as *mut f32;
+            rate.write_unaligned(rate.read_unaligned().min(-s.damage));
         }
     }
     orig(a1, a2, a3, a4, player, a6, a7)

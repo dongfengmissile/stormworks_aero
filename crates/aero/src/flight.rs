@@ -168,17 +168,11 @@ pub(crate) unsafe fn jet_sample(this: usize, phys_obj: usize, f: [f32; 3], rel: 
         return None;
     }
     // The game scales jet thrust by its own linear altitude factor; use its air density curve instead
-    // (what its propellers, rotors and the plugin's aerodynamics use): thrust ∝ air mass flow.
+    // (what its propellers, rotors and the plugin's aerodynamics use): thrust ∝ air mass flow. A chain that
+    // also turns a shaft already had its combustor's air scaled (`turboshaft_air`): only the game's factor goes.
     let rb = read_usize_at(phys_obj + OFF_OBJ_RIGID_BODY);
-    let h = if ptr_ok(rb + OFF_RB_COM, 24) { f64::from_bits(read_usize_at(rb + OFF_RB_COM + 8) as u64) } else { 0.0 };
-    let linear = (1.0 - h * 1.5 / 40_000.0).clamp(0.0, 1.0);
-    let density = crate::model::atmosphere(h).rho / f64::from_bits(crate::model::SEA_LEVEL_RHO.load(Ordering::Relaxed)).max(1e-6);
-    // With speed too: ram air packs more through the engine (`jet_thrust_lapse`).
-    let lapse = if jet_ram_obj(phys_obj) && ptr_ok(rb + OFF_RB_LIN_VEL, 24) {
-        crate::model::jet_thrust_lapse(v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::model::atmosphere(h).a, h)
-    } else {
-        density
-    };
+    let (lapse, linear) = jet_air(phys_obj)?;
+    let lapse = if drives_shaft(this) { 1.0 } else { lapse };
     let k = if linear > 0.01 { lapse / linear } else { 0.0 };
     let f = f.map(|x| (x as f64 * k) as f32);
     let n = f.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
@@ -209,6 +203,98 @@ pub(crate) unsafe fn jet_sample(this: usize, phys_obj: usize, f: [f32; 3], rel: 
         }
     }
     Some(j.dir.map(|d| (d * out) as f32))
+}
+
+/// A jet on `phys_obj`: the air it takes against sea level standing still (density, and with the
+/// ram air setting `jet_thrust_lapse`'s speed term too), and the game's own linear altitude factor.
+unsafe fn jet_air(phys_obj: usize) -> Option<(f64, f64)> {
+    use crate::editor::ptr_ok;
+    if !ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
+        return None;
+    }
+    let rb = read_usize_at(phys_obj + OFF_OBJ_RIGID_BODY);
+    let h = if ptr_ok(rb + OFF_RB_COM, 24) { f64::from_bits(read_usize_at(rb + OFF_RB_COM + 8) as u64) } else { 0.0 };
+    let linear = (1.0 - h * 1.5 / 40_000.0).clamp(0.0, 1.0);
+    let density = crate::model::atmosphere(h).rho / f64::from_bits(crate::model::SEA_LEVEL_RHO.load(Ordering::Relaxed)).max(1e-6);
+    let lapse = if jet_ram_obj(phys_obj) && ptr_ok(rb + OFF_RB_LIN_VEL, 24) {
+        crate::model::jet_thrust_lapse(v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::model::atmosphere(h).a, h)
+    } else {
+        density
+    };
+    lapse.is_finite().then_some((lapse, linear))
+}
+
+/// A turboshaft on `phys_obj`: its air mass flow against sea level standing still
+/// (`turboshaft_flow_lapse`; at rest without the ram air setting).
+unsafe fn turboshaft_lapse(phys_obj: usize) -> Option<f64> {
+    use crate::editor::ptr_ok;
+    if !ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
+        return None;
+    }
+    let rb = read_usize_at(phys_obj + OFF_OBJ_RIGID_BODY);
+    let h = if ptr_ok(rb + OFF_RB_COM, 24) { f64::from_bits(read_usize_at(rb + OFF_RB_COM + 8) as u64) } else { 0.0 };
+    let mach = if jet_ram_obj(phys_obj) && ptr_ok(rb + OFF_RB_LIN_VEL, 24) { v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::model::atmosphere(h).a } else { 0.0 };
+    let lapse = crate::model::turboshaft_flow_lapse(mach, h);
+    lapse.is_finite().then_some(lapse)
+}
+
+/// Jet stage `comp`'s chain (neighbours both ways) holds a turbine linked to a shaft network.
+unsafe fn drives_shaft(comp: usize) -> bool {
+    use crate::editor::{ptr_ok, ring};
+    let def_type = |c: usize| -> Option<u32> {
+        let def = ptr_ok(c, 0x60).then(|| read_usize_at(c + 0x58))?;
+        ptr_ok(def, OFF_JET_DEF_TYPE + 4).then(|| read_u32_at(def + OFF_JET_DEF_TYPE))
+    };
+    let (mut todo, mut seen) = (vec![comp], Vec::new());
+    while let Some(c) = todo.pop() {
+        if seen.contains(&c) || seen.len() >= 32 {
+            continue;
+        }
+        seen.push(c);
+        if def_type(c) == Some(3) && ptr_ok(c, OFF_JET_SHAFT_NET + 8) && read_usize_at(c + OFF_JET_SHAFT_NET) != 0 {
+            return true;
+        }
+        for at in [OFF_JET_UPSTREAM, OFF_JET_DOWNSTREAM] {
+            todo.extend(ring(c + at, 64).unwrap_or_default());
+        }
+    }
+    false
+}
+
+/// Throttle factor for combustor `comp` this tick (`phys_obj` from the tick's fifth argument), when its
+/// chain turns a shaft on a vehicle the plugin flies: the game's compressor, combustor and turbine have no
+/// altitude or airspeed term, so without an exhaust the jets' air correction never reached them. Their
+/// factor is the air mass flow (`turboshaft_lapse`), not a jet's net thrust lapse. Scaling
+/// the throttle the combustor reads scales its added air and its fuel alike (`air += thr·spool·1600`).
+pub(crate) unsafe fn turboshaft_air(comp: usize, phys_obj: usize) -> Option<f64> {
+    use crate::editor::ptr_ok;
+    let def = ptr_ok(comp, 0x60).then(|| read_usize_at(comp + 0x58))?;
+    if !ptr_ok(def, OFF_JET_DEF_TYPE + 4) || read_u32_at(def + OFF_JET_DEF_TYPE) != 2 {
+        return None;
+    }
+    // Only a physics object this tick knows: guards the argument's meaning, and the per-vehicle switch.
+    let known = FLOWN.read().unwrap_or_else(|p| p.into_inner()).get(&phys_obj).map(|f| f.0);
+    #[cfg(feature = "logging")]
+    {
+        static NOTED: AtomicBool = AtomicBool::new(false);
+        if known.is_none() && drives_shaft(comp) && !NOTED.swap(true, Ordering::Relaxed) {
+            log_line(&format!("turboshaft: combustor {comp:#x} tick argument 5 ({phys_obj:#x}) is not a flown physics object: no air correction"));
+        }
+    }
+    if known != Some(true) || !drives_shaft(comp) {
+        return None;
+    }
+    let lapse = turboshaft_lapse(phys_obj)?;
+    #[cfg(feature = "logging")]
+    {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = crate::editor::now_ms();
+        if now.saturating_sub(LAST.load(Ordering::Relaxed)) > 10_000 {
+            LAST.store(now, Ordering::Relaxed);
+            log_line(&format!("turboshaft: combustor {comp:#x} throttle x{lapse:.3}"));
+        }
+    }
+    Some(lapse.clamp(0.0, 2.0))
 }
 
 /// What to multiply a large intake's fan thrust on `phys_obj` by: the fan's lapse with speed and
@@ -365,8 +451,11 @@ pub(crate) struct PropDebug {
     /// Shaft speed, RPS (the game's unit).
     pub shaft: f64,
     pub thrust: f64,
-    /// Power the air takes from the shaft, W (negative: the air drives it).
+    /// Power the air takes from the shaft, W (negative: the air drives it), the air's torque
+    /// against the spin (N·m), and the most power taken in the last 2 s.
     pub power: f64,
+    pub torque: f64,
+    pub peak_power: f64,
     pub vrs: f64,
     /// Blade angle at 0.75 R, degrees, and the stalled share of the blades (0..1).
     pub blade_deg: f64,
@@ -547,8 +636,11 @@ struct Craft {
     /// Main body's centre of mass when forces were last applied: unchanged = no step since.
     last_com: [f64; 3],
     warned: bool,
-    /// Per `Model::props`: mean inflow state (m/s), and the load calibration by (blades, length).
+    /// Per `Model::props`: mean inflow state (m/s) as the momentum baseline (fast) and the vortex
+    /// ring increment (slow), and the peak power held for the F9 label (W, step it was set).
     prop_v: Vec<f64>,
+    prop_ring: Vec<f64>,
+    prop_peak: Vec<(f64, u64)>,
     /// Vehicle key whose marks `sw` was read from (they gate the build).
     read_key: u64,
     /// Wingtip condensation trails (`fx`).
@@ -1340,6 +1432,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             last_com: [f64::NAN; 3],
             warned: false,
             prop_v: Vec::new(),
+            prop_ring: Vec::new(),
+            prop_peak: Vec::new(),
             read_key: 0,
             trails: crate::fx::Trails::default(),
             mist: crate::fxwing::Mist::default(),
@@ -1525,13 +1619,15 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             model.fin_live.iter().map(|f| f.and_then(|f| Some(f.sign * live_angle(*craft.comp_ptrs.get(f.comp)?, f.src)?)).unwrap_or(0.0)).collect();
         // Propeller slipstreams, from each one's inflow as of the last tick.
         craft.prop_v.resize(model.props.len(), 0.0);
+        craft.prop_ring.resize(model.props.len(), 0.0);
+        craft.prop_peak.resize(model.props.len(), (0.0, 0));
         let slips: Vec<Option<crate::model::Slipstream>> = (0..model.props.len())
             .map(|k| {
                 let u = &model.props[k];
                 let lb = live.get(u.body as usize).copied().flatten()?.0;
                 let (s, linked, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
                 let below = lb.to_world(u.hub).y <= 0.0;
-                let slip = (props_on && linked && !below).then(|| model.slipstream(k, &lb, &s, craft.prop_v[k])).flatten();
+                let slip = (props_on && linked && !below).then(|| model.slipstream(k, &lb, &s, craft.prop_v[k] + craft.prop_ring[k])).flatten();
                 if want_debug && craft.in_debug_range {
                     let why = if slip.is_some() {
                         "has a slipstream"
@@ -1558,7 +1654,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         // Propellers and rotors: blade-element forces at each one's live speed and pitch.
         let step = STEP.load(Ordering::Relaxed);
         let vrs = craft.sw.vrs.unwrap_or_else(|| on(S_VRS));
-        let mut prop_out: Vec<(usize, crate::model::PropOut, f64)> = Vec::new();
+        let mut prop_out: Vec<(usize, crate::model::PropOut, f64, f64)> = Vec::new();
         if !props_on {
             // Switched off: hand thrust and shaft load back to the game this tick, not when the entries age out.
             let mut loads = prop_loads();
@@ -1582,11 +1678,17 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 prop_loads().remove(&ptr);
                 continue;
             };
-            let out = model.prop_live(k, &lb, &s, craft.prop_v[k], vrs);
+            let out = model.prop_live(k, &lb, &s, craft.prop_v[k] + craft.prop_ring[k], vrs);
             if !(out.force.len().is_finite() && out.moment.len().is_finite() && out.v_target.is_finite()) {
                 continue;
             }
-            craft.prop_v[k] += (craft.dt / out.tau).min(1.0) * (out.v_target - craft.prop_v[k]);
+            craft.prop_v[k] += (craft.dt / out.tau).min(1.0) * (out.v_base - craft.prop_v[k]);
+            craft.prop_ring[k] += (craft.dt / out.tau_ring).min(1.0) * (out.v_ring - craft.prop_ring[k]);
+            // Peak power over the last 2 s (F9 label).
+            let power = out.torque * out.omega;
+            if power >= craft.prop_peak[k].0 || step > craft.prop_peak[k].1 + 120 {
+                craft.prop_peak[k] = (power, step);
+            }
             if cfg!(feature = "logging") && step % 60 == 0 {
                 let at = lb.to_world(u.hub);
                 let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
@@ -1597,7 +1699,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     out.omega / (2.0 * std::f64::consts::PI),
                     s.pitch,
                     out.blade_angle.to_degrees(),
-                    craft.prop_v[k],
+                    craft.prop_v[k] + craft.prop_ring[k],
                     out.v_target,
                     out.thrust,
                     out.force.dot(mb.dir_to_world(v3(1.0, 0.0, 0.0))),
@@ -1616,7 +1718,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             // A driven propeller's slipstream swirl hands part of that torque back through the wing and tail.
             let torque = if linked { out.moment + slips[k].map_or(V3::ZERO, |sl| model.swirl_recovery(&sl, &lbs, &out)) } else { out.moment - out.axial };
             forces.push(crate::model::LiveForce { body: u.body as usize, force: out.force, at: out.at, torque });
-            prop_out.push((k, out, s.w));
+            prop_out.push((k, out, s.w, craft.prop_peak[k].0));
         }
         // Thrust = what accelerates the vehicle besides our air forces and gravity (engines, props;
         // also ground contact while rolling), along the nose.
@@ -1734,7 +1836,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 // Jets the plugin kept pushing this tick.
                 (ef, ecalls, bits, wp, w) = (ef + jet_fill.0, ecalls + jet_fill.1, bits | 1, wp + jet_fill.2, w + jet_fill.3);
             }
-            for (k, o, shaft) in &prop_out {
+            for (k, o, shaft, peak) in &prop_out {
                 let along = o.force.len();
                 (ef, ecalls, bits, wp, w) = (ef + o.force, ecalls + 1, bits | 4, wp + o.at * along, w + along);
                 let pb = (model.props[*k].body as usize).min(lbs.len() - 1);
@@ -1745,6 +1847,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     shaft: *shaft,
                     thrust: o.thrust,
                     power: o.torque * o.omega,
+                    torque: o.torque,
+                    peak_power: *peak,
                     vrs: o.vrs,
                     blade_deg: o.blade_angle.to_degrees(),
                     stalled: o.stalled,
@@ -1844,13 +1948,23 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     }
     spawned_rows(scene);
     crate::watch::publish_rows();
-    // A repeat sync call (physics has not stepped) gathers nothing: the last data stays.
-    if want_debug && (stepped || client || !debug.is_empty() || st.crafts.is_empty()) {
-        *DEBUG.lock().unwrap_or_else(|p| p.into_inner()) = debug;
+    // A repeat sync call (physics has not stepped) gathers nothing: the last data stays, bar vehicles
+    // that are gone (nothing steps once the last flown one despawns, so they would stay drawn).
+    if want_debug {
+        let mut d = DEBUG.lock().unwrap_or_else(|p| p.into_inner());
+        if stepped || client || !debug.is_empty() || st.crafts.is_empty() {
+            *d = debug;
+        } else {
+            d.retain(|v| st.crafts.contains_key(&v.id));
+        }
     }
+    let mut snap = crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner());
     if stepped || fx_eye.is_none() || st.crafts.is_empty() {
-        *crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()) = fx_out;
+        *snap = fx_out;
+    } else {
+        snap.retain(|s| st.crafts.contains_key(&s.id));
     }
+    drop(snap);
     // Built poses: the arrows, the watch camera and the trails place things exactly as the game draws them.
     if want_debug || crate::watch::watched().is_some() || fx_eye.is_some() {
         record_builds(st.crafts.values().flat_map(|c| c.bodies.iter().copied()));

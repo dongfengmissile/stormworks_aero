@@ -236,6 +236,15 @@ pub fn fan_thrust_lapse(mach: f64, alt: f64) -> f64 {
     (delta0 * (1.0 - 0.49 * mach.sqrt() - hot)).max(0.0)
 }
 
+/// A turboshaft's air mass flow at `mach` and altitude over sea-level static: corrected flow
+/// ṁ·√θ0/δ0 held (fixed corrected spool speed), so ṁ ∝ δ0/√θ0. Shaft power follows it; unlike a
+/// jet's net thrust there is no ram drag, so forward speed adds a little.
+/// shortcut: specific work held too (turbine entry temperature rising with θ0 is ignored).
+pub fn turboshaft_flow_lapse(mach: f64, alt: f64) -> f64 {
+    let (theta0, delta0) = ram_ratios(mach, alt);
+    delta0 / theta0.max(1e-9).sqrt()
+}
+
 /// Total temperature and pressure at the engine face over sea-level static (θ0, δ0).
 fn ram_ratios(mach: f64, alt: f64) -> (f64, f64) {
     let (at, sl) = (atmosphere(alt), atmosphere(0.0));
@@ -486,10 +495,13 @@ pub struct PropOut {
     pub torque: f64,
     pub spin: f64,
     pub omega: f64,
-    /// Quasi-steady inflow (m/s) the disc's inflow lags towards, its time constant (s), and the
-    /// vortex ring depth (0..1).
+    /// Quasi-steady inflow (m/s) the disc's inflow lags towards: the total, then its momentum
+    /// baseline and vortex ring increment with their time constants (s), and the ring depth (0..1).
     pub v_target: f64,
+    pub v_base: f64,
     pub tau: f64,
+    pub v_ring: f64,
+    pub tau_ring: f64,
     pub vrs: f64,
     /// Blade angle at 0.75 R (rad, collective only) and the stalled share of the blades (0..1).
     pub blade_angle: f64,
@@ -503,8 +515,12 @@ pub struct PropOut {
 /// per tick). Matching the game there (2.4) stalled engines at coarse pitch on take-off, where stalled
 /// blades take ~3x the power per thrust; at half, load passes the game's from about 50 m/s (it follows
 /// power, the game's follows thrust). Smaller rotors load the shaft less still.
-/// shortcut: one factor for all parts; retune from players' readings.
+/// shortcut: one factor for all propellers; retune from players' readings.
 const SHAFT_INERTIA: f64 = 4.8;
+/// Rotor blades (not propellers, so not tail rotors) take twice that load: the factor at which a
+/// propeller at its best static pitch matches the game's own load. The engine that held a hover
+/// before needs more throttle, and a collective pull or a stalled disc shows in the drive.
+const ROTOR_SHAFT_INERTIA: f64 = 2.4;
 
 /// A propeller's slipstream this tick, world frame: a tube behind the disc that speeds up from
 /// `v0 + vi` at the disc to `v0 + 2·vi` far behind, and narrows to keep its flow (momentum theory).
@@ -751,8 +767,9 @@ impl Model {
     pub fn prop_load(&self, k: usize, blades: u32) -> f64 {
         let d = &self.props[k].def;
         let mass = d.max_force / 1000.0 * blades.clamp(2, 8) as f64 / 8.0;
+        let inertia = if self.props[k].airscrew { SHAFT_INERTIA } else { ROTOR_SHAFT_INERTIA };
         if mass > 0.0 {
-            d.rotation_speed / (60.0 * 2.0 * PI * SHAFT_INERTIA * mass)
+            d.rotation_speed / (60.0 * 2.0 * PI * inertia * mass)
         } else {
             0.0
         }
@@ -855,7 +872,7 @@ impl Model {
         };
         // "Coaxial" rotors are one disc with a power output on top for a second rotor.
         let f = geom.forces(&flow, v);
-        let (v_target, vrs_depth, tau) = geom.inflow(&flow, f.thrust, vrs);
+        let q = geom.inflow(&flow, &f, v, vrs);
         PropOut {
             force: f.force,
             at,
@@ -865,9 +882,12 @@ impl Model {
             torque: f.torque,
             spin,
             omega: flow.omega,
-            v_target,
-            tau,
-            vrs: vrs_depth,
+            v_target: q.base + q.ring,
+            v_base: q.base,
+            tau: q.tau,
+            v_ring: q.ring,
+            tau_ring: q.tau_ring,
+            vrs: q.depth,
             blade_angle: flow.pitch,
             stalled: f.stalled,
         }
@@ -1716,6 +1736,17 @@ fn mass_properties(comps: &[Comp], grid: &Grid, lib: &mut Library, place: &dyn F
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn turboshaft_flow_falls_with_altitude_and_gains_with_speed() {
+        let sl = turboshaft_flow_lapse(0.0, 0.0);
+        assert!((sl - 1.0).abs() < 1e-9, "{sl}");
+        let (km3, km5) = (turboshaft_flow_lapse(0.0, 3000.0), turboshaft_flow_lapse(0.0, 5000.0));
+        assert!(km3 > 0.6 && km3 < 0.8 && km5 > 0.45 && km5 < km3, "{km3} {km5}");
+        let fast = turboshaft_flow_lapse(0.2, 0.0);
+        assert!(fast > 1.0 && fast < 1.05, "{fast}");
+        assert!(jet_thrust_lapse(0.2, 0.0) < 1.0);
+    }
+
     #[test]
     fn a_joint_turned_round_keeps_the_relative_pose() {
         use crate::pose::body_poses;

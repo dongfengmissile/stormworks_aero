@@ -289,6 +289,12 @@ pub const JET_THIS_FROM_ARG4: usize = 0x510;
 pub const OFF_JET_DEF_TYPE: usize = 0xED4;
 pub const OFF_JET_RPS: usize = 0x1BC;
 pub const OFF_JET_UPSTREAM: usize = 0x408;
+// Jet turboshaft (RE 2026-12, build 22e792753489, knowledge "Jet engine shaft coupling") [high]: downstream
+// neighbour ring, the throttle input the combustor reads (clamped 0..1 in the tick), and the stage's torque
+// slot's shaft net pointer (non-zero = linked; only a turbine stage publishes into it).
+pub const OFF_JET_DOWNSTREAM: usize = 0x420;
+pub const OFF_JET_THROTTLE: usize = 0x260;
+pub const OFF_JET_SHAFT_NET: usize = 0x388;
 
 // Ground effect (RE round 9): closest-hit ray on the physics scene, f64 world coordinates, update thread:
 // u8 f(physics_scene, f64 ray[6] {from, to}, f64 hit[3] out, mm_physics_scene_object** out, i32 group, i32 mask).

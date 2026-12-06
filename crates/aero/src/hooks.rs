@@ -216,15 +216,25 @@ const OFF_JET_SPAWN_PARTICLES: usize = 0x4D8;
 /// `jet_engine_tick` (every jet part, sim thread; all register arguments are integers): with the
 /// smoke off, the part's particle option reads 0 for this call only. It is saved with the vehicle,
 /// so it is put back.
+/// A combustor whose chain turns a shaft reads its throttle times the air factor (`flight::turboshaft_air`),
+/// put back after the call too.
 unsafe extern "system" fn jet_tick_detour(comp: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize, a12: usize, a13: usize, a14: usize, a15: usize, a16: usize, a17: usize, a18: usize, a19: usize, a20: usize, a21: usize, a22: usize, a23: usize, a24: usize, a25: usize) -> usize {
     let Some(&orig) = ORIGINAL_JET_TICK.get() else { return 0 };
     let flag = (comp + OFF_JET_SPAWN_PARTICLES) as *mut u8;
-    if JET_SMOKE.load(Ordering::Relaxed) || !crate::memory::readable(flag as usize, 1) {
-        return orig(comp, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
-    }
-    let old = flag.replace(0);
+    let old_flag = (!JET_SMOKE.load(Ordering::Relaxed) && crate::memory::readable(flag as usize, 1)).then(|| flag.replace(0));
+    let thr = (comp + OFF_JET_THROTTLE) as *mut f32;
+    let old_thr = crate::flight::turboshaft_air(comp, a5).filter(|_| crate::memory::readable(thr as usize, 4)).map(|k| {
+        let t = thr.read_unaligned();
+        thr.write_unaligned((t as f64 * k) as f32);
+        t
+    });
     let r = orig(comp, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
-    flag.write(old);
+    if let Some(t) = old_thr {
+        thr.write_unaligned(t);
+    }
+    if let Some(f) = old_flag {
+        flag.write(f);
+    }
     r
 }
 
@@ -245,7 +255,7 @@ unsafe fn install_jet_smoke_hook() {
     }
     slot.write(jet_tick_detour as *const () as usize);
     VirtualProtect(slot as *const c_void, 8, old, &mut old);
-    log_line("jet smoke hook installed");
+    log_line("jet tick hook installed (smoke switch, turboshaft air)");
 }
 
 /// Unload: the jet engine vtable slot back to the game's tick (if it is still ours).

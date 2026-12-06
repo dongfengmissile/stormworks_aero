@@ -65,6 +65,20 @@ pub struct PropForce {
     /// Share of the outer half of the blades (by area and turn) past its stall angle, 0..1; reverse
     /// flow does not count.
     pub stalled: f64,
+    /// Disc normal the blades ran in: the shaft axis, or a rotor's tip-path plane.
+    pub axis: V3,
+}
+
+/// Quasi-steady mean induced velocity (m/s, along −normal for positive thrust): the momentum
+/// baseline and the vortex ring's increment, each with its own time constant (s), and the depth
+/// in the ring (0..1).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Inflow {
+    pub base: f64,
+    pub ring: f64,
+    pub depth: f64,
+    pub tau: f64,
+    pub tau_ring: f64,
 }
 
 /// Johnson's VRS model parameters (table 4, velocities / v_h).
@@ -288,13 +302,63 @@ impl Prop {
         }
     }
 
-    /// Blade forces at mean induced velocity `v` (m/s, along −axis for positive thrust).
+    /// Blade forces at mean induced velocity `v` (m/s, along −disc normal for positive thrust).
+    /// Rotors flap: the blades ride in a tip-path plane tilted until the in-plane moment the
+    /// hub would feel is gone (bar `HUB_STIFFNESS`), and their angle of attack is taken in that
+    /// plane. Cyclic in hover then only tilts the disc (no torque of its own, NACA TN 2990 /
+    /// Johnson), and forward flight flaps the disc back.
     pub fn forces(&self, f: &PropFlow, v: f64) -> PropForce {
-        let mut out = PropForce::default();
         if self.radius <= self.hub || self.blades == 0 || f.rho <= 0.0 {
-            return out;
+            return PropForce::default();
         }
         let ax = f.axis.norm();
+        let rigid = self.blades_in(f, ax, f.cyclic, v);
+        if self.propeller {
+            return rigid;
+        }
+        let in_plane = |o: &PropForce| o.moment.reject(o.axis);
+        let m0 = in_plane(&rigid);
+        if !(m0.len() > 1e-6 * (1.0 + rigid.torque.abs() + rigid.thrust.abs() * self.radius)) {
+            return rigid;
+        }
+        // Tilt `t` (in the shaft plane, rad) toward the disc's low side: the normal is `ax − t`, and
+        // the blades' flapping speed along their path takes `spin · (t × ax)` off the cyclic pitch
+        // (in hover the disc follows the cyclic exactly). A moment m on the rigid disc flaps it a quarter
+        // turn later, which is t = −spin·m/k with k the blades' aerodynamic flap stiffness (lift slope 2π).
+        let tilted = |t: V3| {
+            let a = (ax - t).norm();
+            let mut o = self.blades_in(f, a, (f.cyclic - t.cross(ax) * f.spin).reject(a), v);
+            o.axis = a;
+            o
+        };
+        let cap = |t: V3| if t.len() > MAX_FLAP { t * (MAX_FLAP / t.len()) } else { t };
+        let mut k = self.blades as f64 * f.rho * 2.0 * PI * self.chord * (f.omega * f.omega).max(1.0) * self.radius.powi(4) / 16.0;
+        let (mut t, mut o, mut m) = (V3::ZERO, rigid, m0);
+        for _ in 0..4 {
+            let nt = cap(t - m * (f.spin / k));
+            let no = tilted(nt);
+            let nm = in_plane(&no);
+            // Secant: the stiffness the step met (tip loss, inflow and Mach move it off 2π).
+            let took = (m - nm).dot(m) / m.dot(m);
+            if took.is_finite() {
+                k *= took.clamp(0.2, 5.0);
+            }
+            (t, o, m) = (nt, no, nm);
+            if m.len() < 0.01 * m0.len() {
+                break;
+            }
+        }
+        // A stiff hub holds part of the flapping back and keeps that share of the moment.
+        let keep = if self.blades == 2 { 0.0 } else { HUB_STIFFNESS };
+        if keep > 0.0 {
+            o = tilted(t * (1.0 - keep));
+        }
+        o
+    }
+
+    /// One pass over the blades with disc normal `ax` and cyclic pitch `cyclic` relative to it.
+    fn blades_in(&self, f: &PropFlow, ax: V3, cyclic: V3, v: f64) -> PropForce {
+        let mut out = PropForce { axis: ax, ..PropForce::default() };
         let u_ip = f.air.reject(ax);
         let e1 = if u_ip.len() > 1e-6 {
             u_ip.norm()
@@ -325,7 +389,7 @@ impl Prop {
                 let psi = 2.0 * PI * (k as f64 + 0.5) / AZIMUTHS as f64;
                 let rh = e1 * psi.cos() + e2 * psi.sin();
                 let q = ax.cross(rh) * f.spin; // blade motion direction
-                let beta = f.pitch + self.twist(r) + f.cyclic.dot(rh);
+                let beta = f.pitch + self.twist(r) + cyclic.dot(rh);
                 let vi = v * (1.0 + (r / self.radius) * (kx * psi.cos() + ky * psi.sin()));
                 let w = f.air - ax * vi - q * (f.omega * r); // air relative to the element
                 let (up, ut) = (-w.dot(ax), -w.dot(q)); // inflow from ahead, and along the motion
@@ -367,35 +431,36 @@ impl Prop {
         out.moment = out.moment * n;
         out.thrust *= n;
         out.torque *= n;
-        if !self.propeller {
-            // Flapping: the blades rise where a rigid disc would be pushed up, a quarter turn
-            // later, and the thrust tilts away from that high side.
-            let m_ip = out.moment.reject(ax);
-            let free = m_ip * (1.0 - if self.blades == 2 { 0.0 } else { HUB_STIFFNESS });
-            let k = b * f.rho * 2.0 * PI * self.chord * (f.omega * f.omega).max(1.0) * self.radius.powi(4) / 16.0;
-            let tilt = (free.len() / k).min(MAX_FLAP);
-            if tilt > 0.0 {
-                let high = ax.cross(ax.cross(free.norm())) * f.spin; // a quarter turn on from the would-be high side
-                out.force -= high * (tilt * out.thrust);
-            }
-            out.moment -= free;
-        }
         out
     }
 
-    /// Quasi-steady mean induced velocity (m/s) for `thrust`, the vortex ring depth (0..1),
-    /// and the inflow time constant (s).
-    pub fn inflow(&self, f: &PropFlow, thrust: f64, vrs: bool) -> (f64, f64, f64) {
+    /// Quasi-steady mean induced velocity for the disc's thrust and normal (`out`), split into the
+    /// momentum-theory baseline and the vortex ring increment, with each one's time constant.
+    /// `v`: the induced velocity now (m/s).
+    pub fn inflow(&self, f: &PropFlow, out: &PropForce, v: f64, vrs: bool) -> Inflow {
         let area = PI * self.radius * self.radius;
-        let vh = (thrust.abs() / (2.0 * f.rho.max(1e-6) * area)).sqrt();
+        let vh = (out.thrust.abs() / (2.0 * f.rho.max(1e-6) * area)).sqrt();
         if vh < 0.05 {
-            return (0.0, 0.0, 0.5);
+            return Inflow { base: 0.0, ring: 0.0, depth: 0.0, tau: 0.5, tau_ring: 0.5 };
         }
-        let ax = f.axis.norm();
-        let sign = thrust.signum();
+        let ax = if out.axis.len() > 0.5 { out.axis } else { f.axis.norm() };
+        let sign = out.thrust.signum();
         let climb = -f.air.dot(ax) * sign;
-        let (v, depth) = induced(climb / vh, f.air.reject(ax).len() / vh, vrs);
-        (sign * KAPPA * v * vh, depth, (0.7 * 2.0 * PI * self.radius / vh).clamp(0.05, 3.0))
+        let vx = f.air.reject(ax).len();
+        let (vb, depth) = induced(climb / vh, vx / vh, false);
+        let vt = if vrs { induced(climb / vh, vx / vh, true).0 } else { vb };
+        let base = sign * KAPPA * vb * vh;
+        // Momentum inflow: Pitt-Peters' mean mode, apparent mass (8/3)ρR³ (0.637 of the sphere's, as
+        // Carpenter & Fridovich NACA TN 3044 measured), over the mass-flow parameter V_eff (2v in hover,
+        // the flight speed when fast): τ = (8/3π)·R / (2·V_eff), 0.21·R/v_h in hover.
+        let vi = v.abs().max(base.abs());
+        let vn = climb + vi;
+        let veff = (vx * vx + vn.abs() * (vn.abs() + vi)) / (vx * vx + vn * vn).sqrt().max(1e-6);
+        let tau = (8.0 / (3.0 * PI) * self.radius / (2.0 * veff.max(1e-3))).clamp(0.05, 3.0);
+        // The ring builds and breaks up far slower: Johnson's τ = 0.7/λ_h revolutions, fitted to the
+        // Dauphin's VRS encounters (NASA TP-2005-213477 p. 16), only for the ring's increment.
+        let tau_ring = (0.7 * 2.0 * PI * self.radius / vh).clamp(0.05, 3.0);
+        Inflow { base, ring: sign * KAPPA * (vt - vb) * vh, depth, tau, tau_ring }
     }
 
     /// Steady state: forces with the inflow settled (analysis, tests).
@@ -403,8 +468,8 @@ impl Prop {
         let mut v = 0.0;
         for _ in 0..80 {
             let pf = self.forces(f, v);
-            let (vq, _, _) = self.inflow(f, pf.thrust, vrs);
-            v += 0.3 * (vq - v);
+            let q = self.inflow(f, &pf, v, vrs);
+            v += 0.3 * (q.base + q.ring - v);
         }
         (self.forces(f, v), v)
     }
@@ -571,8 +636,10 @@ mod rotors {
         );
         assert!(at(1.2, 0.0, true) < at(0.6, 0.0, true));
         assert!(at(1.2, 0.0, false) > at(0.6, 0.0, false));
-        let (_, depth, _) = r.inflow(&flow(35.0, 10.0, v3(-1.5 * vh, 0.0, 1.0 * vh)), hover, true);
-        assert_eq!(depth, 0.0);
+        let fwd = flow(35.0, 10.0, v3(-1.5 * vh, 0.0, 1.0 * vh));
+        let q = r.inflow(&fwd, &r.forces(&fwd, vh), vh, true);
+        assert_eq!(q.depth, 0.0);
+        assert_eq!(q.ring, 0.0);
     }
 
     #[test]
@@ -604,7 +671,7 @@ mod rotors {
     }
 
     /// Forward flight: the skewed wake (Drees) tilts the disc towards the advancing side
-    /// (transverse flow effect); `spin` mirrors it.
+    /// (transverse flow effect: b1 ≈ 0.75·kx·λi, about 1 % of thrust sideways here); `spin` mirrors it.
     #[test]
     fn transverse_flow_tilts_to_the_advancing_side() {
         let r = Prop { blades: 2, ..rotor() };
@@ -612,12 +679,13 @@ mod rotors {
             let (f, _) = r.trim(&PropFlow { spin, ..flow(35.0, 8.0, v3(-30.0, 0.0, 0.0)) }, false);
             // Air from +x: e1 = -x (downwind), advancing side e2·spin = z × e1 · spin = -y · spin.
             println!("spin {spin}: thrust {:.0} side {:.0}", f.thrust, f.force.y);
-            assert!(-f.force.y * spin > 0.01 * f.thrust);
+            assert!(-f.force.y * spin > 0.004 * f.thrust);
         }
     }
 
     /// Unpowered, disc tilted back into a 30 m/s wind: the air spins it up to where its torque
-    /// is zero, and it lifts there.
+    /// is zero, and it lifts there. The stable speed is the highest crossing (torque rises through
+    /// zero): at μ ≈ 0.75 the flapped, half-stalled disc can touch zero without settling.
     #[test]
     fn autorotation() {
         let r = Prop { radius: 4.0, hub: 0.3, chord: 0.2, blades: 2, foil: 4, propeller: false };
@@ -638,7 +706,7 @@ mod rotors {
             (f.torque, f.thrust)
         };
         let mut eq = None;
-        for i in 2..200 {
+        for i in (2..200).rev() {
             let w = i as f64 * 0.5;
             if eq.is_none() && at(w).0 > 0.0 && at(w - 0.5).0 < 0.0 {
                 eq = Some((w, at(w).1));
@@ -659,5 +727,57 @@ mod rotors {
         let (f, _) = r.trim(&PropFlow { cyclic, ..flow(35.0, 10.0, V3::ZERO) }, false);
         println!("tilt force {:?} thrust {:.0}", f.force, f.thrust);
         assert!(f.force.x > 0.02 * f.thrust && f.force.y.abs() < 0.3 * f.force.x);
+    }
+
+    /// Flapping takes cyclic out of the blades' angle of attack: in hover cyclic tilts the disc by
+    /// its own angle and costs no torque (the rigid blade took 40 % more at 0.1 rad and stalled at 0.2).
+    #[test]
+    fn cyclic_in_hover_tilts_the_disc_for_free() {
+        for blades in [2, 3] {
+            let r = Prop { blades, ..rotor() };
+            let (plain, _) = r.trim(&flow(35.0, 10.0, V3::ZERO), false);
+            for c in [0.05, 0.1, 0.2] {
+                let cyclic = v3(0.0, 0.0, 1.0).cross(v3(1.0, 0.0, 0.0)) * c;
+                let (o, _) = r.trim(&PropFlow { cyclic, ..flow(35.0, 10.0, V3::ZERO) }, false);
+                let tilt = o.force.x.atan2(o.force.z);
+                let hub = if blades == 2 { 1.0 } else { 1.0 - HUB_STIFFNESS };
+                println!("{blades} blades, cyclic {c}: torque {:+.1}% tilt {:.3} rad, stalled {:.2}", 100.0 * (o.torque / plain.torque - 1.0), tilt, o.stalled);
+                assert!((o.torque / plain.torque - 1.0).abs() < 0.03, "torque {} vs {}", o.torque, plain.torque);
+                // A stiff hub flaps less; its residual pitch adds a little in-plane force.
+                assert!(tilt > 0.95 * hub * c && tilt < 1.12 * hub * c, "tilt {tilt} for cyclic {c}");
+                assert!(o.stalled < 0.05);
+            }
+        }
+    }
+
+    /// Forward flight with no cyclic: the advancing side lifts more, so the disc flaps back
+    /// (Gessow & Myers: a1 ≈ 2μ(4θ/3 − λ)/(1 − μ²/2) for a hinged rotor, zero twist).
+    #[test]
+    fn forward_flight_flaps_the_disc_back() {
+        let r = Prop { blades: 2, ..rotor() };
+        let omega = 35.0;
+        let (o, v) = r.trim(&flow(omega, 8.0, v3(-20.0, 0.0, 0.0)), false);
+        let back = (-o.force.x).atan2(o.force.z);
+        let (mu, lam) = (20.0 / (omega * 4.0), v / (omega * 4.0));
+        let a1 = 2.0 * mu * (4.0 / 3.0 * 8f64.to_radians() - lam) / (1.0 - mu * mu / 2.0);
+        println!("flapback {back:.3} rad, hinged-rotor estimate {a1:.3}");
+        assert!(back > 0.4 * a1 && back < 2.5 * a1);
+    }
+
+    /// Inflow follows thrust in a fraction of a second (Pitt-Peters: 0.21·R/v in hover; NACA TN 3044
+    /// measured the full build-up in 0.4-0.7 s), faster still in forward flight; only the vortex
+    /// ring keeps Johnson's slow lag.
+    #[test]
+    fn inflow_time_constants() {
+        let r = rotor();
+        let hover = flow(35.0, 10.0, V3::ZERO);
+        let (f, v) = r.trim(&hover, false);
+        let q = r.inflow(&hover, &f, v, false);
+        println!("hover v {v:.2} tau {:.3} (0.21 R/v {:.3}) ring tau {:.2}", q.tau, 0.212 * r.radius / v, q.tau_ring);
+        assert!((q.tau / (0.212 * r.radius / v) - 1.0).abs() < 0.05);
+        assert!(q.tau_ring > 5.0 * q.tau);
+        let fast = flow(35.0, 10.0, v3(-40.0, 0.0, 0.0));
+        let (ff, fv) = r.trim(&fast, false);
+        assert!(r.inflow(&fast, &ff, fv, false).tau < 0.5 * q.tau);
     }
 }
