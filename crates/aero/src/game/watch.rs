@@ -130,7 +130,7 @@ static TARGET: Mutex<Option<Target>> = Mutex::new(None);
 
 /// Start watching vehicle `id` (None: back to the player).
 pub(crate) fn set(id: Option<u32>) {
-    *TARGET.lock().unwrap_or_else(|p| p.into_inner()) = id.map(|id| Target { id, prev: None, cur: None, body: 0, local: V3::ZERO, seen_ms: crate::editor::now_ms(), last: None });
+    *TARGET.lock().unwrap_or_else(|p| p.into_inner()) = id.map(|id| Target { id, prev: None, cur: None, body: 0, local: V3::ZERO, seen_ms: crate::game::editor::now_ms(), last: None });
 }
 
 pub(crate) fn watched() -> Option<u32> {
@@ -144,7 +144,7 @@ pub(crate) fn note(id: u32, com: V3, body: usize, local: V3) {
         t.prev = t.cur.or(Some(com));
         t.cur = Some(com);
         (t.body, t.local) = (body, local);
-        t.seen_ms = crate::editor::now_ms();
+        t.seen_ms = crate::game::editor::now_ms();
     }
 }
 
@@ -153,15 +153,15 @@ pub(crate) fn note(id: u32, com: V3, body: usize, local: V3) {
 pub(crate) fn built_anchor(body: usize, local: V3) -> Option<(V3, V3)> {
     // Read here, inside slot 7 after the game swapped in this frame's build: read before slot 7
     // it is still the previous build whenever a new one arrived (the double image).
-    let ts = crate::flight::frame_build_ts(crate::flight::sim_state())?;
+    let ts = crate::game::flight::frame_build_ts(crate::game::flight::sim_state())?;
     if body == 0 {
         return None;
     }
-    let h = crate::flight::BUILT_HISTORY.lock().ok()?.get(&body).cloned().unwrap_or_default();
+    let h = crate::game::flight::BUILT_HISTORY.lock().ok()?.get(&body).cloned().unwrap_or_default();
     let (prev, cur) = match h.iter().position(|(t, _)| *t == ts) {
         Some(i) => (h[i.saturating_sub(1)].1, h[i].1),
         // Built again after our last record: that pose is already in the body.
-        None if h.last().is_some_and(|(t, _)| *t < ts) => (h.last()?.1, crate::flight::body_built_matrix(body)?),
+        None if h.last().is_some_and(|(t, _)| *t < ts) => (h.last()?.1, crate::game::flight::body_built_matrix(body)?),
         None => return None,
     };
     Some((crate::math::xf_point(&cur, local), crate::math::xf_point(&prev, local)))
@@ -171,7 +171,7 @@ pub(crate) fn built_anchor(body: usize, local: V3) -> Option<(V3, V3)> {
 fn anchor() -> Option<(V3, V3)> {
     let mut g = TARGET.lock().unwrap_or_else(|p| p.into_inner());
     let t = g.as_mut()?;
-    let age = crate::editor::now_ms().saturating_sub(t.seen_ms);
+    let age = crate::game::editor::now_ms().saturating_sub(t.seen_ms);
     if age > LOST_MS + HOLD_MS {
         *g = None;
         return None;
@@ -205,7 +205,7 @@ pub(crate) unsafe extern "system" fn sync_detour(c: usize, block: usize, a3: usi
     let Some(&orig) = ORIGINAL_SYNC.get() else { return 0 };
     let _ = std::panic::catch_unwind(|| unsafe {
         if let Some((now, before)) = anchor() {
-            if c == crate::flight::sim_state() + OFF_SIM_CAMERA_CTRL && readable(block, 0x110) {
+            if c == crate::game::flight::sim_state() + OFF_SIM_CAMERA_CTRL && readable(block, 0x110) {
                 write_anchor(block, now, before);
                 // Block flags +0x108..: seat look limits, seated, third person, free cam x2, ?, orbit, ?
                 for (k, v) in [0u8, 1, 1, 0, 0, 0, 0, 0].into_iter().enumerate() {
@@ -224,12 +224,12 @@ pub(crate) unsafe extern "system" fn sync_detour(c: usize, block: usize, a3: usi
 pub(crate) unsafe extern "system" fn build_frame_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> usize {
     let Some(&orig) = ORIGINAL_BUILD_FRAME.get() else { return 0 };
     // The g-force vision edits the view this call publishes.
-    let _building = crate::gload::BuildFrame::enter(s);
+    let _building = crate::pilot::gload::BuildFrame::enter(s);
     let at = (s + OFF_SIM_SCENE_ANCHOR_POS) as *mut [f64; 3];
     let pos = TARGET
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().filter(|t| crate::editor::now_ms().saturating_sub(t.seen_ms) <= LOST_MS).and_then(|t| t.cur))
+        .and_then(|g| g.as_ref().filter(|t| crate::game::editor::now_ms().saturating_sub(t.seen_ms) <= LOST_MS).and_then(|t| t.cur))
         .filter(|_| readable(s + OFF_SIM_SCENE_ANCHOR_POS, 24));
     let Some(p) = pos else { return orig(s, a2, a3, a4, a5, a6) };
     let saved = at.read_unaligned();
@@ -245,7 +245,7 @@ pub(crate) unsafe extern "system" fn build_frame_detour(s: usize, a2: usize, a3:
 pub(crate) unsafe extern "system" fn look_detour(g: usize, a2: usize, a3: usize, a4: usize) -> u8 {
     let Some(&orig) = ORIGINAL_LOOK.get() else { return 0 };
     let held = (g + OFF_SIM_LOOK_BUTTON) as *mut u8;
-    if !ACTIVE.load(Ordering::Relaxed) || g != crate::flight::sim_state() || !readable(g + OFF_SIM_LOOK_BUTTON, 1) {
+    if !ACTIVE.load(Ordering::Relaxed) || g != crate::game::flight::sim_state() || !readable(g + OFF_SIM_LOOK_BUTTON, 1) {
         return orig(g, a2, a3, a4);
     }
     // shortcut: a real button press landing between these lines is lost until the next press; fine for a debug view.
@@ -268,7 +268,7 @@ pub(crate) unsafe extern "system" fn step_detour(c: usize, flag: usize, dt: f32,
 /// game's ones this frame, so nothing needs undoing when the watch ends).
 unsafe fn take_over(c: usize) -> bool {
     let Some((now, before)) = anchor() else { return false };
-    if c != crate::flight::sim_state() + OFF_SIM_CAMERA_CTRL || !readable(c, 0x2A8) {
+    if c != crate::game::flight::sim_state() + OFF_SIM_CAMERA_CTRL || !readable(c, 0x2A8) {
         return false;
     }
     write_anchor(c, now, before);

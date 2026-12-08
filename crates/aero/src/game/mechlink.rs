@@ -78,11 +78,11 @@ pub fn gen() -> Option<u64> {
 
 /// The workbench joint settings and the sub-grids that stay put, for the components at `ptrs`
 /// (parallel to `comps`). None: the mechanisms plugin is not loaded.
-pub fn joints(comps: &[crate::vehicle::Comp], ptrs: &[usize]) -> Option<crate::model::JointSettings> {
+pub fn joints(comps: &[crate::vehicle::Comp], ptrs: &[usize]) -> Option<crate::physics::model::JointSettings> {
     let n = ptrs.len().min(comps.len());
     let mut out = vec![f64::NAN; 3 * n];
     with(|_, j| unsafe { j(ptrs.as_ptr(), n, out.as_mut_ptr()) })?;
-    let mut js = crate::model::JointSettings::default();
+    let mut js = crate::physics::model::JointSettings::default();
     for (c, o) in comps.iter().zip(out.chunks_exact(3)) {
         if o[0].is_finite() {
             js.angles.insert(c.pos, o[0]);

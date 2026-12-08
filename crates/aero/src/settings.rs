@@ -123,22 +123,22 @@ mod file {
 
     fn flags() -> [(&'static str, &'static AtomicBool); 11] {
         [
-            ("flight_model", &crate::flight::ENABLED),
-            ("propeller_model", &crate::flight::PROPS),
-            ("vortex_ring_state", &crate::flight::VRS),
-            ("ground_effect", &crate::flight::GROUND),
-            ("rotor_blur", &crate::blur::ENABLED),
-            ("jet_smoke", &crate::hooks::JET_SMOKE),
-            ("jet_speed_thrust", &crate::flight::JET_RAM),
+            ("flight_model", &crate::game::flight::ENABLED),
+            ("propeller_model", &crate::game::flight::PROPS),
+            ("vortex_ring_state", &crate::game::flight::VRS),
+            ("ground_effect", &crate::game::flight::GROUND),
+            ("rotor_blur", &crate::rotor::blur::ENABLED),
+            ("jet_smoke", &crate::game::hooks::JET_SMOKE),
+            ("jet_speed_thrust", &crate::game::flight::JET_RAM),
             ("aero_effects", &crate::fx::ENABLED),
             ("aero_effects_any_weather", &crate::fx::ANY_WEATHER),
-            ("addon_vehicles", &crate::flight::ADDON_VEHICLES),
-            ("g_force", &crate::flight::G_FORCE),
+            ("addon_vehicles", &crate::game::flight::ADDON_VEHICLES),
+            ("g_force", &crate::game::flight::G_FORCE),
         ]
     }
 
     fn path() -> Option<std::path::PathBuf> {
-        let dir = &crate::flight::PATHS.get()?.1;
+        let dir = &crate::game::flight::PATHS.get()?.1;
         dir.is_dir().then(|| dir.join("aero.xml"))
     }
 

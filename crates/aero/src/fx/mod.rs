@@ -8,12 +8,18 @@
 //! the core is saturated. Behind the wing the core spreads (Squire's eddy viscosity ν = aΓ), the
 //! pressure drop eases and the trail thins out and ends on its own.
 
+/// The effects' shaders (public for tools/wingsim, which draws them outside the game).
+pub mod glsl;
+pub mod wing;
+#[cfg(windows)]
+pub(crate) mod draw;
+
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 
 use crate::math::V3;
-use crate::model::{LiveBody, LiveForce, Model};
-use crate::wing::Panel;
+use crate::physics::model::{LiveBody, LiveForce, Model};
+use crate::physics::wing::Panel;
 
 /// Display switch (F7 Settings, Display): the effects are drawn.
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -306,7 +312,7 @@ pub fn tip_vortices(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f6
         }
         let fwd = air * (1.0 / speed);
         let lift = t.panels.iter().map(|&j| forces[1 + j].force).fold(V3::ZERO, |a, f| a + (f - fwd * f.dot(fwd)));
-        let atmo = crate::model::atmosphere(at.y);
+        let atmo = crate::physics::model::atmosphere(at.y);
         let gamma = 4.0 * lift.len() / (std::f64::consts::PI * atmo.rho * speed * t.semispan.max(0.1));
         if !gamma.is_finite() {
             continue;
@@ -469,8 +475,8 @@ pub struct Snapshot {
     pub dt: f64,
     /// Per tip: its points (oldest first) and its head, when the tip is shedding.
     pub trails: Vec<(Vec<TrailPoint>, Option<Head>)>,
-    /// Wing panels condensing over their suction side (`fxwing`), bodies as the game's.
-    pub clouds: Vec<crate::fxwing::Cloud>,
+    /// Wing panels condensing over their suction side (`fx::wing`), bodies as the game's.
+    pub clouds: Vec<crate::fx::wing::Cloud>,
     /// The main body's centre of mass this step (game body, grid-local, world) and its velocity:
     /// where it is drawn tells how many steps the drawn frame is behind this snapshot.
     pub pace: Option<(usize, V3, V3, V3)>,

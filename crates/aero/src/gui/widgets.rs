@@ -1,5 +1,4 @@
-//! Widgets of the F7 / F8 / F9 windows that need only Dear ImGui. The UI mock (`tools/uimock`)
-//! compiles this file too, so nothing here may name the rest of the crate.
+//! Widgets of the F7 / F8 / F9 windows that need only Dear ImGui.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

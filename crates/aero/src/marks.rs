@@ -5,9 +5,9 @@
 pub use stormworks_core::marks::GEN;
 use stormworks_core::marks as raw;
 
-use crate::model::{Designations, Switches};
+use crate::physics::model::{Designations, Switches};
 use crate::vehicle::Comp;
-use crate::wing::{aerofoil_index, Role, AEROFOILS};
+use crate::physics::wing::{aerofoil_index, Role, AEROFOILS};
 
 /// One component's marks. Vehicle-wide defaults ride on the vehicle's first component.
 #[derive(Clone, Debug, Default, PartialEq)]

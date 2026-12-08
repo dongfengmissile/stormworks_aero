@@ -15,7 +15,7 @@
 use std::f64::consts::PI;
 
 use crate::math::V3;
-use crate::wing::{skin_friction, AEROFOILS};
+use crate::physics::wing::{skin_friction, AEROFOILS};
 
 /// Rotor geometry.
 #[derive(Clone, Copy, Debug)]

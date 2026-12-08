@@ -13,8 +13,8 @@ use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
 use stormworks_core::hostsync::{gload_frame, parse_gload, GState, Role, Transport};
 
-use crate::editor::{now_ms, ptr_ok, ring};
-use crate::gforce::{Output, Params, Phase, Pilot};
+use crate::game::editor::{now_ms, ptr_ok, ring};
+use crate::pilot::gforce::{Output, Params, Phase, Pilot};
 use crate::logging::log_line;
 use crate::math::{v3, V3};
 use crate::memory::{read_u32_at, read_usize_at};
@@ -232,7 +232,7 @@ fn to_u8(x: f32) -> u8 {
 /// Each tick after the physics step (sim thread).
 pub(crate) unsafe fn on_tick(physics_scene: usize) {
     let scene = physics_scene.wrapping_sub(OFF_SCENE_PHYSICS);
-    use crate::flight::{setting, HOOKED, S_FLY, S_GFORCE};
+    use crate::game::flight::{setting, HOOKED, S_FLY, S_GFORCE};
     // Under the flight model setting, as its UI row is.
     let enabled = HOOKED.load(Ordering::Relaxed) && setting(S_FLY).load(Ordering::Relaxed) && setting(S_GFORCE).load(Ordering::Relaxed);
     let role = stormworks_core::steamnet::role();
@@ -315,9 +315,9 @@ unsafe fn host_tick(host: &mut Host, scene: usize, local_id: Option<u32>, hostin
                 t.seated = true;
                 match t.prev {
                     Some((o, pv)) if o == obj && (v - pv).len() < GLITCH_DV => {
-                        let f = (v - pv) * (1.0 / DT as f64) + v3(0.0, crate::model::G, 0.0);
-                        t.gz += ((f.dot(up) / crate::model::G) as f32 - t.gz) * k;
-                        t.gx += ((f.dot(fwd) / crate::model::G) as f32 - t.gx) * k;
+                        let f = (v - pv) * (1.0 / DT as f64) + v3(0.0, crate::physics::model::G, 0.0);
+                        t.gz += ((f.dot(up) / crate::physics::model::G) as f32 - t.gz) * k;
+                        t.gx += ((f.dot(fwd) / crate::physics::model::G) as f32 - t.gx) * k;
                     }
                     _ => {}
                 }
@@ -458,7 +458,7 @@ static O_PLAYER_HEALTH: OnceLock<PlayerHealth> = OnceLock::new();
 /// result to clients). Only runs with the game's player damage on.
 unsafe extern "system" fn player_health_detour(a1: usize, a2: usize, a3: usize, a4: usize, player: usize, a6: usize, a7: usize) -> usize {
     let Some(&orig) = O_PLAYER_HEALTH.get() else { return 0 };
-    if !crate::flight::net_client() && ptr_ok(player + OFF_PLAYER_DAMAGE_RATE, 4) {
+    if !crate::game::flight::net_client() && ptr_ok(player + OFF_PLAYER_DAMAGE_RATE, 4) {
         if let Some(s) = char_id_of(player).and_then(applied).filter(|s| s.damage > 0.0) {
             // The game's one other writer (a -1200 hp/s kill) must not be softened.
             let rate = (player + OFF_PLAYER_DAMAGE_RATE) as *mut f32;

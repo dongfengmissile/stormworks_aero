@@ -1,5 +1,5 @@
-//! The effects' shaders (`fxdraw` draws with them).
-#![cfg_attr(not(windows), allow(dead_code))] // drawn by `fxdraw` (Windows only); tested everywhere
+//! The effects' shaders (`fx::draw` draws with them).
+#![cfg_attr(not(windows), allow(dead_code))] // drawn by `fx::draw` (Windows only); tested everywhere
 
 macro_rules! noise_glsl {
     () => {
@@ -83,8 +83,8 @@ void main() {
 }
 ";
 
-// The mist over a wing panel (`fxwing`): the camera ray marched through its box, from the face
-// up to whatever the scene has behind (the wing itself), summing `fxwing` density.
+// The mist over a wing panel (`fx::wing`): the camera ray marched through its box, from the face
+// up to whatever the scene has behind (the wing itself), summing `fx::wing` density.
 pub const CLOUD_FRAGMENT: &str = concat!("#version 330
 in vec3 v_rel;
 in float v_w;
@@ -96,7 +96,7 @@ uniform vec2 target_size;
 uniform float fog_density;
 out vec4 color_out;
 ", noise_glsl!(), scene_w_glsl!(), light_glsl!(), "
-// The stations' (column, mean height) at chord position x (`fxwing::condense`), not smeared
+// The stations' (column, mean height) at chord position x (`fx::wing::condense`), not smeared
 // across the shock: the mist ends (or thins) within a few percent of the chord of it.
 vec2 station(float x, float shock) {
     float s = clamp(x * 8.0 - 0.5, 0.0, 7.0);
@@ -146,7 +146,7 @@ vec2 density(vec3 q) {
     float sp = sp0 * sc, along = x * c * sc - f_par2.y;
     float n = 0.6 * noise(vec2(sp * 3.0, along * 0.08)) + 0.4 * noise(vec2(sp * 7.0 + 31.0, along * 0.2));
     float lump = 0.6 * noise(vec2(sp * 3.0 + 57.0, along * 0.3)) + 0.4 * noise(vec2(sp * 8.0 + 91.0, along * 0.8));
-    // LUMP = 0.6 (fxwing). The column spread over a layer of that mean height, densest at the
+    // LUMP = 0.6 (fx::wing). The column spread over a layer of that mean height, densest at the
     // surface and thinning to nothing at 4 mean heights (the box holds it all: no flat top).
     float l = l0 * (1.0 + 0.6 * (2.0 * lump - 1.0));
     if (y >= l) return vec2(0.0);

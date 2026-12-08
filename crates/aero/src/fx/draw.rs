@@ -91,17 +91,17 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
             }
         }
     }
-    let discs = crate::blur::live_discs();
+    let discs = crate::rotor::blur::live_discs();
     for d in &discs {
         if d.body != 0 && !track.contains(&d.body) {
             track.push(d.body);
         }
     }
-    *crate::drawcap::TRACK_FX.lock().unwrap_or_else(|p| p.into_inner()) = track;
+    *crate::game::drawcap::TRACK_FX.lock().unwrap_or_else(|p| p.into_inner()) = track;
     if snaps.is_empty() && discs.is_empty() {
         return;
     }
-    let (Some(vp), Some((alpha, _))) = (crate::flight::main_viewproj(), crate::flight::render_frame()) else {
+    let (Some(vp), Some((alpha, _))) = (crate::game::flight::main_viewproj(), crate::game::flight::render_frame()) else {
         return;
     };
     let Some(eye) = crate::math::camera_eye(&vp) else {
@@ -110,10 +110,10 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
     // A body's point where the game draws it this frame: exactly as drawn (draw capture), else its
     // two latest builds blended by the frame's alpha.
     let drawn = |body: usize, local: crate::math::V3| -> Option<(crate::math::V3, bool)> {
-        if let Some(m) = crate::drawcap::drawn_now(body) {
+        if let Some(m) = crate::game::drawcap::drawn_now(body) {
             return Some((crate::math::xf_point(&m, local), true));
         }
-        crate::watch::built_anchor(body, local).map(|(cur, prev)| (prev + (cur - prev) * alpha as f64, false))
+        crate::game::watch::built_anchor(body, local).map(|(cur, prev)| (prev + (cur - prev) * alpha as f64, false))
     };
     // The moment each snapshot is drawn at: the main body's drawn pose against where it was at the
     // snapshot, in its travel. The meshes take (1 − alpha) steps back from the snapshot; the rest
@@ -130,7 +130,7 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
         AHEAD.fetch_add((off.abs() > 0.5) as usize, Ordering::Relaxed);
         s.back_up(off);
     }
-    let ms = crate::editor::now_ms();
+    let ms = crate::game::editor::now_ms();
     let log_now = ms.saturating_sub(AHEAD_LOG_MS.load(Ordering::Relaxed)) > 10_000;
     if log_now {
         AHEAD_LOG_MS.store(ms, Ordering::Relaxed);
@@ -144,13 +144,13 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
     let head = |h: &Head| drawn(h.body, h.local).map(|d| d.0);
     let mesh = crate::fx::ribbon_mesh(&snaps, eye, alpha as f64, &head);
     let anchor = |body: usize, local: crate::math::V3| drawn(body, local).map(|d| d.0);
-    let clouds = crate::fxwing::cloud_mesh(&snaps, eye, alpha as f64, &anchor);
+    let clouds = crate::fx::wing::cloud_mesh(&snaps, eye, alpha as f64, &anchor);
     let disc_draws: Vec<_> = discs.iter().map(|d| disc_draw(d, eye, alpha as f64, &anchor)).collect();
     if log_now {
         log_line(&format!(
             "rotor blur: {} discs, hub moved within its body by up to {} mm between frame builds (0: placed exactly); at 0.75 R: {}",
             discs.len(),
-            crate::blur::DISC_DRIFT_MM.swap(0, Ordering::Relaxed),
+            crate::rotor::blur::DISC_DRIFT_MM.swap(0, Ordering::Relaxed),
             discs.iter().map(|d| format!("{:.0} mm deep, cover {:.3}", d.slabs[36][0] as f64 * d.radius * 1000.0, d.rings[0][36][3])).collect::<Vec<_>>().join(", ")
         ));
     }
@@ -183,12 +183,12 @@ unsafe fn draw_main(rt_set: usize, view: usize, renderer: usize) {
 }
 
 /// A propeller disc's box (`DISC_ATTRS`, camera-relative) and the uniforms of the side the eye
-/// is on (`fxglsl::DISC_FRAGMENT`).
+/// is on (`fx::glsl::DISC_FRAGMENT`).
 struct DiscDraw<'a> {
     box_mesh: [f32; 216],
-    rings: &'a crate::blur::DiscRings,
-    normals: &'a crate::blur::DiscRings,
-    slabs: &'a crate::blur::DiscRings,
+    rings: &'a crate::rotor::blur::DiscRings,
+    normals: &'a crate::rotor::blur::DiscRings,
+    slabs: &'a crate::rotor::blur::DiscRings,
     up: [f32; 3],
     e1: [f32; 3],
     spin: [f32; 4],
@@ -198,7 +198,7 @@ struct DiscDraw<'a> {
 
 /// A propeller disc (`blur::Disc`) round its hub: on its body where the game draws it (`anchor`),
 /// else between its last two builds by `alpha`; the blades turned by `alpha` between builds too.
-fn disc_draw<'a>(d: &'a crate::blur::Disc, eye: crate::math::V3, alpha: f64, anchor: &dyn Fn(usize, crate::math::V3) -> Option<crate::math::V3>) -> DiscDraw<'a> {
+fn disc_draw<'a>(d: &'a crate::rotor::blur::Disc, eye: crate::math::V3, alpha: f64, anchor: &dyn Fn(usize, crate::math::V3) -> Option<crate::math::V3>) -> DiscDraw<'a> {
     let centre = anchor(d.body, d.local);
     let dir = |l: crate::math::V3| centre.and_then(|c| anchor(d.body, d.local + l).map(|a| a - c)).filter(|v| v.len() > 0.5).map(|v| v.norm());
     let up = dir(d.up_local).unwrap_or(d.up_world);
@@ -238,7 +238,7 @@ fn disc_draw<'a>(d: &'a crate::blur::Disc, eye: crate::math::V3, alpha: f64, anc
     }
 }
 
-/// The game's lights for this view (`fxglsl::light_glsl`): sun, moon and sky from the view state,
+/// The game's lights for this view (`fx::glsl::light_glsl`): sun, moon and sky from the view state,
 /// as the light pass uploads them.
 #[derive(Clone, Copy, Default)]
 struct Light {
@@ -277,7 +277,7 @@ unsafe fn read_light(view: usize) -> Light {
     }
 }
 
-use crate::fxglsl::{CLOUD_ATTRS, CLOUD_FRAGMENT, CLOUD_VERTEX, DISC_ATTRS, DISC_FRAGMENT, DISC_VERTEX, FRAGMENT, RIBBON_ATTRS, VERTEX};
+use crate::fx::glsl::{CLOUD_ATTRS, CLOUD_FRAGMENT, CLOUD_VERTEX, DISC_ATTRS, DISC_FRAGMENT, DISC_VERTEX, FRAGMENT, RIBBON_ATTRS, VERTEX};
 
 
 macro_rules! gl_fns {

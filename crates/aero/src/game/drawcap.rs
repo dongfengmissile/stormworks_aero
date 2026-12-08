@@ -15,7 +15,7 @@ use crate::offsets::OFF_SIM_FRAME;
 pub(crate) type MatrixInterp = unsafe extern "system" fn(*const f32, *const f32, f32, *mut f32);
 pub(crate) static ORIGINAL: OnceLock<MatrixInterp> = OnceLock::new();
 
-/// Bodies to look for, published by the overlay (arrows) and the effects (`fxdraw`).
+/// Bodies to look for, published by the overlay (arrows) and the effects (`fx::draw`).
 pub(crate) static TRACK: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub(crate) static TRACK_FX: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Candidates per body: the recorded builds (oldest first, up to 4), then the built and live poses,
@@ -48,7 +48,7 @@ thread_local! {
 
 /// Before the game draws the frame.
 pub(crate) fn begin(g: usize) {
-    if !crate::flight::DEBUG_WANTED.load(Ordering::Relaxed) && TRACK_FX.lock().is_ok_and(|t| t.is_empty()) {
+    if !crate::game::flight::DEBUG_WANTED.load(Ordering::Relaxed) && TRACK_FX.lock().is_ok_and(|t| t.is_empty()) {
         return; // no arrows or effects: no work in the draw
     }
     CTX.with(|c| {
@@ -66,15 +66,15 @@ pub(crate) fn begin(g: usize) {
 fn setup(c: &mut Ctx) {
     c.ready = true;
     let frame = unsafe { read_usize_at(c.g + OFF_SIM_FRAME) };
-    if !crate::editor::ptr_ok(frame, 24) {
+    if !crate::game::editor::ptr_ok(frame, 24) {
         return;
     }
     let f64_at = |o: usize| f64::from_bits(unsafe { read_usize_at(frame + o) } as u64);
     c.origin = [f64_at(0), f64_at(8), f64_at(16)];
-    let hist = crate::flight::BUILT_HISTORY.lock().map(|h| h.clone()).unwrap_or_default();
+    let hist = crate::game::flight::BUILT_HISTORY.lock().map(|h| h.clone()).unwrap_or_default();
     // The items' matrices are one of these to f32 precision.
     let mut bodies = TRACK.lock().map(|t| t.clone()).unwrap_or_default();
-    if !crate::flight::DEBUG_WANTED.load(Ordering::Relaxed) {
+    if !crate::game::flight::DEBUG_WANTED.load(Ordering::Relaxed) {
         bodies.clear();
     }
     for b in TRACK_FX.lock().map(|t| t.clone()).unwrap_or_default() {
@@ -85,9 +85,9 @@ fn setup(c: &mut Ctx) {
     c.track = bodies
         .into_iter()
         .filter_map(|b| {
-            let live = crate::flight::body_render_matrix(b)?;
+            let live = crate::game::flight::body_render_matrix(b)?;
             let mut cands = [live; CANDS];
-            cands[4] = crate::flight::body_built_matrix(b).unwrap_or(live);
+            cands[4] = crate::game::flight::body_built_matrix(b).unwrap_or(live);
             for (k, (_, m)) in hist.get(&b).map_or(&[][..], |h| h.as_slice()).iter().rev().take(4).enumerate() {
                 cands[3 - k] = *m;
             }
@@ -108,13 +108,13 @@ pub(crate) fn end() {
         }
         c.best.iter().map(|(&body, b)| (body, b.world)).collect()
     });
-    *CAPTURED.lock().unwrap_or_else(|p| p.into_inner()) = (crate::editor::now_ms(), found);
+    *CAPTURED.lock().unwrap_or_else(|p| p.into_inner()) = (crate::game::editor::now_ms(), found);
 }
 
 /// The drawn world matrix of `body` in the last main-view frame, if it was matched.
 pub(crate) fn drawn(body: usize) -> Option<[f64; 16]> {
     let c = CAPTURED.lock().ok()?;
-    if crate::editor::now_ms().saturating_sub(c.0) > 100 {
+    if crate::game::editor::now_ms().saturating_sub(c.0) > 100 {
         return None;
     }
     c.1.iter().find(|(b, _)| *b == body).map(|(_, m)| *m)

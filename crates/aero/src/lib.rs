@@ -11,43 +11,24 @@ pub use stormworks_core::{defs, joints, math, pose, shape, vehicle, voxel, xml};
 use stormworks_core::{fault, hook, logging, markhooks, memory, offsets, paint, state};
 #[cfg(all(windows, feature = "logging"))]
 use stormworks_core::hang;
-pub mod body;
+
+// Platform-independent (host-tested) modules are `pub`; Windows-only ones are `pub(crate)` inside
+// their group, behind `#[cfg(windows)]`.
+/// Aerodynamic models: voxel body, wing panels, blade-element props, the analysed vehicle.
+pub mod physics;
+/// Rotor heads beyond the blade elements: lead-lag, stabilizer bar, blade pose and bending, and
+/// the in-game drawing of heads and blades.
+pub mod rotor;
+/// Visual aerodynamic effects (condensation, vapour, wakes) and their shaders.
 pub mod fx;
-pub mod fxwing;
-pub mod gforce;
+/// The seated player's g-tolerance and its in-game effects.
+pub mod pilot;
+/// In-game integration: hooks, the flight loop, editor tick, watch camera.
+pub mod game;
+/// Workbench analysis window, toolbar and widgets.
+pub mod gui;
 pub mod marks;
-pub mod model;
-pub mod prop;
 pub mod settings;
-pub mod spool;
-pub mod view;
-pub mod wing;
 
 #[cfg(windows)]
-mod blur;
-#[cfg(windows)]
-mod drawcap;
-#[cfg(windows)]
-mod editor;
-#[cfg(windows)]
-mod flight;
-#[cfg(windows)]
-mod fxdraw;
-/// The effects' shaders (public for tools/wingsim, which draws them outside the game).
-pub mod fxglsl;
-#[cfg(windows)]
-mod gload;
-#[cfg(windows)]
-mod hooks;
-#[cfg(windows)]
-mod mechlink;
-#[cfg(windows)]
-mod overlay;
-#[cfg(windows)]
 mod plugin;
-#[cfg(windows)]
-mod watch;
-#[cfg(windows)]
-mod toolbar;
-#[cfg(windows)]
-mod ui;

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use crate::body::{aero_pos, BodyAero, Flow};
+use crate::physics::body::{aero_pos, BodyAero, Flow};
 use crate::defs::Library;
 use crate::math::{v3, V3};
 use crate::vehicle::Comp;
@@ -23,7 +23,7 @@ pub struct JointSettings {
     pub fixed: HashSet<[i32; 3]>,
 }
 use crate::voxel::{Grid, EMPTY, INTERIOR, VOXEL_M};
-use crate::wing::{build_panels, panel_forces, skin_friction, Key, Panel, Role, WingFlow, MAX_DEFLECT};
+use crate::physics::wing::{build_panels, panel_forces, skin_friction, Key, Panel, Role, WingFlow, MAX_DEFLECT};
 
 pub const G: f64 = 9.81;
 
@@ -828,10 +828,10 @@ impl Model {
     }
 
     /// Blade geometry at the part's blade count and length.
-    pub fn prop_geom(&self, k: usize, blades: u32, length: f64) -> crate::prop::Prop {
+    pub fn prop_geom(&self, k: usize, blades: u32, length: f64) -> crate::physics::prop::Prop {
         let d = &self.props[k].def;
         let s = crate::defs::PropDef::scale(length);
-        crate::prop::Prop {
+        crate::physics::prop::Prop {
             radius: d.radius * s,
             hub: d.root * s,
             chord: d.chord * s * self.props[k].width,
@@ -860,7 +860,7 @@ impl Model {
             let t = lb.dir_to_world(u.ex) * s.cyclic[0] + lb.dir_to_world(u.ez) * s.cyclic[1];
             cyclic = axis.cross(t) * (CYCLIC_RAD * spin);
         }
-        let flow = crate::prop::PropFlow {
+        let flow = crate::physics::prop::PropFlow {
             axis,
             spin,
             omega: 2.0 * PI * s.w.abs() * u.def.rotation_speed,
@@ -927,7 +927,7 @@ impl Model {
             let slope = 2.0 * PI * ar / (ar + 2.0);
             let mut m = 0.0;
             for &c in &p.cells {
-                let Some((speed, rv)) = slip.at(b.to_world(crate::body::aero_pos(self.grid.cell(c)))) else { continue };
+                let Some((speed, rv)) = slip.at(b.to_world(crate::physics::body::aero_pos(self.grid.cell(c)))) else { continue };
                 let r = rv.len().max(1e-6);
                 // The air turns the way the blades do: along spin·(axis × r).
                 let swirl = axis.cross(rv) * (out.spin * circ / (r * r.max(0.2 * radius)));
@@ -1043,8 +1043,8 @@ impl Model {
                 let mut seen = std::collections::HashSet::new();
                 cells.retain(|x| seen.insert(*x));
                 let tris: Vec<[V3; 3]> = piece.iter().map(|t| t.0.map(|q| c.part_to_aero(q))).collect();
-                if let Some(mut p) = crate::wing::plate_panel(&pts, &tris, cells, Role::None, com) {
-                    p.foil = des.foils.get(&c.pos).copied().unwrap_or(des.default_fin.unwrap_or(crate::wing::FIN_DEFAULT));
+                if let Some(mut p) = crate::physics::wing::plate_panel(&pts, &tris, cells, Role::None, com) {
+                    p.foil = des.foils.get(&c.pos).copied().unwrap_or(des.default_fin.unwrap_or(crate::physics::wing::FIN_DEFAULT));
                     let live = ctrl.map(|f| FinLive { comp: *i, src: LiveSrc::Rocket { a: f.a }, sign: live_sign(c, &p, f.axis, false) });
                     panels.push(p);
                     fin_live.push(live);
@@ -1345,7 +1345,7 @@ impl Model {
                 let lb = &bodies[b];
                 let (mut n, mut q) = (0usize, 0.0);
                 for &c in &p.cells {
-                    if let Some((v, _)) = sl.at(lb.to_world(crate::body::aero_pos(self.grid.cell(c)))) {
+                    if let Some((v, _)) = sl.at(lb.to_world(crate::physics::body::aero_pos(self.grid.cell(c)))) {
                         n += 1;
                         q += v * v;
                     }
@@ -1443,7 +1443,7 @@ impl Model {
             let force = if bl.aero.sections.is_empty() {
                 // One or two cells long: a lump, drag across it on a face of its size.
                 let size = bl.volume.cbrt();
-                v * (-0.5 * at.rho * speed * crate::body::crossflow_drag(mach, re_m * size) * size * size)
+                v * (-0.5 * at.rho * speed * crate::physics::body::crossflow_drag(mach, re_m * size) * size * size)
             } else {
                 let g = lb.world_dir_to_grid(v);
                 let [x, y, z] = turn([g.x, g.y, g.z], bl.axis);
@@ -1460,7 +1460,7 @@ impl Model {
                     e[axis] = 1.0;
                     let n = lb.grid_dir_to_world(v3(e[0], e[1], e[2]));
                     let along = force - n * force.dot(n);
-                    along - n * (0.5 * at.rho * speed * v.dot(n) * area * crate::wing::flat_plate_cd(mach, ar))
+                    along - n * (0.5 * at.rho * speed * v.dot(n) * area * crate::physics::wing::flat_plate_cd(mach, ar))
                 }
                 None => force,
             };
@@ -1783,7 +1783,7 @@ mod tests {
         assert!(m.panel_of.iter().all(|&p| p == usize::MAX || m.fin_comp[p].is_none()));
         assert_eq!(m.fin_of.get(&0).map(|f| f.1), Some(true));
         for (p, f) in fins {
-            assert_eq!(p.foil, crate::wing::FIN_DEFAULT);
+            assert_eq!(p.foil, crate::physics::wing::FIN_DEFAULT);
             assert!(p.n.dot(axis).abs() < 0.05 && p.u.dot(axis).abs() > 0.95, "normal {:?} chord {:?}", p.n, p.u);
             assert!((0.02..0.035).contains(&p.area), "face area {}", p.area);
             assert!(f.sign != 0.0);
@@ -1952,7 +1952,7 @@ mod tests {
             let fit = |rot: f64, ctrl: crate::defs::FinCtrl, piece: &[crate::defs::Tri]| {
                 let tris: Vec<[V3; 3]> = piece.iter().map(|t| t.0.map(|q| c.part_to_aero(game_axis_angle(q, ctrl.axis, rot)))).collect();
                 let pts: Vec<V3> = tris.iter().flatten().copied().collect();
-                crate::wing::plate_panel(&pts, &tris, vec![0], Role::None, m.com).unwrap()
+                crate::physics::wing::plate_panel(&pts, &tris, vec![0], Role::None, m.com).unwrap()
             };
             let (piece, ctrl) = d
                 .plates

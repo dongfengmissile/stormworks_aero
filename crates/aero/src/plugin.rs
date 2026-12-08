@@ -81,7 +81,7 @@ fn bootstrap() {
         log_line("editor hook disabled by request (aero_disable_hook / AERO_NO_HOOK)");
     } else {
         TOOLBAR_OFF.store(disabled(&plugin_dir, "aero_disable_toolbar", "AERO_NO_TOOLBAR"), Ordering::SeqCst);
-        match unsafe { crate::hooks::install_hooks() } {
+        match unsafe { crate::game::hooks::install_hooks() } {
             Ok(()) => log_line("hooks installed"),
             Err(e) => log_line(&e),
         }
@@ -94,18 +94,18 @@ fn bootstrap() {
     {
         let game = exe_dir().unwrap_or_else(|| plugin_dir.clone());
         let appdata = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Stormworks")).unwrap_or_default();
-        let _ = crate::flight::PATHS.set((game, appdata));
+        let _ = crate::game::flight::PATHS.set((game, appdata));
         crate::settings::load();
     }
     if disabled(&plugin_dir, "aero_disable_flight", "AERO_NO_FLIGHT") {
         log_line("in-game flight forces disabled by request (aero_disable_flight / AERO_NO_FLIGHT)");
     } else {
-        match unsafe { crate::hooks::install_flight_hooks() } {
-            Ok(()) => crate::flight::HOOKED.store(true, Ordering::SeqCst),
+        match unsafe { crate::game::hooks::install_flight_hooks() } {
+            Ok(()) => crate::game::flight::HOOKED.store(true, Ordering::SeqCst),
             Err(e) => log_line(&e),
         }
         PAINT_OFF.store(disabled(&plugin_dir, "aero_disable_paint", "AERO_NO_PAINT"), Ordering::SeqCst);
-        if let Err(e) = unsafe { crate::hooks::install_camera_hook() } {
+        if let Err(e) = unsafe { crate::game::hooks::install_camera_hook() } {
             log_line(&e);
         }
     }
@@ -140,15 +140,15 @@ fn bootstrap() {
             "heartbeat: {} MB, {} frames | editor ticks={} active={} snapshots={} rejects={} | flight on={} ticks={} vehicles={} models={} applied={}",
             crate::hang::rss_mb(),
             crate::hang::FRAMES.load(Ordering::Relaxed),
-            crate::editor::TICKS.load(Ordering::Relaxed),
-            crate::editor::editor_active(),
-            crate::editor::SNAPSHOTS.load(Ordering::Relaxed),
-            crate::editor::REJECTS.load(Ordering::Relaxed),
-            crate::flight::ENABLED.load(Ordering::Relaxed),
-            crate::flight::TICKS.load(Ordering::Relaxed),
-            crate::flight::VEHICLES.load(Ordering::Relaxed),
-            crate::flight::MODELS.load(Ordering::Relaxed),
-            crate::flight::APPLIED.load(Ordering::Relaxed),
+            crate::game::editor::TICKS.load(Ordering::Relaxed),
+            crate::game::editor::editor_active(),
+            crate::game::editor::SNAPSHOTS.load(Ordering::Relaxed),
+            crate::game::editor::REJECTS.load(Ordering::Relaxed),
+            crate::game::flight::ENABLED.load(Ordering::Relaxed),
+            crate::game::flight::TICKS.load(Ordering::Relaxed),
+            crate::game::flight::VEHICLES.load(Ordering::Relaxed),
+            crate::game::flight::MODELS.load(Ordering::Relaxed),
+            crate::game::flight::APPLIED.load(Ordering::Relaxed),
         ));
     }
 }
@@ -158,7 +158,7 @@ fn start_overlay(game: PathBuf, appdata: PathBuf) {
     use hudhook::{windows, Hudhook};
     let module_raw = SELF_MODULE.load(Ordering::SeqCst);
     let apply = move || -> Result<(), String> {
-        let overlay = crate::overlay::Overlay::new(game, appdata);
+        let overlay = crate::gui::overlay::Overlay::new(game, appdata);
         // SAFETY: hudhook hooks wglSwapBuffers and the window procedure with its own MinHook
         // instance; it chains with swQolSuite / video_get doing the same.
         Hudhook::builder()
@@ -186,7 +186,7 @@ pub extern "C" fn swml_ready() -> bool {
 /// Mod loader: out of the game, so the DLL can be freed (and a new build loaded).
 #[no_mangle]
 pub extern "C" fn swml_unload() -> bool {
-    stormworks_core::unload::unload(|| unsafe { crate::hooks::restore_jet_slot() }, crate::flight::restore_air_constants)
+    stormworks_core::unload::unload(|| unsafe { crate::game::hooks::restore_jet_slot() }, crate::game::flight::restore_air_constants)
 }
 
 #[no_mangle]

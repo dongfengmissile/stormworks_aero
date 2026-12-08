@@ -23,7 +23,7 @@ pub(crate) static TOOL: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ROLE: AtomicUsize = AtomicUsize::new(1);
 /// Aerofoil shelf category (0 lifting surfaces, 1 missile fins) and the pick in each.
 pub(crate) static FOIL_CAT: AtomicUsize = AtomicUsize::new(0);
-pub(crate) static FOIL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(crate::wing::FIN_DEFAULT)];
+pub(crate) static FOIL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(crate::physics::wing::FIN_DEFAULT)];
 
 /// The aerofoil picked on the shelves (index into `AEROFOILS`).
 pub(crate) fn foil() -> usize {
@@ -32,7 +32,7 @@ pub(crate) fn foil() -> usize {
 
 /// `AEROFOILS` range offered in each aerofoil category (the grid section is never offered).
 fn foil_range(cat: usize) -> std::ops::Range<usize> {
-    use crate::wing::{FoilKind, AEROFOILS};
+    use crate::physics::wing::{FoilKind, AEROFOILS};
     let kind = if cat == 0 { FoilKind::Wing } else { FoilKind::Fin };
     let first = AEROFOILS.iter().position(|a| a.kind == kind).unwrap_or(0);
     first..first + AEROFOILS[first..].iter().take_while(|a| a.kind == kind).count()
@@ -93,7 +93,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLICK: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 
 pub(crate) fn active() -> bool {
-    ACTIVE.load(Ordering::Relaxed) && crate::editor::editor_active()
+    ACTIVE.load(Ordering::Relaxed) && crate::game::editor::editor_active()
 }
 
 pub(crate) fn take_click() -> Option<[f32; 2]> {
@@ -103,30 +103,30 @@ pub(crate) fn take_click() -> Option<[f32; 2]> {
 /// Our icons (tools/icons.py): DXT5 mips 64..4 px, written into the free lower half of the game's
 /// icon atlas (1024², DXT5, 11 mips) on a 64-aligned grid so every mip stays block aligned.
 const ICONS: [(&str, &[u8]); 24] = [
-    ("aero_foil", include_bytes!("../assets/icons/aero_foil.bc3")),
-    ("aero_x1", include_bytes!("../assets/icons/aero_x1.bc3")),
-    ("aero_twinotter", include_bytes!("../assets/icons/aero_twinotter.bc3")),
-    ("aero_cessna", include_bytes!("../assets/icons/aero_cessna.bc3")),
-    ("aero_spitfire", include_bytes!("../assets/icons/aero_spitfire.bc3")),
-    ("aero_extra", include_bytes!("../assets/icons/aero_extra.bc3")),
-    ("aero_f86", include_bytes!("../assets/icons/aero_f86.bc3")),
-    ("aero_a320", include_bytes!("../assets/icons/aero_a320.bc3")),
-    ("aero_f4", include_bytes!("../assets/icons/aero_f4.bc3")),
-    ("aero_f104", include_bytes!("../assets/icons/aero_f104.bc3")),
-    ("aero_role_none", include_bytes!("../assets/icons/aero_role_none.bc3")),
-    ("aero_pitch", include_bytes!("../assets/icons/aero_pitch.bc3")),
-    ("aero_roll", include_bytes!("../assets/icons/aero_roll.bc3")),
-    ("aero_yaw", include_bytes!("../assets/icons/aero_yaw.bc3")),
-    ("aero_flap", include_bytes!("../assets/icons/aero_flap.bc3")),
-    ("aero_wingblocks", include_bytes!("../assets/icons/aero_wingblocks.bc3")),
-    ("aero_split", include_bytes!("../assets/icons/aero_split.bc3")),
-    ("aero_detect", include_bytes!("../assets/icons/aero_detect.bc3")),
-    ("aero_missile", include_bytes!("../assets/icons/aero_missile.bc3")),
-    ("aero_m_sparrow", include_bytes!("../assets/icons/aero_m_sparrow.bc3")),
-    ("aero_m_amraam", include_bytes!("../assets/icons/aero_m_amraam.bc3")),
-    ("aero_m_sidewinder", include_bytes!("../assets/icons/aero_m_sidewinder.bc3")),
-    ("aero_m_hellfire", include_bytes!("../assets/icons/aero_m_hellfire.bc3")),
-    ("aero_m_rocket", include_bytes!("../assets/icons/aero_m_rocket.bc3")),
+    ("aero_foil", include_bytes!("../../assets/icons/aero_foil.bc3")),
+    ("aero_x1", include_bytes!("../../assets/icons/aero_x1.bc3")),
+    ("aero_twinotter", include_bytes!("../../assets/icons/aero_twinotter.bc3")),
+    ("aero_cessna", include_bytes!("../../assets/icons/aero_cessna.bc3")),
+    ("aero_spitfire", include_bytes!("../../assets/icons/aero_spitfire.bc3")),
+    ("aero_extra", include_bytes!("../../assets/icons/aero_extra.bc3")),
+    ("aero_f86", include_bytes!("../../assets/icons/aero_f86.bc3")),
+    ("aero_a320", include_bytes!("../../assets/icons/aero_a320.bc3")),
+    ("aero_f4", include_bytes!("../../assets/icons/aero_f4.bc3")),
+    ("aero_f104", include_bytes!("../../assets/icons/aero_f104.bc3")),
+    ("aero_role_none", include_bytes!("../../assets/icons/aero_role_none.bc3")),
+    ("aero_pitch", include_bytes!("../../assets/icons/aero_pitch.bc3")),
+    ("aero_roll", include_bytes!("../../assets/icons/aero_roll.bc3")),
+    ("aero_yaw", include_bytes!("../../assets/icons/aero_yaw.bc3")),
+    ("aero_flap", include_bytes!("../../assets/icons/aero_flap.bc3")),
+    ("aero_wingblocks", include_bytes!("../../assets/icons/aero_wingblocks.bc3")),
+    ("aero_split", include_bytes!("../../assets/icons/aero_split.bc3")),
+    ("aero_detect", include_bytes!("../../assets/icons/aero_detect.bc3")),
+    ("aero_missile", include_bytes!("../../assets/icons/aero_missile.bc3")),
+    ("aero_m_sparrow", include_bytes!("../../assets/icons/aero_m_sparrow.bc3")),
+    ("aero_m_amraam", include_bytes!("../../assets/icons/aero_m_amraam.bc3")),
+    ("aero_m_sidewinder", include_bytes!("../../assets/icons/aero_m_sidewinder.bc3")),
+    ("aero_m_hellfire", include_bytes!("../../assets/icons/aero_m_hellfire.bc3")),
+    ("aero_m_rocket", include_bytes!("../../assets/icons/aero_m_rocket.bc3")),
 ];
 /// Aircraft / missile icon per aerofoil, in `AEROFOILS` order (the grid section is not offered).
 const FOIL_ICONS: [&str; 15] = [
@@ -232,7 +232,7 @@ pub(crate) fn upload_icons() {
 
 /// The three side shelves for the current interface (game thread, after it finished building).
 unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
-    use crate::wing::{Role, AEROFOILS};
+    use crate::physics::wing::{Role, AEROFOILS};
     // Old buttons die with the old interface: never call into them if this build fails.
     UNDO_BTN.store(0, Ordering::SeqCst);
     REDO_BTN.store(0, Ordering::SeqCst);
@@ -336,7 +336,7 @@ unsafe fn event(editor: usize, i: i32) {
         WING_MODE.store((i - ID_WING) as usize, Ordering::Relaxed);
     } else if (ID_FOIL_CAT..ID_FOIL_CAT + 2).contains(&i) {
         FOIL_CAT.store((i - ID_FOIL_CAT) as usize, Ordering::Relaxed);
-    } else if (ID_FOIL..ID_FOIL + crate::wing::AEROFOILS.len() as i32).contains(&i) {
+    } else if (ID_FOIL..ID_FOIL + crate::physics::wing::AEROFOILS.len() as i32).contains(&i) {
         let a = (i - ID_FOIL) as usize;
         if let Some(cat) = (0..2).find(|&c| foil_range(c).contains(&a)) {
             FOIL[cat].store(a, Ordering::Relaxed);

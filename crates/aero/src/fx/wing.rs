@@ -9,11 +9,11 @@
 //! surface pressure drop from thin-aerofoil theory with simple sweep and Prandtl-Glauert
 //! compressibility, carried up into the air above as a harmonic field (`field`), so the blanket
 //! domes over the stretch of chord that condenses. Drawn by ray-marching that field through a box
-//! on the panel (`fxdraw`; the shader mirrors `field`), its top billowing in lumps on the flow.
+//! on the panel (`fx::draw`; the shader mirrors `field`), its top billowing in lumps on the flow.
 
 use crate::fx::{extinction_per_pa, saturation_drop};
 use crate::math::V3;
-use crate::model::{LiveBody, LiveForce, Model};
+use crate::physics::model::{LiveBody, LiveForce, Model};
 
 /// Chord stations of a profile, at x = (i + 0.5) / STATIONS from the leading edge.
 pub const STATIONS: usize = 8;
@@ -311,7 +311,7 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
         let at = lb.to_world(p.centroid);
         let air = lb.vel + lb.omega.cross(at - lb.com) - lb.wind;
         let speed = air.len();
-        let atmo = crate::model::atmosphere(at.y);
+        let atmo = crate::physics::model::atmosphere(at.y);
         let pa = atmo.rho * R_AIR * atmo.temp;
         let dp_sat = saturation_drop(pa, atmo.temp, rh / S_VISIBLE);
         if !(speed > 30.0) || !speed.is_finite() || !dp_sat.is_finite() {
@@ -322,7 +322,7 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
         let f = forces[1 + j].force;
         let lift = f - fwd * f.dot(fwd);
         let cl = lift.len() / (0.5 * atmo.rho * speed * speed * p.area);
-        let foil = &crate::wing::AEROFOILS[p.foil.min(crate::wing::AEROFOILS.len() - 1)];
+        let foil = &crate::physics::wing::AEROFOILS[p.foil.min(crate::physics::wing::AEROFOILS.len() - 1)];
         let (prof, shock, strong, beta, after) = suction_profile(speed / atmo.a, cl, foil.t_c, p.tan_sweep, atmo.temp);
         // A shock clears the mist as far as it leaves the air short of saturation, so the tiny
         // droplets evaporate at once. Well below Mach 1 a hard pull's shock leaves it still

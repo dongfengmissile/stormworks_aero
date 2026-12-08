@@ -1,5 +1,4 @@
-//! Dear ImGui helpers and colours (the names `seqwin` expects; the UI mock gives it the aero
-//! plugin's `ui.rs` instead).
+//! Dear ImGui helpers and colours (the names `seqwin` expects).
 
 use imgui::Ui;
 

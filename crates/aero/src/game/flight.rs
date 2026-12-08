@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::defs::Library;
-use crate::editor::{body_comp_count, ptr_ok, ring, vehicle_bodies, vehicle_comps};
+use crate::game::editor::{body_comp_count, ptr_ok, ring, vehicle_bodies, vehicle_comps};
 use crate::logging::log_line;
 use crate::math::{v3, V3};
 use crate::memory::{read_u32_at, read_usize_at, RegionCacheScope};
-use crate::model::{Designations, LiveBody, LiveSrc, Model};
+use crate::physics::model::{Designations, LiveBody, LiveSrc, Model};
 use crate::offsets::*;
 use crate::state::MODULE_BASE;
 use crate::vehicle::Comp;
@@ -116,13 +116,13 @@ unsafe fn ground_factors(physics_scene: usize, c_scene: usize, m: &Model, lbs: &
             if level > 0.7 {
                 lowest = Some(lowest.map_or(h, |l: f64| l.min(h)));
             }
-            1.0 - (1.0 - crate::model::ground_effect(h, span)) * level
+            1.0 - (1.0 - crate::physics::model::ground_effect(h, span)) * level
         })
         .collect();
     #[cfg(feature = "logging")]
     {
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let now = crate::editor::now_ms();
+        let now = crate::game::editor::now_ms();
         if now.saturating_sub(LAST.load(Ordering::Relaxed)) > 10_000 {
             LAST.store(now, Ordering::Relaxed);
             let min_phi = phis.iter().copied().fold(1.0, f64::min);
@@ -138,7 +138,7 @@ unsafe fn ground_factors(physics_scene: usize, c_scene: usize, m: &Model, lbs: &
 /// A jet nozzle's spool model and where its thrust acts (last game call), keyed by nozzle definition and
 /// grid position so it survives respawning the vehicle.
 struct Jet {
-    spool: crate::spool::Spool,
+    spool: crate::physics::spool::Spool,
     rb: usize,
     rel: [f64; 3],
     dir: [f64; 3],
@@ -150,7 +150,7 @@ static JETS: LazyLock<Mutex<HashMap<(usize, [i32; 3]), Jet>>> = LazyLock::new(||
 /// A nozzle queued thrust `f` (world axes) at `rel` (from the centre of mass) on `phys_obj`'s rigid body:
 /// feed its spool model and return the thrust to queue instead. None = not a nozzle we can read.
 pub(crate) unsafe fn jet_sample(this: usize, phys_obj: usize, f: [f32; 3], rel: *const f32) -> Option<[f32; 3]> {
-    use crate::editor::{ptr_ok, ring};
+    use crate::game::editor::{ptr_ok, ring};
     let def_type = |c: usize| -> Option<u32> {
         let def = ptr_ok(c, 0x60).then(|| read_usize_at(c + 0x58))?;
         ptr_ok(def, OFF_JET_DEF_TYPE + 4).then(|| read_u32_at(def + OFF_JET_DEF_TYPE))
@@ -177,7 +177,7 @@ pub(crate) unsafe fn jet_sample(this: usize, phys_obj: usize, f: [f32; 3], rel: 
     let f = f.map(|x| (x as f64 * k) as f32);
     let n = f.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
     let key = (read_usize_at(this + 0x58), [0, 4, 8].map(|o| read_u32_at(this + 0x18 + o) as i32));
-    let now = crate::editor::now_ms();
+    let now = crate::game::editor::now_ms();
     let mut jets = JETS.lock().unwrap_or_else(|p| p.into_inner());
     if jets.len() > 512 {
         jets.clear();
@@ -208,16 +208,16 @@ pub(crate) unsafe fn jet_sample(this: usize, phys_obj: usize, f: [f32; 3], rel: 
 /// A jet on `phys_obj`: the air it takes against sea level standing still (density, and with the
 /// ram air setting `jet_thrust_lapse`'s speed term too), and the game's own linear altitude factor.
 unsafe fn jet_air(phys_obj: usize) -> Option<(f64, f64)> {
-    use crate::editor::ptr_ok;
+    use crate::game::editor::ptr_ok;
     if !ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
         return None;
     }
     let rb = read_usize_at(phys_obj + OFF_OBJ_RIGID_BODY);
     let h = if ptr_ok(rb + OFF_RB_COM, 24) { f64::from_bits(read_usize_at(rb + OFF_RB_COM + 8) as u64) } else { 0.0 };
     let linear = (1.0 - h * 1.5 / 40_000.0).clamp(0.0, 1.0);
-    let density = crate::model::atmosphere(h).rho / f64::from_bits(crate::model::SEA_LEVEL_RHO.load(Ordering::Relaxed)).max(1e-6);
+    let density = crate::physics::model::atmosphere(h).rho / f64::from_bits(crate::physics::model::SEA_LEVEL_RHO.load(Ordering::Relaxed)).max(1e-6);
     let lapse = if jet_ram_obj(phys_obj) && ptr_ok(rb + OFF_RB_LIN_VEL, 24) {
-        crate::model::jet_thrust_lapse(v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::model::atmosphere(h).a, h)
+        crate::physics::model::jet_thrust_lapse(v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::physics::model::atmosphere(h).a, h)
     } else {
         density
     };
@@ -227,20 +227,20 @@ unsafe fn jet_air(phys_obj: usize) -> Option<(f64, f64)> {
 /// A turboshaft on `phys_obj`: its air mass flow against sea level standing still
 /// (`turboshaft_flow_lapse`; at rest without the ram air setting).
 unsafe fn turboshaft_lapse(phys_obj: usize) -> Option<f64> {
-    use crate::editor::ptr_ok;
+    use crate::game::editor::ptr_ok;
     if !ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
         return None;
     }
     let rb = read_usize_at(phys_obj + OFF_OBJ_RIGID_BODY);
     let h = if ptr_ok(rb + OFF_RB_COM, 24) { f64::from_bits(read_usize_at(rb + OFF_RB_COM + 8) as u64) } else { 0.0 };
-    let mach = if jet_ram_obj(phys_obj) && ptr_ok(rb + OFF_RB_LIN_VEL, 24) { v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::model::atmosphere(h).a } else { 0.0 };
-    let lapse = crate::model::turboshaft_flow_lapse(mach, h);
+    let mach = if jet_ram_obj(phys_obj) && ptr_ok(rb + OFF_RB_LIN_VEL, 24) { v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::physics::model::atmosphere(h).a } else { 0.0 };
+    let lapse = crate::physics::model::turboshaft_flow_lapse(mach, h);
     lapse.is_finite().then_some(lapse)
 }
 
 /// Jet stage `comp`'s chain (neighbours both ways) holds a turbine linked to a shaft network.
 unsafe fn drives_shaft(comp: usize) -> bool {
-    use crate::editor::{ptr_ok, ring};
+    use crate::game::editor::{ptr_ok, ring};
     let def_type = |c: usize| -> Option<u32> {
         let def = ptr_ok(c, 0x60).then(|| read_usize_at(c + 0x58))?;
         ptr_ok(def, OFF_JET_DEF_TYPE + 4).then(|| read_u32_at(def + OFF_JET_DEF_TYPE))
@@ -267,7 +267,7 @@ unsafe fn drives_shaft(comp: usize) -> bool {
 /// factor is the air mass flow (`turboshaft_lapse`), not a jet's net thrust lapse. Scaling
 /// the throttle the combustor reads scales its added air and its fuel alike (`air += thr·spool·1600`).
 pub(crate) unsafe fn turboshaft_air(comp: usize, phys_obj: usize) -> Option<f64> {
-    use crate::editor::ptr_ok;
+    use crate::game::editor::ptr_ok;
     let def = ptr_ok(comp, 0x60).then(|| read_usize_at(comp + 0x58))?;
     if !ptr_ok(def, OFF_JET_DEF_TYPE + 4) || read_u32_at(def + OFF_JET_DEF_TYPE) != 2 {
         return None;
@@ -288,7 +288,7 @@ pub(crate) unsafe fn turboshaft_air(comp: usize, phys_obj: usize) -> Option<f64>
     #[cfg(feature = "logging")]
     {
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let now = crate::editor::now_ms();
+        let now = crate::game::editor::now_ms();
         if now.saturating_sub(LAST.load(Ordering::Relaxed)) > 10_000 {
             LAST.store(now, Ordering::Relaxed);
             log_line(&format!("turboshaft: combustor {comp:#x} throttle x{lapse:.3}"));
@@ -300,7 +300,7 @@ pub(crate) unsafe fn turboshaft_air(comp: usize, phys_obj: usize) -> Option<f64>
 /// What to multiply a large intake's fan thrust on `phys_obj` by: the fan's lapse with speed and
 /// altitude in place of the game's linear altitude factor.
 pub(crate) unsafe fn fan_scale(phys_obj: usize) -> f64 {
-    use crate::editor::ptr_ok;
+    use crate::game::editor::ptr_ok;
     if !jet_ram_obj(phys_obj) || !ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
         return 1.0;
     }
@@ -310,15 +310,15 @@ pub(crate) unsafe fn fan_scale(phys_obj: usize) -> f64 {
     }
     let h = f64::from_bits(read_usize_at(rb + OFF_RB_COM + 8) as u64);
     let linear = (1.0 - h * 1.5 / 40_000.0).clamp(0.0, 1.0);
-    let mach = v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::model::atmosphere(h).a;
-    if linear > 0.01 { crate::model::fan_thrust_lapse(mach, h) / linear } else { 0.0 }
+    let mach = v3_f64(rb + OFF_RB_LIN_VEL).len() / crate::physics::model::atmosphere(h).a;
+    if linear > 0.01 { crate::physics::model::fan_thrust_lapse(mach, h) / linear } else { 0.0 }
 }
 
 /// Once per physics step for a vehicle's rigid bodies `rbs`: nozzles whose combustion queued nothing since
 /// the last step get their smoothed thrust applied here (else a PID chopping throttle drops thrust to 0 for
 /// those ticks). Returns the thrust filled in (world, summed).
 unsafe fn fill_jets(rbs: &HashSet<usize>, apply: unsafe extern "system" fn(usize, *const f64, *const f64)) -> (V3, u32, V3, f64) {
-    let now = crate::editor::now_ms();
+    let now = crate::game::editor::now_ms();
     let mut sum = (V3::ZERO, 0, V3::ZERO, 0.0);
     for j in JETS.lock().unwrap_or_else(|p| p.into_inner()).values_mut().filter(|j| rbs.contains(&j.rb)) {
         if std::mem::replace(&mut j.called, false) || now.saturating_sub(j.seen_ms) > 2000 {
@@ -333,7 +333,7 @@ unsafe fn fill_jets(rbs: &HashSet<usize>, apply: unsafe extern "system" fn(usize
         let r = [j.rel[0], j.rel[1], j.rel[2], 0.0];
         apply(j.rb, f.as_ptr(), r.as_ptr());
         touch(j.rb, 1);
-        let at = if crate::editor::ptr_ok(j.rb + OFF_RB_COM, 24) { v3_f64(j.rb + OFF_RB_COM) } else { V3::ZERO } + v3(r[0], r[1], r[2]);
+        let at = if crate::game::editor::ptr_ok(j.rb + OFF_RB_COM, 24) { v3_f64(j.rb + OFF_RB_COM) } else { V3::ZERO } + v3(r[0], r[1], r[2]);
         sum = (sum.0 + v3(f[0], f[1], f[2]), sum.1 + 1, sum.2 + at * out, sum.3 + out);
     }
     sum
@@ -355,7 +355,7 @@ pub(crate) fn note_engine_force(rb: usize, f: [f64; 3], source: u8, rel: Option<
     }
     let mut m = ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner());
     let com = unsafe {
-        if crate::editor::ptr_ok(rb + OFF_RB_COM, 24) {
+        if crate::game::editor::ptr_ok(rb + OFF_RB_COM, 24) {
             v3_f64(rb + OFF_RB_COM)
         } else {
             V3::ZERO
@@ -482,7 +482,7 @@ pub(crate) fn sim_state() -> usize {
 
 pub(crate) fn note_sim_state(g: usize) {
     SIM_STATE.store(g, Ordering::Relaxed);
-    SIM_STATE_MS.store(crate::editor::now_ms(), Ordering::Relaxed);
+    SIM_STATE_MS.store(crate::game::editor::now_ms(), Ordering::Relaxed);
 }
 
 /// Flight data, arrows and stall paint only for vehicles whose CoM is within this of `debug_focus`,
@@ -495,7 +495,7 @@ const DEBUG_HYSTERESIS: f64 = 5.0;
 /// watched vehicle, the eye in first person), so zooming out never drops the vehicle. Free cam: the eye.
 pub(crate) fn debug_focus() -> Option<V3> {
     let vp = main_viewproj()?;
-    let c = SIM_STATE.load(Ordering::Relaxed) + crate::watch::OFF_SIM_CAMERA_CTRL;
+    let c = SIM_STATE.load(Ordering::Relaxed) + crate::game::watch::OFF_SIM_CAMERA_CTRL;
     unsafe {
         // Camera controller (knowledge/camera.md): A pose row 3 at +0x60, free cam flags +0x1A4/+0x1A5.
         if ptr_ok(c, 0x1A8) && *((c + 0x1A4) as *const u8) == 0 && *((c + 0x1A5) as *const u8) == 0 {
@@ -510,14 +510,14 @@ pub(crate) fn debug_focus() -> Option<V3> {
 
 /// Main in-game camera viewproj (world f64, row vectors p·M), if the simulation drew this moment.
 pub(crate) fn main_viewproj() -> Option<[f64; 16]> {
-    if crate::editor::now_ms().saturating_sub(SIM_STATE_MS.load(Ordering::Relaxed)) > 250 {
+    if crate::game::editor::now_ms().saturating_sub(SIM_STATE_MS.load(Ordering::Relaxed)) > 250 {
         return None; // menu or workbench: the simulation is not drawing
     }
     let g = SIM_STATE.load(Ordering::Relaxed);
     let base = crate::state::MODULE_BASE.load(Ordering::Relaxed);
     let m = g + OFF_SIM_MAIN_CAMERA + OFF_CAM_VIEWPROJ_F64;
     unsafe {
-        if !crate::editor::ptr_ok(g, 8) || read_usize_at(g) != base + RVA_SIM_STATE_VTABLE || !crate::editor::ptr_ok(m, 128) {
+        if !crate::game::editor::ptr_ok(g, 8) || read_usize_at(g) != base + RVA_SIM_STATE_VTABLE || !crate::game::editor::ptr_ok(m, 128) {
             return None;
         }
         let vp: [f64; 16] = std::array::from_fn(|k| f64::from_bits(read_usize_at(m + 8 * k) as u64));
@@ -539,7 +539,7 @@ static FRAME_SNAP: Mutex<Option<(FrameSnap, u64)>> = Mutex::new(None);
 pub(crate) fn frame_build_ts(g: usize) -> Option<u64> {
     unsafe {
         let frame = read_usize_at(g + OFF_SIM_FRAME);
-        crate::editor::ptr_ok(frame, OFF_FRAME_BUILD_NS + 8).then(|| read_usize_at(frame + OFF_FRAME_BUILD_NS) as u64)
+        crate::game::editor::ptr_ok(frame, OFF_FRAME_BUILD_NS + 8).then(|| read_usize_at(frame + OFF_FRAME_BUILD_NS) as u64)
     }
 }
 
@@ -550,20 +550,20 @@ pub(crate) fn note_sim_frame() {
     let (Some((alpha, ts)), Some(vp)) = (render_frame(), main_viewproj()) else {
         return;
     };
-    *FRAME_SNAP.lock().unwrap_or_else(|p| p.into_inner()) = Some((FrameSnap { alpha, ts, vp }, crate::editor::now_ms()));
+    *FRAME_SNAP.lock().unwrap_or_else(|p| p.into_inner()) = Some((FrameSnap { alpha, ts, vp }, crate::game::editor::now_ms()));
 }
 
 /// The last drawn frame's snapshot, if the simulation is drawing.
 pub(crate) fn frame_snap() -> Option<FrameSnap> {
     let g = FRAME_SNAP.lock().unwrap_or_else(|p| p.into_inner());
-    g.filter(|(_, ms)| crate::editor::now_ms().saturating_sub(*ms) < 250).map(|(f, _)| f)
+    g.filter(|(_, ms)| crate::game::editor::now_ms().saturating_sub(*ms) < 250).map(|(f, _)| f)
 }
 
 /// Per body: the last few frame builds (build time, built pose), recorded on the update thread where
 /// the game's build runs, so time and pose always belong together.
 pub(crate) static BUILT_HISTORY: LazyLock<Mutex<HashMap<usize, Vec<(u64, [f64; 16])>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(crate) type MatrixInterp = crate::drawcap::MatrixInterp;
+pub(crate) type MatrixInterp = crate::game::drawcap::MatrixInterp;
 /// The game's own per-frame draw interpolation (rotation blend + linear translation).
 pub(crate) static MATRIX_INTERP: OnceLock<MatrixInterp> = OnceLock::new();
 
@@ -573,7 +573,7 @@ pub(crate) fn render_frame() -> Option<(f32, u64)> {
     unsafe {
         let frame = read_usize_at(g + OFF_SIM_FRAME);
         // ptr_ok wants 8-byte alignment: check the frame base over the whole 0xEE0-byte struct.
-        if !crate::editor::ptr_ok(frame, OFF_FRAME_BUILD_NS + 8) {
+        if !crate::game::editor::ptr_ok(frame, OFF_FRAME_BUILD_NS + 8) {
             return None;
         }
         let alpha = f32::from_bits(read_u32_at(frame + OFF_FRAME_ALPHA));
@@ -593,7 +593,7 @@ pub(crate) fn body_built_matrix(body: usize) -> Option<[f64; 16]> {
 }
 
 fn body_matrix(body: usize, off_body: usize, off_vehicle: usize) -> Option<[f64; 16]> {
-    use crate::editor::ptr_ok;
+    use crate::game::editor::ptr_ok;
     unsafe {
         if !ptr_ok(body + OFF_BODY_VEHICLE, 8) || !ptr_ok(body + off_body, 64) {
             return None;
@@ -645,9 +645,9 @@ struct Craft {
     read_key: u64,
     /// Wingtip condensation trails (`fx`).
     trails: crate::fx::Trails,
-    mist: crate::fxwing::Mist,
+    mist: crate::fx::wing::Mist,
     /// The vehicle's own settings (None: the global `ENABLED` / `VRS` / `PROPS` / ...).
-    sw: crate::model::Switches,
+    sw: crate::physics::model::Switches,
     /// A player spawned it, or it carries aero designations: `ADDON_VEHICLES` does not apply.
     players: bool,
 }
@@ -777,7 +777,7 @@ static LINK_MS: AtomicU64 = AtomicU64::new(0);
 /// change. Call from the game's frame and tick hooks; runs at most every 50 ms.
 pub(crate) fn poll_host_link() {
     use stormworks_core::hostsync::Role;
-    let now = crate::editor::now_ms();
+    let now = crate::game::editor::now_ms();
     let last = LINK_MS.load(Ordering::Relaxed);
     if now.saturating_sub(last) < 50 || LINK_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
@@ -799,7 +799,7 @@ pub(crate) fn poll_host_link() {
         link.role = role;
     }
     let state = host_state();
-    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::gload::CAP_GLOAD]);
+    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::pilot::gload::CAP_GLOAD]);
     let motion = if role == Role::Host { link.sync.clients_with(CAP_MOTION) } else { Vec::new() };
     for c in &p.new_clients {
         log_line(&format!(
@@ -808,7 +808,7 @@ pub(crate) fn poll_host_link() {
         ));
     }
     *MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()) = motion;
-    *crate::gload::SEND_TO.lock().unwrap_or_else(|p| p.into_inner()) = if role == Role::Host { link.sync.clients_with(crate::gload::CAP_GLOAD) } else { Vec::new() };
+    *crate::pilot::gload::SEND_TO.lock().unwrap_or_else(|p| p.into_inner()) = if role == Role::Host { link.sync.clients_with(crate::pilot::gload::CAP_GLOAD) } else { Vec::new() };
     if p.broadcast > 0 {
         log_line(&format!("host link: flight settings changed, sent to {} clients", p.broadcast));
     }
@@ -896,7 +896,7 @@ fn note_wash(comp: usize, def: &str, why: &'static str) {
 }
 
 /// Live state of a propeller part.
-unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::model::PropLive, bool, bool)> {
+unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::physics::model::PropLive, bool, bool)> {
     if !ptr_ok(comp, OFF_PROP_FORCE_ACC) {
         return None;
     }
@@ -908,7 +908,7 @@ unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::model::Pro
     let active = (read_u32_at(comp + OFF_PROP_ACTIVE) & ((1u32 << count) - 1)).count_ones();
     let pitch = (read_u32_at(comp + OFF_PROP_PITCH) as i32 as f64 + f(OFF_PROP_COLLECTIVE)).clamp(-1.0, 1.0);
     let linked = read_usize_at(comp + OFF_PROP_LINK) != 0;
-    let live = crate::model::PropLive {
+    let live = crate::physics::model::PropLive {
         // Linked, comp+0x150 is the speed handed back to the network (after our load), not the shaft's.
         w: f(if linked { OFF_PROP_SHAFT } else { OFF_PROP_SPEED }),
         pitch,
@@ -916,7 +916,7 @@ unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::model::Pro
         blades: active,
         length: f(OFF_PROP_LENGTH),
         reversed: *((comp + OFF_PROP_REVERSE) as *const u8) != 0,
-        flip: crate::blur::hinge_against(comp),
+        flip: crate::rotor::blur::hinge_against(comp),
     };
     let ok = [live.w, live.pitch, live.cyclic[0], live.cyclic[1], live.length].iter().all(|v| v.is_finite()) && active > 0;
     ok.then_some((live, linked, read_usize_at(comp + OFF_PROP_HINGE) != 0))
@@ -973,7 +973,7 @@ unsafe fn sent_motion(net: &mut HashMap<usize, NetBody>, body: usize, lb: &LiveB
         let ticks = stamp.wrapping_sub(e.stamp);
         (e.vel, e.omega) = (V3::ZERO, V3::ZERO);
         if (1..=720).contains(&ticks) {
-            let (v, w) = crate::model::pose_motion(e.com, &e.rot, com, &rot, ticks as f64 / 60.0);
+            let (v, w) = crate::physics::model::pose_motion(e.com, &e.rot, com, &rot, ticks as f64 / 60.0);
             // A jump (respawn, teleport) is not motion.
             if v.len() < 2000.0 && w.len() < 60.0 {
                 (e.vel, e.omega) = (v, w);
@@ -1029,7 +1029,7 @@ fn drain_motion(step: u64) {
                 log_line(&format!("host motion: first message: vehicle {id}, {} bodies", b.len()));
             }
         }
-        let ms = crate::editor::now_ms();
+        let ms = crate::game::editor::now_ms();
         if ms.saturating_sub(LAST_MS.load(Ordering::Relaxed)) > 15_000 && COUNT[0].load(Ordering::Relaxed) + COUNT[1].load(Ordering::Relaxed) > 0 {
             LAST_MS.store(ms, Ordering::Relaxed);
             let [ok, bad] = [0, 1].map(|i| COUNT[i].swap(0, Ordering::Relaxed));
@@ -1130,7 +1130,7 @@ unsafe fn air_constants(st: &mut State, enabled: bool) {
     }
     let rho0 = ((base + OFF_SETTINGS_AIR_DENSITY) as *const f32).read() as f64;
     if rho0.is_finite() && rho0 > 0.0 {
-        crate::model::SEA_LEVEL_RHO.store(rho0.to_bits(), Ordering::Relaxed);
+        crate::physics::model::SEA_LEVEL_RHO.store(rho0.to_bits(), Ordering::Relaxed);
     }
     let at = |i: usize| (base + AIR_CONSTANTS[i]) as *mut f32;
     match (enabled, st.saved) {
@@ -1167,7 +1167,7 @@ pub(crate) fn restore_air_constants() {
 unsafe fn fluid_mass(body: usize, body_mass: f64) -> f64 {
     const LIQUIDS: [usize; 7] = [0, 1, 2, 5, 6, 8, 9];
     const GASES: [usize; 6] = [3, 4, 7, 10, 11, 12];
-    let Some(items) = crate::editor::ring(body + OFF_BODY_COMPARTMENTS, 1 << 16) else {
+    let Some(items) = crate::game::editor::ring(body + OFF_BODY_COMPARTMENTS, 1 << 16) else {
         return 0.0;
     };
     let v14 = 10.0 + ((body_mass - 2000.0) / 23000.0).clamp(0.0, 1.0) * 10.0;
@@ -1190,7 +1190,7 @@ unsafe fn fluid_mass(body: usize, body_mass: f64) -> f64 {
 /// Watched vehicle, 5 lines a second: attitude, rates and our air moment in its own frame, and the
 /// game's rotational inertia beside the model's (a tumble diagnosis).
 #[cfg(feature = "logging")]
-fn watch_log(id: u32, mb: &LiveBody, rb: usize, model: &Model, forces: &[crate::model::LiveForce], dt: f64, fmax: f64, deflect: &[f64]) {
+fn watch_log(id: u32, mb: &LiveBody, rb: usize, model: &Model, forces: &[crate::physics::model::LiveForce], dt: f64, fmax: f64, deflect: &[f64]) {
     // Step lag check: Bullet should turn the moment we apply now into the next spin change,
     // dω = I⁻¹·M·dt. Compare the measured dω with this tick's and the previous tick's moment.
     // (id, ω, moments applied 1 and 2 ticks ago, sums: |dω|², |dω − pred(M₋₁)|², |dω − pred(M₋₂)|²)
@@ -1221,7 +1221,7 @@ fn watch_log(id: u32, mb: &LiveBody, rb: usize, model: &Model, forces: &[crate::
         g.4
     };
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = crate::editor::now_ms();
+    let now = crate::game::editor::now_ms();
     if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 200 {
         return;
     }
@@ -1244,7 +1244,7 @@ fn watch_log(id: u32, mb: &LiveBody, rb: usize, model: &Model, forces: &[crate::
     let gi = |x: f64| if x > 0.0 { 1.0 / x } else { 0.0 };
     log_line(&format!(
         "watch {id}: M {:.2} alpha {:.1} beta {:.1} deg | p q r {:.1} {:.1} {:.1} rad/s | air moment {:.0} {:.0} {:.0} N·m | dt {:.4} | I game {:.2} {:.2} {:.2} model {:.2} {:.2} {:.2}",
-        speed / crate::model::atmosphere(mb.com.y).a,
+        speed / crate::physics::model::atmosphere(mb.com.y).a,
         va.z.atan2(va.x).to_degrees(),
         (va.y / speed).asin().to_degrees(),
         w.x, w.y, w.z, mo.x, mo.y, mo.z, dt,
@@ -1376,7 +1376,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         let to = MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()).clone();
         to.into_iter().filter(|&c| stormworks_core::steamnet::connected(c)).collect()
     };
-    let now_ms = crate::editor::now_ms();
+    let now_ms = crate::game::editor::now_ms();
     let want_debug = DEBUG_WANTED.load(Ordering::Relaxed);
     // Effects only while the simulation draws, for vehicles near its camera.
     let fx_eye = if crate::fx::ENABLED.load(Ordering::Relaxed) { main_viewproj().and_then(|vp| crate::math::camera_eye(&vp)) } else { None };
@@ -1436,7 +1436,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             prop_peak: Vec::new(),
             read_key: 0,
             trails: crate::fx::Trails::default(),
-            mist: crate::fxwing::Mist::default(),
+            mist: crate::fx::wing::Mist::default(),
             sw: Default::default(),
             players: false,
             #[cfg(feature = "logging")]
@@ -1579,7 +1579,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             let mut lines = Vec::new();
             for (bi, l) in live.iter().enumerate() {
                 let Some((lb, _, mass)) = l else { continue };
-                let pts: Vec<V3> = model.comps.iter().filter(|c| c.body as usize == bi).map(|c| crate::body::aero_pos(c.pos)).collect();
+                let pts: Vec<V3> = model.comps.iter().filter(|c| c.body as usize == bi).map(|c| crate::physics::body::aero_pos(c.pos)).collect();
                 if pts.is_empty() {
                     continue;
                 }
@@ -1621,7 +1621,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         craft.prop_v.resize(model.props.len(), 0.0);
         craft.prop_ring.resize(model.props.len(), 0.0);
         craft.prop_peak.resize(model.props.len(), (0.0, 0));
-        let slips: Vec<Option<crate::model::Slipstream>> = (0..model.props.len())
+        let slips: Vec<Option<crate::physics::model::Slipstream>> = (0..model.props.len())
             .map(|k| {
                 let u = &model.props[k];
                 let lb = live.get(u.body as usize).copied().flatten()?.0;
@@ -1647,14 +1647,14 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 slip
             })
             .collect();
-        let washes: Vec<crate::model::Slipstream> = slips.iter().flatten().copied().collect();
+        let washes: Vec<crate::physics::model::Slipstream> = slips.iter().flatten().copied().collect();
         let mut forces = model.live_forces(&lbs, main, &mut craft.stall, &ground, &deflect, &washes);
         // Wings and fuselage only: the flight data's lift, drag and coefficients leave out rotor thrust.
         let n_aero = forces.len();
         // Propellers and rotors: blade-element forces at each one's live speed and pitch.
         let step = STEP.load(Ordering::Relaxed);
         let vrs = craft.sw.vrs.unwrap_or_else(|| on(S_VRS));
-        let mut prop_out: Vec<(usize, crate::model::PropOut, f64, f64)> = Vec::new();
+        let mut prop_out: Vec<(usize, crate::physics::model::PropOut, f64, f64)> = Vec::new();
         if !props_on {
             // Switched off: hand thrust and shaft load back to the game this tick, not when the entries age out.
             let mut loads = prop_loads();
@@ -1717,21 +1717,21 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             // holds the hub's speed: the air never loads the hub, so it reacts with nothing itself.
             // A driven propeller's slipstream swirl hands part of that torque back through the wing and tail.
             let torque = if linked { out.moment + slips[k].map_or(V3::ZERO, |sl| model.swirl_recovery(&sl, &lbs, &out)) } else { out.moment - out.axial };
-            forces.push(crate::model::LiveForce { body: u.body as usize, force: out.force, at: out.at, torque });
+            forces.push(crate::physics::model::LiveForce { body: u.body as usize, force: out.force, at: out.at, torque });
             prop_out.push((k, out, s.w, craft.prop_peak[k].0));
         }
         // Thrust = what accelerates the vehicle besides our air forces and gravity (engines, props;
         // also ground contact while rolling), along the nose.
         if let Some(pc) = craft.prev_com.filter(|_| !client) {
-            craft.dt = crate::model::measure_step(craft.dt, mb.com - pc, mb.vel);
+            craft.dt = crate::physics::model::measure_step(craft.dt, mb.com - pc, mb.vel);
         }
         craft.prev_com = Some(mb.com);
-        crate::watch::note(id, mb.com, bodies.get(main).copied().unwrap_or(0), mb.world_to_grid(mb.com));
+        crate::game::watch::note(id, mb.com, bodies.get(main).copied().unwrap_or(0), mb.world_to_grid(mb.com));
         // The vehicle's own CoM: a payload on a hardpoint reports its carrier's rigid-body CoM.
         let own_com = mb.to_world(model.com);
-        crate::watch::add_row(crate::watch::Row { id, com: own_com, vel: mb.vel, mass: total_mass, parts: model.comps.len(), modelled: true, loaded: true, fixed: false });
+        crate::game::watch::add_row(crate::game::watch::Row { id, com: own_com, vel: mb.vel, mass: total_mass, parts: model.comps.len(), modelled: true, loaded: true, fixed: false });
         #[cfg(feature = "logging")]
-        if crate::watch::watched() == Some(id) && !client {
+        if crate::game::watch::watched() == Some(id) && !client {
             watch_log(id, &mb, live.get(main).copied().flatten().map_or(0, |l| l.1), &model, &forces, craft.dt, fmax, &deflect);
         }
         let vcom = live.iter().flatten().fold(V3::ZERO, |a, l| a + l.0.vel * l.2) * (1.0 / total_mass.max(1e-9));
@@ -1749,14 +1749,14 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             let rh = crate::fx::humidity(fog, rain);
             let vortices = crate::fx::tip_vortices(&model, &lbs, &forces[..n_aero], rh);
             craft.trails.step(craft.dt, &vortices, model.tips.len());
-            let mut clouds = crate::fxwing::wing_clouds(&model, &lbs, &forces[..n_aero], rh, craft.dt, &mut craft.mist);
+            let mut clouds = crate::fx::wing::wing_clouds(&model, &lbs, &forces[..n_aero], rh, craft.dt, &mut craft.mist);
             for c in &mut clouds {
                 c.body = bodies.get(c.body).copied().unwrap_or(0);
             }
             // Every 5 s while a tip condenses: the weather and how big the trails are. Logging
             // builds, every 15 s for a vehicle in flight that does not: why not (host vs client).
             static FX_LOG_MS: AtomicU64 = AtomicU64::new(0);
-            let ms = crate::editor::now_ms();
+            let ms = crate::game::editor::now_ms();
             let condensing = vortices.iter().any(|v| crate::fx::condensed_radius(v.gamma, v.core, v.rho, v.dp_sat) > 0.0);
             let busy = condensing || !clouds.is_empty();
             let status = cfg!(feature = "logging") && vcom.len() > 30.0;
@@ -1856,7 +1856,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     hub: (o.at, plb.world_to_grid(o.at)),
                     force: (o.force, plb.world_dir_to_grid(o.force)),
                     wash: slips[*k].map(|sl| {
-                        let flux = crate::model::atmosphere(o.at.y).rho * (sl.v0 + sl.vi) * std::f64::consts::PI * sl.radius * sl.radius;
+                        let flux = crate::physics::model::atmosphere(o.at.y).rho * (sl.v0 + sl.vi) * std::f64::consts::PI * sl.radius * sl.radius;
                         ((sl.axis, plb.world_dir_to_grid(sl.axis)), [sl.radius, sl.v0, sl.vi, o.spin * o.torque.max(0.0) / flux])
                     }),
                 });
@@ -1875,7 +1875,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             #[cfg(feature = "logging")]
             {
                 static LAST_LOG: AtomicU64 = AtomicU64::new(0);
-                let now = crate::editor::now_ms();
+                let now = crate::game::editor::now_ms();
                 if now.saturating_sub(LAST_LOG.load(Ordering::Relaxed)) > 10_000 {
                     LAST_LOG.store(now, Ordering::Relaxed);
                     log_line(&format!(
@@ -1901,7 +1901,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 d.margin = Some((cg - w).dot(nose));
             }
             d.mac = model.mac_ref;
-            d.ground = wing_height.map(|h| (h, crate::model::ground_effect(h, model.b_ref)));
+            d.ground = wing_height.map(|h| (h, crate::physics::model::ground_effect(h, model.b_ref)));
             d.step = craft.dt;
             debug.push(d);
         }
@@ -1947,7 +1947,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         crate::paint::publish_flight_tint(std::mem::take(&mut stalled_parts));
     }
     spawned_rows(scene);
-    crate::watch::publish_rows();
+    crate::game::watch::publish_rows();
     // A repeat sync call (physics has not stepped) gathers nothing: the last data stays, bar vehicles
     // that are gone (nothing steps once the last flown one despawns, so they would stay drawn).
     if want_debug {
@@ -1966,7 +1966,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     }
     drop(snap);
     // Built poses: the arrows, the watch camera and the trails place things exactly as the game draws them.
-    if want_debug || crate::watch::watched().is_some() || fx_eye.is_some() {
+    if want_debug || crate::game::watch::watched().is_some() || fx_eye.is_some() {
         record_builds(st.crafts.values().flat_map(|c| c.bodies.iter().copied()));
     }
 }
@@ -1978,16 +1978,16 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
 /// on save if that ever matters.
 unsafe fn spawned_rows(scene: usize) {
     static FORCED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let watched = crate::watch::watched();
+    let watched = crate::game::watch::watched();
     for rec in ring(scene + OFF_SCENE_SPAWNED, 1 << 16).unwrap_or_default() {
         if !ptr_ok(rec, 0xE8) || *(rec as *const u8) != 0 {
             continue;
         }
         let id = read_u32_at(rec + 4);
         let pos = v3_f64(rec + 0x70);
-        let row = crate::watch::Row { id, com: pos, vel: V3::ZERO, mass: 0.0, parts: 0, modelled: false, loaded: read_usize_at(rec + 0xE0) != 0, fixed: *((rec + 0xD2) as *const u8) != 0 };
-        if crate::watch::add_row_if_new(row) {
-            crate::watch::note(id, pos, 0, V3::ZERO);
+        let row = crate::game::watch::Row { id, com: pos, vel: V3::ZERO, mass: 0.0, parts: 0, modelled: false, loaded: read_usize_at(rec + 0xE0) != 0, fixed: *((rec + 0xD2) as *const u8) != 0 };
+        if crate::game::watch::add_row_if_new(row) {
+            crate::game::watch::note(id, pos, 0, V3::ZERO);
         }
         let keep = (rec + 0xD5) as *mut u8;
         if watched == Some(id) {
@@ -2036,7 +2036,7 @@ fn flight_data(
     lbs: &[LiveBody],
     bodies: &[usize],
     main: usize,
-    forces: &[crate::model::LiveForce],
+    forces: &[crate::physics::model::LiveForce],
     stall: &[f64],
     mass: f64,
 ) -> VehicleDebug {
@@ -2044,7 +2044,7 @@ fn flight_data(
     let com = mb.to_world(m.com);
     let v = mb.vel + mb.omega.cross(com - mb.com) - mb.wind;
     let speed = v.len();
-    let at = crate::model::atmosphere(com.y);
+    let at = crate::physics::model::atmosphere(com.y);
     let q = 0.5 * at.rho * speed * speed;
     let va = mb.dir_to_aero(v);
     let d = if speed > 1e-6 { v * (1.0 / speed) } else { V3::ZERO };

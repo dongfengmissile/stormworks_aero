@@ -3,9 +3,9 @@
 //! cell id for exact picking. (ImGui's 16-bit indices cannot hold a big vehicle.)
 
 use crate::math::{v3, V3};
-use crate::model::{Designations, Model};
+use crate::physics::model::{Designations, Model};
 use crate::voxel::{Grid, EMPTY, INTERIOR, VOXEL_M};
-use crate::wing::Role;
+use crate::physics::wing::Role;
 
 pub struct Face {
     /// Convex polygon, body frame (metres).
@@ -252,7 +252,7 @@ fn raster(img: &mut Image, depth: &mut [f64], p: [(f64, f64, f64); 3], outline: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body::aero_pos;
+    use crate::physics::body::aero_pos;
 
     #[test]
     fn renders_and_picks_a_block() {

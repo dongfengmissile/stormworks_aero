@@ -1,6 +1,5 @@
 //! The Mechanisms Sequences window: named timelines, each moving the joints added to it (a door
-//! opens, then the gear comes down), played in the workbench. Animation only. Needs only Dear
-//! ImGui, `pose` and `marks`, so the UI mock (`tools/uimock`) renders it too; the host
+//! opens, then the gear comes down), played in the workbench. Animation only. The host
 //! (`mechmode`) saves the moves and poses the vehicle.
 
 use imgui::{MouseButton, MouseCursor, Ui};

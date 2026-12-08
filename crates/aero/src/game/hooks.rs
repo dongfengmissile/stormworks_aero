@@ -20,8 +20,8 @@ unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, 
         original(a1, a2, a3, a4, a5, a6);
     }
     // A panic cannot unwind out of an extern "system" fn: contain it here.
-    let _ = std::panic::catch_unwind(|| crate::editor::on_tick(a1));
-    let _ = std::panic::catch_unwind(|| crate::toolbar::panel_rows_tick(a1));
+    let _ = std::panic::catch_unwind(|| crate::game::editor::on_tick(a1));
+    let _ = std::panic::catch_unwind(|| crate::gui::toolbar::panel_rows_tick(a1));
     let _ = std::panic::catch_unwind(|| stormworks_core::toolbar::on_tick(a1));
 }
 
@@ -32,9 +32,9 @@ unsafe extern "system" fn post_step_sync_detour(physics_scene: usize) {
     if let Some(original) = ORIGINAL_POST_STEP_SYNC.get() {
         original(physics_scene);
     }
-    let _ = std::panic::catch_unwind(|| crate::flight::on_post_step_sync(physics_scene));
-    let _ = std::panic::catch_unwind(|| crate::gload::on_tick(physics_scene));
-    let _ = std::panic::catch_unwind(crate::flight::poll_host_link);
+    let _ = std::panic::catch_unwind(|| crate::game::flight::on_post_step_sync(physics_scene));
+    let _ = std::panic::catch_unwind(|| crate::pilot::gload::on_tick(physics_scene));
+    let _ = std::panic::catch_unwind(crate::game::flight::poll_host_link);
 }
 
 type SetDamping = unsafe extern "system" fn(usize, usize, f32, f32);
@@ -45,8 +45,8 @@ unsafe extern "system" fn set_damping_detour(scene: usize, obj: usize, linear: f
     let Some(original) = ORIGINAL_SET_DAMPING.get() else {
         return;
     };
-    if crate::flight::flies_obj(obj) {
-        crate::flight::touch(obj, 2);
+    if crate::game::flight::flies_obj(obj) {
+        crate::game::flight::touch(obj, 2);
         original(scene, obj, 0.0, 0.0);
     } else {
         original(scene, obj, linear, angular);
@@ -60,8 +60,8 @@ static ORIGINAL_AIR_NODE: OnceLock<AirNodeForces> = OnceLock::new();
 unsafe extern "system" fn air_node_detour(ctx: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) {
     let body = (ctx as *const usize).read().wrapping_sub(OFF_BODY_AIR_RECORDS);
     let obj = ((body + OFF_BODY_PHYS_OBJ) as *const usize).read();
-    if obj != 0 && crate::flight::flies_obj(obj) {
-        crate::flight::touch(obj, 4);
+    if obj != 0 && crate::game::flight::flies_obj(obj) {
+        crate::game::flight::touch(obj, 4);
         return;
     }
     if let Some(original) = ORIGINAL_AIR_NODE.get() {
@@ -78,7 +78,7 @@ unsafe fn install_air_node_hook() {
     let at = MODULE_BASE.load(Ordering::SeqCst) + RVA_AIR_NODE_FORCES;
     match install("fluid_air_node_forces", at, &AIR_NODE_FORCES_PROLOGUE, air_node_detour as *mut c_void, &ORIGINAL_AIR_NODE) {
         Ok(()) => {
-            crate::flight::AIR_PER_BODY.store(true, Ordering::Relaxed);
+            crate::game::flight::AIR_PER_BODY.store(true, Ordering::Relaxed);
             log_line(&format!("hull air forces switched per vehicle at {at:#x}"));
         }
         Err(e) => log_line(&format!("{e}: vehicle settings cannot keep the game's hull air forces")),
@@ -90,17 +90,17 @@ static ORIGINAL_SIM_RENDER: OnceLock<SimRender> = OnceLock::new();
 
 /// Records the simulation state (owner of the main camera) for the force arrows.
 unsafe extern "system" fn sim_render_detour(g: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> usize {
-    crate::flight::note_sim_state(g);
-    crate::drawcap::begin(g);
+    crate::game::flight::note_sim_state(g);
+    crate::game::drawcap::begin(g);
     crate::paint::main_view(true);
     let r = match ORIGINAL_SIM_RENDER.get() {
         Some(original) => original(g, a2, a3, a4, a5, a6),
         None => 0,
     };
     crate::paint::main_view(false);
-    crate::drawcap::end();
-    crate::flight::note_sim_frame();
-    let _ = std::panic::catch_unwind(crate::flight::poll_host_link);
+    crate::game::drawcap::end();
+    crate::game::flight::note_sim_frame();
+    let _ = std::panic::catch_unwind(crate::game::flight::poll_host_link);
     r
 }
 
@@ -118,18 +118,18 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
     let interp = MODULE_BASE.load(Ordering::SeqCst) + RVA_MATRIX_INTERP;
     if crate::hook::verify(interp, &MATRIX_INTERP_PROLOGUE) {
         // Detour it to capture the exact per-body draw matrices; our own calls go to the trampoline.
-        match MinHook::create_hook(interp as *mut c_void, crate::drawcap::interp_detour as *mut c_void) {
+        match MinHook::create_hook(interp as *mut c_void, crate::game::drawcap::interp_detour as *mut c_void) {
             Ok(o) => {
-                let f = std::mem::transmute::<*mut c_void, crate::drawcap::MatrixInterp>(o);
-                let _ = crate::drawcap::ORIGINAL.set(f);
-                let _ = crate::flight::MATRIX_INTERP.set(f);
+                let f = std::mem::transmute::<*mut c_void, crate::game::drawcap::MatrixInterp>(o);
+                let _ = crate::game::drawcap::ORIGINAL.set(f);
+                let _ = crate::game::flight::MATRIX_INTERP.set(f);
                 if let Err(e) = MinHook::enable_hook(interp as *mut c_void) {
                     log_line(&format!("enable draw capture hook: {e:?}; arrows use our interpolation"));
                 }
             }
             Err(e) => {
                 log_line(&format!("create draw capture hook: {e:?}; arrows use our interpolation"));
-                let _ = crate::flight::MATRIX_INTERP.set(std::mem::transmute::<usize, crate::flight::MatrixInterp>(interp));
+                let _ = crate::game::flight::MATRIX_INTERP.set(std::mem::transmute::<usize, crate::game::flight::MatrixInterp>(interp));
             }
         }
     } else {
@@ -142,7 +142,7 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
     install_paint_hook();
     install_tint_hooks();
     install_blur_hooks();
-    if let Err(e) = crate::fxdraw::install(MODULE_BASE.load(Ordering::SeqCst)) {
+    if let Err(e) = crate::fx::draw::install(MODULE_BASE.load(Ordering::SeqCst)) {
         log_line(&e);
     }
     log_line(&format!("camera hook installed ({at:#x})"));
@@ -152,7 +152,7 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
 /// Watch camera: both hooks or neither (a skipped status without the step would freeze nothing,
 /// but the step alone would turn the player with the orbit).
 unsafe fn install_watch_hooks() {
-    use crate::watch::*;
+    use crate::game::watch::*;
     let base = MODULE_BASE.load(Ordering::SeqCst);
     if !prologues_match(base) {
         log_line("camera controller prologue mismatch; watch camera off");
@@ -188,7 +188,7 @@ unsafe fn install_watch_hooks() {
 
 /// Watched vehicle keeps its part detail far from the player; failure only loses that.
 unsafe fn install_watch_lod_hook() {
-    use crate::watch::*;
+    use crate::game::watch::*;
     let at = MODULE_BASE.load(Ordering::SeqCst) + RVA_BUILD_FRAME;
     match install("build_frame", at, &BUILD_FRAME_PROLOGUE, build_frame_detour as *mut c_void, &ORIGINAL_BUILD_FRAME) {
         Ok(()) => log_line("watch detail hook installed"),
@@ -198,7 +198,7 @@ unsafe fn install_watch_lod_hook() {
 
 /// Free cursor for the F8 list; failure only leaves the list unclickable in mouse-look.
 unsafe fn install_cursor_hook() {
-    use crate::watch::*;
+    use crate::game::watch::*;
     let at = MODULE_BASE.load(Ordering::SeqCst) + RVA_SET_CURSOR_DISABLED;
     match install("set_cursor_disabled", at, &SET_CURSOR_DISABLED_PROLOGUE, set_cursor_detour as *mut c_void, &ORIGINAL_SET_CURSOR) {
         Ok(()) => log_line("cursor hook installed"),
@@ -223,7 +223,7 @@ unsafe extern "system" fn jet_tick_detour(comp: usize, a2: usize, a3: usize, a4:
     let flag = (comp + OFF_JET_SPAWN_PARTICLES) as *mut u8;
     let old_flag = (!JET_SMOKE.load(Ordering::Relaxed) && crate::memory::readable(flag as usize, 1)).then(|| flag.replace(0));
     let thr = (comp + OFF_JET_THROTTLE) as *mut f32;
-    let old_thr = crate::flight::turboshaft_air(comp, a5).filter(|_| crate::memory::readable(thr as usize, 4)).map(|k| {
+    let old_thr = crate::game::flight::turboshaft_air(comp, a5).filter(|_| crate::memory::readable(thr as usize, 4)).map(|k| {
         let t = thr.read_unaligned();
         thr.write_unaligned((t as f64 * k) as f32);
         t
@@ -278,7 +278,7 @@ unsafe fn install_paint_hook() {
         log_line("stall paint disabled by request (aero_disable_paint)");
         return;
     }
-    let _ = crate::paint::FLIGHT_SHOWN.set(|| crate::flight::DEBUG_WANTED.load(Ordering::Relaxed) && crate::flight::setting(crate::flight::S_FLY).load(Ordering::Relaxed));
+    let _ = crate::paint::FLIGHT_SHOWN.set(|| crate::game::flight::DEBUG_WANTED.load(Ordering::Relaxed) && crate::game::flight::setting(crate::game::flight::S_FLY).load(Ordering::Relaxed));
     crate::paint::install();
 }
 
@@ -297,7 +297,7 @@ unsafe fn install_blur_hooks() {
         log_line("rotor blur: prologue mismatch, blades drawn sharp");
         return;
     }
-    let _ = crate::blur::PUSH_DITHER.set(std::mem::transmute::<usize, _>(base + RVA_PUSH_DITHER));
+    let _ = crate::rotor::blur::PUSH_DITHER.set(std::mem::transmute::<usize, _>(base + RVA_PUSH_DITHER));
     let hook = |rva: usize, detour: *mut c_void| -> Option<*mut c_void> {
         let at = (base + rva) as *mut c_void;
         let o = MinHook::create_hook(at, detour).map_err(|e| log_line(&format!("rotor blur: create hook {rva:#x}: {e:?}"))).ok()?;
@@ -308,13 +308,13 @@ unsafe fn install_blur_hooks() {
     if crate::hook::verify(base + RVA_DITHER_DRAW, &DITHER_DRAW_PROLOGUE) && crate::hook::verify(base + RVA_RENDER_SCENE, &RENDER_SCENE_PROLOGUE) {
         let at = (base + RVA_RENDER_SCENE) as *mut c_void;
         // The shim jumps through the trampoline slot: fill it before the hook goes live.
-        match MinHook::create_hook(at, crate::blur::render_scene_shim as *mut c_void) {
+        match MinHook::create_hook(at, crate::rotor::blur::render_scene_shim as *mut c_void) {
             Ok(o) => {
-                crate::blur::ORIGINAL_RENDER_SCENE.store(o as usize, Ordering::SeqCst);
+                crate::rotor::blur::ORIGINAL_RENDER_SCENE.store(o as usize, Ordering::SeqCst);
                 if let Err(e) = MinHook::enable_hook(at) {
                     log_line(&format!("rotor blur: enable render scene hook: {e:?}"));
-                } else if let Some(o) = hook(RVA_DITHER_DRAW, crate::blur::dither_draw_detour as *mut c_void) {
-                    let _ = crate::blur::ORIGINAL_DITHER_DRAW.set(std::mem::transmute::<*mut c_void, crate::blur::DitherDraw>(o));
+                } else if let Some(o) = hook(RVA_DITHER_DRAW, crate::rotor::blur::dither_draw_detour as *mut c_void) {
+                    let _ = crate::rotor::blur::ORIGINAL_DITHER_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::DitherDraw>(o));
                 }
             }
             Err(e) => log_line(&format!("rotor blur: create render scene hook: {e:?}")),
@@ -322,32 +322,32 @@ unsafe fn install_blur_hooks() {
     } else {
         log_line("rotor blur: dither draw prologue mismatch; blurred blades lead the vehicle by up to a tick");
     }
-    let Some(o) = hook(RVA_PUSH_232, crate::blur::push232_detour as *mut c_void) else { return };
-    let _ = crate::blur::ORIGINAL_232.set(std::mem::transmute::<*mut c_void, crate::blur::Push232>(o));
+    let Some(o) = hook(RVA_PUSH_232, crate::rotor::blur::push232_detour as *mut c_void) else { return };
+    let _ = crate::rotor::blur::ORIGINAL_232.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Push232>(o));
     for (rva, detour, slot) in [
-        (RVA_PUSH_SHADOW_A, crate::blur::shadow_a_detour as *mut c_void, &crate::blur::ORIGINAL_SHADOW_A),
-        (RVA_PUSH_SHADOW_B, crate::blur::shadow_b_detour as *mut c_void, &crate::blur::ORIGINAL_SHADOW_B),
+        (RVA_PUSH_SHADOW_A, crate::rotor::blur::shadow_a_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_SHADOW_A),
+        (RVA_PUSH_SHADOW_B, crate::rotor::blur::shadow_b_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_SHADOW_B),
     ] {
         let Some(o) = hook(rva, detour) else { return };
-        let _ = slot.set(std::mem::transmute::<*mut c_void, crate::blur::PushShadow>(o));
+        let _ = slot.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::PushShadow>(o));
     }
     // Blade width row in the propeller's configuration panel (the width is drawn by the hooks below).
-    if crate::hook::verify(base + crate::toolbar::RVA_PROP_PANEL, &crate::toolbar::PROP_PANEL_PROLOGUE) {
-        if let Some(o) = hook(crate::toolbar::RVA_PROP_PANEL, crate::toolbar::prop_panel_detour as *mut c_void) {
-            let _ = crate::toolbar::ORIGINAL_PROP_PANEL.set(std::mem::transmute::<*mut c_void, stormworks_core::toolbar::PartPanel>(o));
+    if crate::hook::verify(base + crate::gui::toolbar::RVA_PROP_PANEL, &crate::gui::toolbar::PROP_PANEL_PROLOGUE) {
+        if let Some(o) = hook(crate::gui::toolbar::RVA_PROP_PANEL, crate::gui::toolbar::prop_panel_detour as *mut c_void) {
+            let _ = crate::gui::toolbar::ORIGINAL_PROP_PANEL.set(std::mem::transmute::<*mut c_void, stormworks_core::toolbar::PartPanel>(o));
         }
     } else {
         log_line("force emitter config panel prologue mismatch: no Blade Width row");
     }
-    let Some(o) = hook(RVA_FORCE_EMITTER_DRAW, crate::blur::draw_detour as *mut c_void) else { return };
-    let _ = crate::blur::ORIGINAL_DRAW.set(std::mem::transmute::<*mut c_void, crate::blur::ClassDraw>(o));
+    let Some(o) = hook(RVA_FORCE_EMITTER_DRAW, crate::rotor::blur::draw_detour as *mut c_void) else { return };
+    let _ = crate::rotor::blur::ORIGINAL_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::ClassDraw>(o));
     // Blade width: only the blades, so the hub keeps its size.
     if crate::hook::verify(base + RVA_DRAW_DEF_MESH1, &DRAW_DEF_MESH1_PROLOGUE) {
-        if let Some(o) = hook(RVA_DRAW_DEF_MESH1, crate::blur::mesh1_detour as *mut c_void) {
-            let _ = crate::blur::ORIGINAL_MESH1.set(std::mem::transmute::<*mut c_void, crate::blur::Mesh1Draw>(o));
+        if let Some(o) = hook(RVA_DRAW_DEF_MESH1, crate::rotor::blur::mesh1_detour as *mut c_void) {
+            let _ = crate::rotor::blur::ORIGINAL_MESH1.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Mesh1Draw>(o));
             if crate::hook::verify(base + RVA_FORCE_EMITTER_EDITOR_DRAW, &FORCE_EMITTER_EDITOR_DRAW_PROLOGUE) {
-                if let Some(o) = hook(RVA_FORCE_EMITTER_EDITOR_DRAW, crate::blur::editor_draw_detour as *mut c_void) {
-                    let _ = crate::blur::ORIGINAL_EDITOR_DRAW.set(std::mem::transmute::<*mut c_void, crate::blur::EditorDraw>(o));
+                if let Some(o) = hook(RVA_FORCE_EMITTER_EDITOR_DRAW, crate::rotor::blur::editor_draw_detour as *mut c_void) {
+                    let _ = crate::rotor::blur::ORIGINAL_EDITOR_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::EditorDraw>(o));
                 }
             }
         }
@@ -400,13 +400,13 @@ unsafe extern "system" fn clamped_shim() {
 /// Forces queued from a known thrust call site (jets, rockets, propellers/rotors, RCS, water jets) are thrust (world frame) on `phys_obj`'s rigid body.
 unsafe fn note_thrust(ret: usize, returns: &[(usize, u8)], phys_obj: usize, force: usize, rel: usize, max: usize, scale: usize) {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    if force == 0 || !crate::flight::flies_obj(phys_obj) {
+    if force == 0 || !crate::game::flight::flies_obj(phys_obj) {
         return;
     }
     let Some(&(_, source)) = returns.iter().find(|(r, _)| base + r == ret) else {
         return;
     };
-    if !crate::editor::ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
+    if !crate::game::editor::ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
         return;
     }
     let f = (force as *const [f32; 3]).read_unaligned();
@@ -415,30 +415,30 @@ unsafe fn note_thrust(ret: usize, returns: &[(usize, u8)], phys_obj: usize, forc
     let rel = (rel != 0 && crate::memory::readable(rel, 12))
         .then(|| (rel as *const [f32; 3]).read_unaligned().map(|x| x as f64))
         .filter(|r| r.iter().all(|x| x.is_finite() && x.abs() < 200.0));
-    crate::flight::note_engine_force(rb, f.map(|x| x as f64), source, rel, f32::from_bits(max as u32), f32::from_bits(scale as u32));
+    crate::game::flight::note_engine_force(rb, f.map(|x| x as f64), source, rel, f32::from_bits(max as u32), f32::from_bits(scale as u32));
 }
 
 unsafe extern "system" fn threshold_detour(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize) -> usize {
     let ret = RET_THRESHOLD.load(Ordering::Relaxed);
     // A propeller the plugin flies: its blade-element forces replace the game's thrust.
-    if ret == MODULE_BASE.load(Ordering::Relaxed) + PROP_THRUST_RETURN && crate::flight::prop_modeled(a4.wrapping_sub(OFF_PROP_FORCE_ACC)) {
-        crate::flight::touch(a2, 16);
+    if ret == MODULE_BASE.load(Ordering::Relaxed) + PROP_THRUST_RETURN && crate::game::flight::prop_modeled(a4.wrapping_sub(OFF_PROP_FORCE_ACC)) {
+        crate::game::flight::touch(a2, 16);
         return 0;
     }
     // A jet nozzle's thrust follows its spool: queue a reshaped copy of the force instead.
     let mut shaped: [f32; 3];
     let mut force = a3;
-    if a3 != 0 && ret == MODULE_BASE.load(Ordering::Relaxed) + JET_NOZZLE_RETURN && crate::flight::flies_obj(a2) {
+    if a3 != 0 && ret == MODULE_BASE.load(Ordering::Relaxed) + JET_NOZZLE_RETURN && crate::game::flight::flies_obj(a2) {
         let f = (a3 as *const [f32; 3]).read_unaligned();
-        if let Some(g) = crate::flight::jet_sample(a4.wrapping_sub(JET_THIS_FROM_ARG4), a2, f, a5 as *const f32) {
-            crate::flight::touch(a2, 64);
+        if let Some(g) = crate::game::flight::jet_sample(a4.wrapping_sub(JET_THIS_FROM_ARG4), a2, f, a5 as *const f32) {
+            crate::game::flight::touch(a2, 64);
             shaped = g;
             force = shaped.as_ptr() as usize;
         }
     }
     // A large intake's fan loses thrust with speed.
-    if a3 != 0 && ret == MODULE_BASE.load(Ordering::Relaxed) + JET_FAN_RETURN && crate::flight::flies_obj(a2) {
-        let k = crate::flight::fan_scale(a2);
+    if a3 != 0 && ret == MODULE_BASE.load(Ordering::Relaxed) + JET_FAN_RETURN && crate::game::flight::flies_obj(a2) {
+        let k = crate::game::flight::fan_scale(a2);
         shaped = (a3 as *const [f32; 3]).read_unaligned().map(|x| (x as f64 * k) as f32);
         force = shaped.as_ptr() as usize;
     }
@@ -449,13 +449,13 @@ unsafe extern "system" fn threshold_detour(a1: usize, a2: usize, a3: usize, a4: 
 unsafe extern "system" fn clamped_detour(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize) -> usize {
     let ret = RET_CLAMPED.load(Ordering::Relaxed);
     // The game's fin / wing air force: ours replace it (callers ignore the return value).
-    if GAME_AIR_FORCE_RETURNS.iter().any(|r| MODULE_BASE.load(Ordering::Relaxed) + r == ret) && crate::flight::flies_obj(a2) {
-        crate::flight::touch(a2, 8);
+    if GAME_AIR_FORCE_RETURNS.iter().any(|r| MODULE_BASE.load(Ordering::Relaxed) + r == ret) && crate::game::flight::flies_obj(a2) {
+        crate::game::flight::touch(a2, 8);
         return 0;
     }
     // Coaxial rotors' anti-torque couple: the plugin's two counter-rotating discs replace it.
-    if PROP_COUPLE_RETURNS.iter().any(|r| MODULE_BASE.load(Ordering::Relaxed) + r == ret) && crate::flight::any_prop_modeled() && crate::flight::props_obj(a2) {
-        crate::flight::touch(a2, 32);
+    if PROP_COUPLE_RETURNS.iter().any(|r| MODULE_BASE.load(Ordering::Relaxed) + r == ret) && crate::game::flight::any_prop_modeled() && crate::game::flight::props_obj(a2) {
+        crate::game::flight::touch(a2, 32);
         return 0;
     }
     note_thrust(ret, &CLAMPED_THRUST_RETURNS, a2, a3, a5, a6, a7);
@@ -471,7 +471,7 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
     let Some(original) = ORIGINAL_PROP_TICK.get() else {
         return 0;
     };
-    let w_in = if crate::editor::ptr_ok(comp, OFF_PROP_FORCE_ACC) {
+    let w_in = if crate::game::editor::ptr_ok(comp, OFF_PROP_FORCE_ACC) {
         let from = if read_usize_at(comp + OFF_PROP_LINK) != 0 { OFF_PROP_SHAFT } else { OFF_PROP_SPEED };
         Some(f32::from_bits(crate::memory::read_u32_at(comp + from)))
     } else {
@@ -480,12 +480,12 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
     let angle = w_in.map(|_| f32::from_bits(crate::memory::read_u32_at(comp + OFF_PROP_ANGLE)));
     let r = original(comp, a2, a3, a4, a5, a6, a7, a8);
     if let Some(w) = w_in {
-        let _ = std::panic::catch_unwind(|| crate::flight::prop_after_tick(comp, w));
+        let _ = std::panic::catch_unwind(|| crate::game::flight::prop_after_tick(comp, w));
     }
     if let (Some(before), Some(w)) = (angle, w_in) {
         true_spin(comp, before, w);
         let step = f32::from_bits(crate::memory::read_u32_at(comp + OFF_PROP_ANGLE)) - before;
-        let _ = std::panic::catch_unwind(|| crate::blur::track_hinge(comp, step as f64));
+        let _ = std::panic::catch_unwind(|| crate::rotor::blur::track_hinge(comp, step as f64));
     }
     r
 }
@@ -495,10 +495,10 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
 /// the load, not the shaft's: use the shaft speed the tick started from.
 unsafe fn true_spin(comp: usize, before: f32, w_in: f32) {
     let def = read_usize_at(comp + OFF_COMP_DEF);
-    if !crate::editor::ptr_ok(def + OFF_DEF_PROP_FLAGS, 4) || crate::memory::read_u32_at(def + OFF_DEF_PROP_FLAGS) & 2 != 0 {
+    if !crate::game::editor::ptr_ok(def + OFF_DEF_PROP_FLAGS, 4) || crate::memory::read_u32_at(def + OFF_DEF_PROP_FLAGS) & 2 != 0 {
         return;
     }
-    if !crate::editor::ptr_ok(def, OFF_DEF_ROTATION_SPEED + 4) {
+    if !crate::game::editor::ptr_ok(def, OFF_DEF_ROTATION_SPEED + 4) {
         return;
     }
     let tau = std::f32::consts::TAU;
@@ -513,7 +513,7 @@ unsafe fn true_spin(comp: usize, before: f32, w_in: f32) {
 unsafe fn install_prop_hook() {
     let at = MODULE_BASE.load(Ordering::SeqCst) + RVA_PROP_TICK;
     match install("force_emitter tick", at, &PROP_TICK_PROLOGUE, prop_tick_detour as *mut c_void, &ORIGINAL_PROP_TICK) {
-        Ok(()) => crate::flight::PROPS_HOOKED.store(true, Ordering::Relaxed),
+        Ok(()) => crate::game::flight::PROPS_HOOKED.store(true, Ordering::Relaxed),
         Err(e) => log_line(&format!("{e}; propellers keep the game's forces")),
     }
 }
@@ -549,7 +549,7 @@ pub(crate) unsafe fn install_flight_hooks() -> Result<(), String> {
     }
     // Not detoured: its callers rely on registers it leaves untouched (rax at 0x1A1605, r9 at 0x1A171B),
     // which a detour can't guarantee. Thrust comes from the queue-force wrappers instead.
-    let _ = crate::flight::APPLY_FORCE.set(std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const f64, *const f64)>(apply));
+    let _ = crate::game::flight::APPLY_FORCE.set(std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const f64, *const f64)>(apply));
     let o = MinHook::create_hook(damping as *mut c_void, set_damping_detour as *mut c_void).map_err(|e| format!("create damping hook: {e:?}"))?;
     let _ = ORIGINAL_SET_DAMPING.set(std::mem::transmute::<*mut c_void, SetDamping>(o));
     let o = MinHook::create_hook(sync as *mut c_void, post_step_sync_detour as *mut c_void).map_err(|e| format!("create post-step hook: {e:?}"))?;
@@ -558,20 +558,20 @@ pub(crate) unsafe fn install_flight_hooks() -> Result<(), String> {
     MinHook::enable_hook(sync as *mut c_void).map_err(|e| format!("enable post-step hook: {e:?}"))?;
     install_air_node_hook();
     stormworks_core::steamnet::install();
-    crate::gload::install();
+    crate::pilot::gload::install();
     install_thrust_hooks();
     install_prop_hook();
     // Ground effect: the game's raycast and water height (called, not hooked).
     let (ray, water) = (base + RVA_RAYCAST_CLOSEST, base + RVA_WATER_HEIGHT);
     if crate::hook::verify(ray, &RAYCAST_CLOSEST_PROLOGUE) && crate::hook::verify(water, &WATER_HEIGHT_PROLOGUE) {
-        let _ = crate::flight::RAYCAST.set(std::mem::transmute::<usize, crate::flight::Raycast>(ray));
-        let _ = crate::flight::WATER_HEIGHT.set(std::mem::transmute::<usize, crate::flight::WaterHeight>(water));
+        let _ = crate::game::flight::RAYCAST.set(std::mem::transmute::<usize, crate::game::flight::Raycast>(ray));
+        let _ = crate::game::flight::WATER_HEIGHT.set(std::mem::transmute::<usize, crate::game::flight::WaterHeight>(water));
     } else {
         log_line("raycast / water height prologue mismatch: no ground effect");
     }
     let weather = base + RVA_WEATHER_SAMPLE;
     if crate::hook::verify(weather, &WEATHER_SAMPLE_PROLOGUE) {
-        let _ = crate::flight::WEATHER_SAMPLE.set(std::mem::transmute::<usize, crate::flight::WeatherSample>(weather));
+        let _ = crate::game::flight::WEATHER_SAMPLE.set(std::mem::transmute::<usize, crate::game::flight::WeatherSample>(weather));
     } else {
         log_line("weather sample prologue mismatch: condensation as in clear air");
     }
@@ -594,7 +594,7 @@ pub(crate) unsafe fn install_hooks() -> Result<(), String> {
     if crate::plugin::toolbar_disabled() {
         log_line("Aero wings toolbar button disabled by request (aero_disable_toolbar)");
     } else {
-        crate::toolbar::install();
+        crate::gui::toolbar::install();
     }
     Ok(())
 }

@@ -180,8 +180,8 @@ fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, shape: &DiscSh
     let body = unsafe { read_usize_at(comp + 0x28) };
     // The poses the blade matrices were made from (submit: matA = `body+0x2C8` · `vehicle+0x190`,
     // matB = `body+0x308` · `vehicle+0x210`, which still holds the last build here).
-    let Some(m) = crate::flight::body_render_matrix(body) else { return };
-    let mp = crate::flight::body_built_matrix(body).unwrap_or(m);
+    let Some(m) = crate::game::flight::body_render_matrix(body) else { return };
+    let mp = crate::game::flight::body_built_matrix(body).unwrap_or(m);
     let (cur, prev) = (v3(ba[12], ba[13], ba[14]), v3(bb[12], bb[13], bb[14]));
     let local = to_local(&m, cur - v3(m[12], m[13], m[14]));
     let up_local = to_local(&m, up).norm();
@@ -248,7 +248,7 @@ fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, shape: &DiscSh
         (rings, normals)
     };
     let ((r0, n0), (r1, n1)) = (side(&shape.1[0]), side(&shape.1[1]));
-    let ms = crate::editor::now_ms();
+    let ms = crate::game::editor::now_ms();
     let disc = Disc {
         body,
         local,
@@ -283,7 +283,7 @@ pub(crate) fn live_discs() -> Vec<Disc> {
     if !ENABLED.load(Ordering::Relaxed) {
         return Vec::new();
     }
-    let ms = crate::editor::now_ms();
+    let ms = crate::game::editor::now_ms();
     DISCS.lock().map(|d| d.values().filter(|d| ms.saturating_sub(d.ms) < 150).copied().collect()).unwrap_or_default()
 }
 
@@ -298,9 +298,9 @@ fn disc_shape(def: usize) -> Option<Arc<DiscShape>> {
         return s.clone();
     }
     shapes.insert(def, None);
-    let name = unsafe { crate::editor::def_name(def) }?;
+    let name = unsafe { crate::game::editor::def_name(def) }?;
     let _ = std::thread::Builder::new().name("aero-disc".into()).spawn(move || {
-        let lib = LIB.get_or_init(|| crate::flight::PATHS.get().map(|(g, a)| Mutex::new(crate::defs::Library::new(g, a))));
+        let lib = LIB.get_or_init(|| crate::game::flight::PATHS.get().map(|(g, a)| Mutex::new(crate::defs::Library::new(g, a))));
         let prop = lib.as_ref().and_then(|l| l.lock().unwrap_or_else(|p| p.into_inner()).get(&name)).and_then(|d| d.prop.clone());
         let shape = prop.filter(|p| p.radius > 0.05 && p.disc.iter().all(|s| !s.is_empty())).map(|p| Arc::new((p.radius, p.disc)));
         let text = shape.as_ref().map_or("no blade colours, drawn as blade copies".into(), |s| {
@@ -482,13 +482,13 @@ pub(crate) unsafe extern "system" fn draw_detour(c: usize, q: usize, ma: usize, 
 
 /// The game draws blades at `0.75 · input` rad; the plugin flies them at
 /// `model::BLADE_PITCH_RAD · input`. Ratio less one: the extra turn per radian drawn.
-const PITCH_EXTRA: f64 = crate::model::BLADE_PITCH_RAD / 0.75 - 1.0;
+const PITCH_EXTRA: f64 = crate::physics::model::BLADE_PITCH_RAD / 0.75 - 1.0;
 
 /// Run a part's draw with its spin axis set for `mesh1_detour`, if the plugin flies it (or, on
 /// the workbench, would). `ma`/`mb`: the part's matrices (row vectors; row 1 is the part's y, the
 /// spin axis of every blade `force_emitter_draw` places).
 unsafe fn pitched(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) -> usize {
-    let ours = crate::flight::prop_modeled(c) || (crate::editor::editor_active() && crate::flight::props_on_by_default());
+    let ours = crate::game::flight::prop_modeled(c) || (crate::game::editor::editor_active() && crate::game::flight::props_on_by_default());
     if !ours || !readable(c + 0x58, 8) || !readable(ma, 128) || !readable(mb, 128) {
         return draw();
     }
@@ -602,7 +602,7 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     // Hub in its own colours (or the caller's override), blades dropped.
     let colours = if a8 & 0xFF != 0 { [a10 as u32; 3] } else { [read_u32_at(c + 0x60), read_u32_at(c + 0x64), read_u32_at(c + 0x68)] };
     let def = read_usize_at(c + 0x58);
-    if let Some(shape) = crate::fxdraw::INSTALLED.load(Ordering::Relaxed).then(|| disc_shape(def)).flatten() {
+    if let Some(shape) = crate::fx::draw::INSTALLED.load(Ordering::Relaxed).then(|| disc_shape(def)).flatten() {
         // A see-through disc (`fxdraw`), fading in over the sharp blades, then alone.
         let blades = read_u32_at(c + OFF_PROP_BLADES).clamp(1, 8) as f64;
         let full = (0.9 * std::f64::consts::TAU / blades).min(DISC_FULL_SWEEP);

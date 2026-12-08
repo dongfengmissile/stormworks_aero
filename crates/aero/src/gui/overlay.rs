@@ -10,15 +10,15 @@ use hudhook::imgui::{self, Condition, Context, Io, MouseButton, TableColumnFlags
 use hudhook::{ImguiRenderLoop, MessageFilter, RenderContext};
 
 use crate::defs::Library;
-use crate::editor::{self, Snapshot};
+use crate::game::editor::{self, Snapshot};
 use crate::logging::log_line;
 use crate::math::{xf_dir, xf_point, V3};
-use crate::model::{Coeffs, Cond, Designations, Model, Stability};
-use crate::ui::*;
+use crate::physics::model::{Coeffs, Cond, Designations, Model, Stability};
+use crate::gui::widgets::*;
 use crate::vehicle::Comp;
-use crate::view::{self, Camera, Face, Image};
+use crate::gui::view::{self, Camera, Face, Image};
 use crate::voxel::{EMPTY, INTERIOR};
-use crate::wing::{Role, AEROFOILS};
+use crate::physics::wing::{Role, AEROFOILS};
 
 const VIEW_W: usize = 760;
 const VIEW_H: usize = 460;
@@ -271,7 +271,7 @@ impl Overlay {
 
     /// FAR-style flight data for the vehicles the plugin flies (click-through: never takes keys).
     fn draw_flight_data(&mut self, ui: &Ui) {
-        let mut data = crate::flight::DEBUG.lock().map(|d| d.clone()).unwrap_or_default();
+        let mut data = crate::game::flight::DEBUG.lock().map(|d| d.clone()).unwrap_or_default();
         // Fastest first, but an order once shown holds until one is clearly faster: a missile on its
         // rail and the aircraft carrying it must not trade places each time their speeds cross.
         let order = &mut self.flight_order;
@@ -290,7 +290,7 @@ impl Overlay {
             imgui::WindowFlags::NO_INPUTS | imgui::WindowFlags::NO_FOCUS_ON_APPEARING | imgui::WindowFlags::ALWAYS_AUTO_RESIZE | imgui::WindowFlags::NO_NAV;
         ui.window("Flight data##flight").position([12.0, 120.0], Condition::FirstUseEver).bg_alpha(0.75).flags(flags).build(|| {
             if data.is_empty() {
-                if crate::flight::setting(crate::flight::S_FLY).load(Ordering::Relaxed) {
+                if crate::game::flight::setting(crate::game::flight::S_FLY).load(Ordering::Relaxed) {
                     ui.text_colored(DIM, "No vehicle in flight");
                 } else {
                     ui.text_colored(WARN, "Plugin flight model is off (F7, Settings)");
@@ -312,16 +312,16 @@ impl Overlay {
 
     /// F8: every vehicle the plugin models, nearest the camera's orbit point first, each with Watch.
     fn draw_vehicle_list(&mut self, ui: &Ui) {
-        let focus = crate::flight::debug_focus();
-        let mut rows: Vec<(f64, crate::watch::Row)> = crate::watch::rows().into_iter().map(|r| (focus.map_or(0.0, |e| (r.com - e).len()), r)).collect();
+        let focus = crate::game::flight::debug_focus();
+        let mut rows: Vec<(f64, crate::game::watch::Row)> = crate::game::watch::rows().into_iter().map(|r| (focus.map_or(0.0, |e| (r.com - e).len()), r)).collect();
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let watched = crate::watch::watched();
+        let watched = crate::game::watch::watched();
         let fixed = rows.iter().filter(|r| r.1.fixed).count();
         if self.hide_fixed {
             rows.retain(|r| !r.1.fixed || watched == Some(r.1.id));
         }
         let mut hide_fixed = self.hide_fixed;
-        let can_watch = crate::watch::AVAILABLE.load(Ordering::Relaxed);
+        let can_watch = crate::game::watch::AVAILABLE.load(Ordering::Relaxed);
         let mut open = self.vehicles;
         ui.window("Vehicles##vehicles")
             .position([12.0, 120.0], Condition::FirstUseEver)
@@ -333,7 +333,7 @@ impl Overlay {
                         ui.text_colored(WARN, format!("Watching vehicle {id}"));
                         ui.same_line_with_spacing(0.0, 12.0);
                         if ui.small_button("Return to player") {
-                            crate::watch::set(None);
+                            crate::game::watch::set(None);
                         }
                         ui.text_colored(DIM, "Close this list (F8) to orbit with the mouse.");
                     }
@@ -345,7 +345,7 @@ impl Overlay {
                 }
                 ui.dummy([0.0, 4.0]);
                 if rows.is_empty() {
-                    ui.text_colored(DIM, if crate::flight::setting(crate::flight::S_FLY).load(Ordering::Relaxed) { "No vehicles spawned" } else { "Plugin flight model is off (F7, Settings)" });
+                    ui.text_colored(DIM, if crate::game::flight::setting(crate::game::flight::S_FLY).load(Ordering::Relaxed) { "No vehicles spawned" } else { "Plugin flight model is off (F7, Settings)" });
                     return;
                 }
                 let cols = [("Vehicle", 1.5), ("Distance", 1.0), ("Speed", 1.0), ("Altitude", 1.0), ("Mass", 0.9), ("Parts", 0.7), ("", 0.9)];
@@ -389,7 +389,7 @@ impl Overlay {
                     if this {
                         right(ui, "Watching", Some(WARN));
                     } else if can_watch && right_button(ui, &format!("Watch##w{}", r.id)) {
-                        crate::watch::set(Some(r.id));
+                        crate::game::watch::set(Some(r.id));
                     }
                 }
             });
@@ -400,52 +400,52 @@ impl Overlay {
     /// The game's "Aero wings" toolbar mode: paint on, a small tool window, clicks on the vehicle
     /// applied with the current tool.
     fn bench_mode(&mut self, ui: &Ui) {
-        let on = crate::toolbar::active();
+        let on = crate::gui::toolbar::active();
         editor::PICK_WANTED.store(on, Ordering::Relaxed);
         if on != self.bench {
             self.bench = on;
             // The workbench paint is on exactly while the Aero wings mode is.
             self.set_world(on);
             if on {
-                let _ = crate::toolbar::take_click(); // a press from before the mode
+                let _ = crate::gui::toolbar::take_click(); // a press from before the mode
             }
         }
         if !on {
-            crate::toolbar::RESET_REQ.store(false, Ordering::Relaxed);
-            crate::toolbar::NEW_WING_REQ.store(false, Ordering::Relaxed);
-            crate::toolbar::DETECT_REQ.store(false, Ordering::Relaxed);
+            crate::gui::toolbar::RESET_REQ.store(false, Ordering::Relaxed);
+            crate::gui::toolbar::NEW_WING_REQ.store(false, Ordering::Relaxed);
+            crate::gui::toolbar::DETECT_REQ.store(false, Ordering::Relaxed);
             self.stroke = None;
             return;
         }
         // Tool, role and aerofoil come from the game-style side shelves.
-        let tool = [Tool::Wing, Tool::Role, Tool::Foil][crate::toolbar::TOOL.load(Ordering::Relaxed).min(2)];
+        let tool = [Tool::Wing, Tool::Role, Tool::Foil][crate::gui::toolbar::TOOL.load(Ordering::Relaxed).min(2)];
         if tool != self.tool {
             self.tool = tool;
             self.view_dirty = true;
         }
-        self.role_pick = crate::toolbar::ROLE.load(Ordering::Relaxed).min(4);
-        self.foil_pick = crate::toolbar::foil().min(AEROFOILS.len() - 1);
-        crate::toolbar::CAN_UNDO.store(!self.undo.is_empty(), Ordering::Relaxed);
-        crate::toolbar::CAN_REDO.store(!self.redo.is_empty(), Ordering::Relaxed);
-        for _ in 0..crate::toolbar::UNDO_REQ.swap(0, Ordering::Relaxed) {
+        self.role_pick = crate::gui::toolbar::ROLE.load(Ordering::Relaxed).min(4);
+        self.foil_pick = crate::gui::toolbar::foil().min(AEROFOILS.len() - 1);
+        crate::gui::toolbar::CAN_UNDO.store(!self.undo.is_empty(), Ordering::Relaxed);
+        crate::gui::toolbar::CAN_REDO.store(!self.redo.is_empty(), Ordering::Relaxed);
+        for _ in 0..crate::gui::toolbar::UNDO_REQ.swap(0, Ordering::Relaxed) {
             self.undo_designation();
         }
-        for _ in 0..crate::toolbar::REDO_REQ.swap(0, Ordering::Relaxed) {
+        for _ in 0..crate::gui::toolbar::REDO_REQ.swap(0, Ordering::Relaxed) {
             self.redo_designation();
         }
-        if crate::toolbar::RESET_REQ.swap(false, Ordering::Relaxed) {
+        if crate::gui::toolbar::RESET_REQ.swap(false, Ordering::Relaxed) {
             self.reset_designations();
         }
-        if crate::toolbar::RESET_ASKING.load(Ordering::Relaxed) {
-            let _ = crate::toolbar::take_click(); // clicks belong to the game's confirm screen
+        if crate::gui::toolbar::RESET_ASKING.load(Ordering::Relaxed) {
+            let _ = crate::gui::toolbar::take_click(); // clicks belong to the game's confirm screen
             return;
         }
         let Some(m) = self.model.clone() else {
-            let _ = crate::toolbar::take_click();
+            let _ = crate::gui::toolbar::take_click();
             return;
         };
         // The New wing toggle: on starts a separate wing, off goes back to the plain wing.
-        if crate::toolbar::NEW_WING_REQ.swap(false, Ordering::Relaxed) {
+        if crate::gui::toolbar::NEW_WING_REQ.swap(false, Ordering::Relaxed) {
             if self.target == 0 {
                 self.new_wing();
             } else {
@@ -454,16 +454,16 @@ impl Overlay {
                 self.view_dirty = true;
             }
         }
-        crate::toolbar::NEW_WING_ON.store(self.target != 0, Ordering::Relaxed);
-        if self.tool != Tool::Wing || crate::toolbar::WING_MODE.load(Ordering::Relaxed) != 2 {
+        crate::gui::toolbar::NEW_WING_ON.store(self.target != 0, Ordering::Relaxed);
+        if self.tool != Tool::Wing || crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) != 2 {
             self.merge_from = None;
         }
-        if crate::toolbar::DETECT_REQ.swap(false, Ordering::Relaxed) {
+        if crate::gui::toolbar::DETECT_REQ.swap(false, Ordering::Relaxed) {
             self.detect(&m);
         }
         self.stroke_step(ui, &m);
         self.hover_preview(ui, &m);
-        if let Some(at) = crate::toolbar::take_click() {
+        if let Some(at) = crate::gui::toolbar::take_click() {
             let io = ui.io();
             let clip = editor::WORLD_CLIP.lock().map(|c| c.is_some()).unwrap_or(false);
             self.stroke_start = self.des.clone();
@@ -475,7 +475,7 @@ impl Overlay {
                 self.tool
             ));
             match pick {
-                Some(face) => self.apply_tool(&m, face, crate::settings::WING_PICK_KEY.down(ui) && crate::toolbar::WING_MODE.load(Ordering::Relaxed) == 0),
+                Some(face) => self.apply_tool(&m, face, crate::settings::WING_PICK_KEY.down(ui) && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) == 0),
                 None => self.status = "no block under the cursor".into(),
             }
         }
@@ -604,7 +604,7 @@ impl Overlay {
         // Joint settings changed in the mechanisms plugin (or it was loaded or unloaded).
         if self.mech_polled.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(250)) {
             self.mech_polled = Some(std::time::Instant::now());
-            let g = crate::mechlink::gen();
+            let g = crate::game::mechlink::gen();
             if g != self.mech_gen {
                 self.mech_gen = g;
                 self.model_dirty = true;
@@ -627,7 +627,7 @@ impl Overlay {
                 let mut lib = lib.lock().unwrap_or_else(|p| p.into_inner());
                 let t = std::time::Instant::now();
                 // At the workbench joint settings the mechanisms plugin holds; as built without it.
-                let joints = crate::mechlink::joints(&comps, &ptrs);
+                let joints = crate::game::mechlink::joints(&comps, &ptrs);
                 let model = Model::build(comps, &mut lib, &des);
                 let model = match &joints {
                     Some(js) => model.posed(js, &mut lib),
@@ -666,8 +666,8 @@ impl Overlay {
 
     fn frame_camera(&mut self, m: &Model) {
         let g = &m.grid;
-        let lo = crate::body::aero_pos(g.min);
-        let hi = crate::body::aero_pos([g.min[0] + g.dims[0] as i32, g.min[1] + g.dims[1] as i32, g.min[2] + g.dims[2] as i32]);
+        let lo = crate::physics::body::aero_pos(g.min);
+        let hi = crate::physics::body::aero_pos([g.min[0] + g.dims[0] as i32, g.min[1] + g.dims[1] as i32, g.min[2] + g.dims[2] as i32]);
         let size = (hi - lo).len();
         self.cam.target = (lo + hi) * 0.5;
         self.cam.dist = size * 1.4;
@@ -1001,7 +1001,7 @@ impl Overlay {
             return;
         }
         // Slices are stored nose first; plot tail to nose so x increases to the right.
-        let slices: Vec<&crate::body::Xsec> = b.xs[b.front.saturating_sub(1)..(b.back + 2).min(b.xs.len())].iter().rev().collect();
+        let slices: Vec<&crate::physics::body::Xsec> = b.xs[b.front.saturating_sub(1)..(b.back + 2).min(b.xs.len())].iter().rev().collect();
         let xs: Vec<f64> = slices.iter().map(|s| s.x).collect();
         // Curvature and pressure scaled to the area curve's range, like FAR's overlay.
         let amax = b.max_area.max(1e-6);
@@ -1188,7 +1188,7 @@ impl Overlay {
                 self.view_dirty = true;
                 return;
             }
-            Tool::Wing => match crate::toolbar::WING_MODE.load(Ordering::Relaxed) {
+            Tool::Wing => match crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) {
                 // Fill body: every block of the clicked body, however thick (a flying wing).
                 // Starting on a block of the wing being marked unmarks the body's blocks of it instead.
                 1 => {
@@ -1258,7 +1258,7 @@ impl Overlay {
                     for pos in &owners {
                         self.des.foils.remove(pos);
                     }
-                    let default = if m.fin_comp[j].is_some() { self.des.default_fin.unwrap_or(crate::wing::FIN_DEFAULT) } else { self.des.default_foil };
+                    let default = if m.fin_comp[j].is_some() { self.des.default_fin.unwrap_or(crate::physics::wing::FIN_DEFAULT) } else { self.des.default_foil };
                     if self.foil_pick != default {
                         let at = if j == pi { comp.pos } else { owners[0] };
                         self.des.foils.insert(at, self.foil_pick);
@@ -1316,7 +1316,7 @@ impl Overlay {
             self.stroke = None;
             return;
         }
-        let Some(face) = crate::toolbar::pointer().and_then(|at| self.pick_world(at, ui.io().display_size, true)) else { return };
+        let Some(face) = crate::gui::toolbar::pointer().and_then(|at| self.pick_world(at, ui.io().display_size, true)) else { return };
         let Some(f) = self.faces.get(face).filter(|f| f.comp != last) else { return };
         let (comp, pos) = (f.comp, m.comps[f.comp as usize].pos);
         self.stroke = Some((add, comp));
@@ -1362,7 +1362,7 @@ impl Overlay {
         let out = match self.tool {
             Tool::Inspect => Vec::new(),
             Tool::Wing if pick => wing(),
-            Tool::Wing => match crate::toolbar::WING_MODE.load(Ordering::Relaxed) {
+            Tool::Wing => match crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) {
                 1 => body(),
                 2 => wing(),
                 _ if !self.selected => Vec::new(),
@@ -1378,9 +1378,9 @@ impl Overlay {
     /// Hover preview: the faces a press here would change, lit up over the vehicle.
     fn hover_preview(&mut self, ui: &Ui, m: &Arc<Model>) {
         let io = ui.io();
-        let pick = crate::settings::WING_PICK_KEY.down(ui) && self.tool == Tool::Wing && crate::toolbar::WING_MODE.load(Ordering::Relaxed) == 0;
-        let face = if io.want_capture_mouse { None } else { crate::toolbar::pointer().and_then(|at| self.pick_world(at, io.display_size, false)) };
-        let key = face.map(|f| (f, self.tool, crate::toolbar::WING_MODE.load(Ordering::Relaxed), pick, Arc::as_ptr(m) as usize, self.des.wings.len()));
+        let pick = crate::settings::WING_PICK_KEY.down(ui) && self.tool == Tool::Wing && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) == 0;
+        let face = if io.want_capture_mouse { None } else { crate::gui::toolbar::pointer().and_then(|at| self.pick_world(at, io.display_size, false)) };
+        let key = face.map(|f| (f, self.tool, crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed), pick, Arc::as_ptr(m) as usize, self.des.wings.len()));
         if key != self.hover_key {
             self.hover_key = key;
             let blocks = face.map(|f| self.affected(m, f, pick)).unwrap_or_default();
@@ -1394,9 +1394,9 @@ impl Overlay {
         let pr = view::Projection::from_clip(clip, io.display_size[0] as usize, io.display_size[1] as usize);
         let dl = ui.get_background_draw_list();
         // Marking shows in the colour of the wing the blocks will join, unmarking dark.
-        let marking = self.tool == Tool::Wing && !pick && crate::toolbar::WING_MODE.load(Ordering::Relaxed) != 2;
+        let marking = self.tool == Tool::Wing && !pick && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) != 2;
         let wing = wing_color(self.target, 0).map(|v| v as f32 / 255.0);
-        let unmark = marking && crate::toolbar::WING_MODE.load(Ordering::Relaxed) < 2 && face.and_then(|f| self.faces.get(f)).is_some_and(|f| self.in_target(&m.comps[f.comp as usize].pos));
+        let unmark = marking && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) < 2 && face.and_then(|f| self.faces.get(f)).is_some_and(|f| self.in_target(&m.comps[f.comp as usize].pos));
         let tint = match (marking, unmark) {
             (true, false) => [wing[0], wing[1], wing[2], 0.6],
             (true, true) => [0.0, 0.0, 0.0, 0.5],
@@ -1463,7 +1463,7 @@ impl Overlay {
     /// Propellers and rotors: what the player sets on the left (one group per part, keyed by its
     /// colour), what each gives at its best pitch on the right.
     fn tab_props(&mut self, ui: &Ui, m: &Arc<Model>) {
-        if !self.des.sw.props.unwrap_or_else(|| crate::flight::setting(crate::flight::S_PROPS).load(Ordering::Relaxed)) {
+        if !self.des.sw.props.unwrap_or_else(|| crate::game::flight::setting(crate::game::flight::S_PROPS).load(Ordering::Relaxed)) {
             ui.text_colored(WARN, "This vehicle uses stock propeller/rotor physics (see Settings), so these figures do not apply.");
         }
         let n = m.props.len();
@@ -1558,7 +1558,7 @@ impl Overlay {
                 }
                 let need = p - setting;
                 let out = !(-1.0..=1.0).contains(&need);
-                let vals = [format!("{need:.2}"), format!("{:.1}°", (crate::model::BLADE_PITCH_RAD * p).to_degrees()), format!("{:.1} kN", thrust / 1000.0), format!("{:.0} kW", power / 1000.0)];
+                let vals = [format!("{need:.2}"), format!("{:.1}°", (crate::physics::model::BLADE_PITCH_RAD * p).to_degrees()), format!("{:.1} kN", thrust / 1000.0), format!("{:.0} kW", power / 1000.0)];
                 for (i, v) in vals.iter().enumerate() {
                     ui.table_set_column_index(1 + i);
                     right(ui, v, if i > 0 { None } else if out { Some(WARN) } else { Some(CL_COLOR) });
@@ -1594,21 +1594,21 @@ impl Overlay {
     /// Settings for all vehicles (kept in aero.xml), and the workbench vehicle's own (stored on its
     /// parts like the marks). A setting that needs another sits under it, and greys out with it.
     fn tab_settings(&mut self, ui: &Ui) {
-        use crate::flight::{ENABLED, GROUND, PROPS, VRS};
+        use crate::game::flight::{ENABLED, GROUND, PROPS, VRS};
         const FLY_TIP: &str = "Replace stock aerodynamics with the custom flight model (wings, aerofoils, fuselage lift/drag, and propellers/rotors). Water physics are unchanged.";
         const PROPS_TIP: &str = "Simulate propellers and rotors with blade-element theory, including blade pitch, stall, engine load, and propwash over wings and tails.";
         const VRS_TIP: &str = "Simulate vortex ring state when a rotor descends into its own downwash, causing lift loss that worsens with collective. Recover by moving forward or sideways.";
         const ADDON_TIP: &str = "Apply the custom flight model to addon and mission (NPC) vehicles. When off, NPC vehicles use stock aerodynamics unless they have wing marks or a per-vehicle override.";
         const GROUND_TIP: &str = "Reduce induced drag when wings are within roughly one wingspan of the ground or water.";
         const BLUR_TIP: &str = "Draw motion blur on fast-spinning propeller and rotor blades.";
-        let hooked = crate::flight::HOOKED.load(Ordering::Relaxed);
-        let props_hooked = crate::flight::PROPS_HOOKED.load(Ordering::Relaxed);
+        let hooked = crate::game::flight::HOOKED.load(Ordering::Relaxed);
+        let props_hooked = crate::game::flight::PROPS_HOOKED.load(Ordering::Relaxed);
         let vehicle = self.snapshot.is_some() && editor::editor_active();
         // In multiplayer only the host's plugin moves the vehicles: a client's boxes change nothing.
-        let host = !crate::flight::net_client();
+        let host = !crate::game::flight::net_client();
         let on = |f: &AtomicBool| f.load(Ordering::Relaxed);
         // On a multiplayer client the rows show the host's settings (they arrive with its vehicles).
-        use crate::flight::{setting, S_ADDONS, S_FLY, S_GROUND, S_JET, S_PROPS, S_VRS};
+        use crate::game::flight::{setting, S_ADDONS, S_FLY, S_GROUND, S_JET, S_PROPS, S_VRS};
         // What is in force for all vehicles, and for this one: a setting under one that is off does nothing.
         let fly = (hooked && on(setting(S_FLY)), hooked && self.des.sw.fly.unwrap_or(on(setting(S_FLY))));
         let props = (props_hooked && fly.0 && on(setting(S_PROPS)), props_hooked && fly.1 && self.des.sw.props.unwrap_or(on(setting(S_PROPS))));
@@ -1627,13 +1627,13 @@ impl Overlay {
             saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
             saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
             const G_TIP: &str = "Simulate G-force vision effects, blackout, and damage on seated players.";
-            saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(crate::flight::S_GFORCE), (fly.0 && host, false), None);
+            saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(crate::game::flight::S_GFORCE), (fly.0 && host, false), None);
         }
         ui.dummy([0.0, 6.0]);
         heading(ui, "Display");
         if let Some(_t) = table(ui, "##display", &SETTING_COLS) {
-            saved |= setting_row(ui, 0, "Rotor blur", BLUR_TIP, &crate::blur::ENABLED, (true, false), None);
-            saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::hooks::JET_SMOKE, (true, false), None);
+            saved |= setting_row(ui, 0, "Rotor blur", BLUR_TIP, &crate::rotor::blur::ENABLED, (true, false), None);
+            saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::game::hooks::JET_SMOKE, (true, false), None);
             saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails and wing condensation in humid air during high-G pulls or transonic flight.", &crate::fx::ENABLED, (true, false), None);
             saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
         }
@@ -1738,7 +1738,7 @@ fn wing_blocks(m: &Model, f: &Face) -> Vec<[i32; 3]> {
 
 /// One vehicle's block in the F9 flight data: label / value pairs in two columns, then its
 /// propellers and rotors.
-fn flight_vehicle(ui: &Ui, n: usize, v: &crate::flight::VehicleDebug) {
+fn flight_vehicle(ui: &Ui, n: usize, v: &crate::game::flight::VehicleDebug) {
     type Cell = (&'static str, String, Option<[f32; 4]>);
     let rows = |id: &str, rows: &[[Cell; 2]]| {
         let cols = [("", 1.0), ("", 1.0), ("", 1.15), ("", 0.85)];
@@ -1755,7 +1755,7 @@ fn flight_vehicle(ui: &Ui, n: usize, v: &crate::flight::VehicleDebug) {
     };
     // kN, and the weight of that many kg.
     let kn = |f: f64| format!("{:.1} kN", f / 1000.0);
-    let sea = f64::from_bits(crate::model::SEA_LEVEL_RHO.load(Ordering::Relaxed)).max(1e-6);
+    let sea = f64::from_bits(crate::physics::model::SEA_LEVEL_RHO.load(Ordering::Relaxed)).max(1e-6);
     heading(ui, "Air");
     rows(
         "##air",
@@ -1929,7 +1929,7 @@ impl Overlay {
     fn frame(&mut self, ui: &Ui) {
         let _fault = crate::fault::enter(crate::fault::stage::OVERLAY_RENDER);
         crate::paint::new_frame();
-        crate::toolbar::upload_icons();
+        crate::gui::toolbar::upload_icons();
         // imgui-rs builds the draw-list slice from a null pointer when a frame draws nothing,
         // which panics under debug assertions (and is UB anyway): always emit one invisible quad.
         ui.get_foreground_draw_list().add_rect([-4.0, -4.0], [-3.0, -3.0], [0.0, 0.0, 0.0, 0.01]).filled(true).build();
@@ -1939,14 +1939,14 @@ impl Overlay {
         if crate::settings::FLIGHT_DATA_KEY.pressed(ui) {
             self.flight_data = !self.flight_data;
         }
-        crate::flight::DEBUG_WANTED.store(self.flight_data, Ordering::Relaxed);
+        crate::game::flight::DEBUG_WANTED.store(self.flight_data, Ordering::Relaxed);
         if crate::settings::VEHICLES_KEY.pressed(ui) {
             self.vehicles = !self.vehicles;
         }
         if self.vehicles {
             self.draw_vehicle_list(ui);
         }
-        crate::watch::FREE_CURSOR.store(self.vehicles, Ordering::Relaxed);
+        crate::game::watch::FREE_CURSOR.store(self.vehicles, Ordering::Relaxed);
         // A couple of frames more without mouse input after closing: the game's last cursor
         // position is stale and the first move would jerk the view.
         self.mouse_hold = if self.vehicles { 2 } else { self.mouse_hold.saturating_sub(1) };
@@ -2061,11 +2061,11 @@ const FOIL_COLORS: [[u8; 3]; 9] =
 /// FAR-style lift (green, cyan on the fuselage) and drag (red) arrows, one per surface, totals at the CoM.
 fn draw_force_arrows(ui: &Ui) {
     // Camera and alpha as the game drew this frame (taken around its draw, not now).
-    let frame = crate::flight::frame_snap();
-    let Some(vp) = frame.map(|f| f.vp).or_else(crate::flight::main_viewproj) else {
+    let frame = crate::game::flight::frame_snap();
+    let Some(vp) = frame.map(|f| f.vp).or_else(crate::game::flight::main_viewproj) else {
         return;
     };
-    let data = crate::flight::DEBUG.lock().map(|d| d.clone()).unwrap_or_default();
+    let data = crate::game::flight::DEBUG.lock().map(|d| d.clone()).unwrap_or_default();
     publish_track(&data);
     let size = ui.io().display_size;
     let dl = ui.get_background_draw_list();
@@ -2162,7 +2162,7 @@ fn draw_force_arrows(ui: &Ui) {
                 dl.add_text(at, [1.0, 0.85, 0.6, 1.0], &text);
             }
             if let Some((axis, [radius, v0, vi, circ])) = p.wash {
-                draw_propwash(&dl, ui.time(), &vp, size, crate::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
+                draw_propwash(&dl, ui.time(), &vp, size, crate::physics::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
             }
         }
         let lift = v.arrows.iter().fold(V3::ZERO, |s, a| s + a.lift);
@@ -2174,7 +2174,7 @@ fn draw_force_arrows(ui: &Ui) {
 
 /// A propeller's slipstream (`Slipstream::wash_lines`) through the main camera, on the arrows'
 /// draw list (imgui allows one borrow of the background list at a time: a second panics).
-fn draw_propwash(dl: &imgui::DrawListMut, time: f64, vp: &[f64; 16], size: [f32; 2], sl: crate::model::Slipstream, circ: f64) {
+fn draw_propwash(dl: &imgui::DrawListMut, time: f64, vp: &[f64; 16], size: [f32; 2], sl: crate::physics::model::Slipstream, circ: f64) {
     let (mut drawn, mut total) = (0u32, 0u32);
     for (a, b, alpha, thick) in sl.wash_lines(circ, time) {
         total += 1;
@@ -2211,23 +2211,23 @@ fn note_render_motion(at: V3, off: f64) {
 
 /// The exact matrix the game drew this body with in the frame `f`: its interpolation between the two
 /// builds ending at `f.ts`, by `f.alpha`.
-fn smoothed_matrix(body: usize, f: Option<crate::flight::FrameSnap>) -> Option<[f64; 16]> {
+fn smoothed_matrix(body: usize, f: Option<crate::game::flight::FrameSnap>) -> Option<[f64; 16]> {
     // Exact: the matrix the game drew this body with (draw capture), when it was matched.
-    if let Some(m) = crate::drawcap::drawn(body) {
+    if let Some(m) = crate::game::drawcap::drawn(body) {
         diag(|d| d.cases[3] += 1);
         return Some(m);
     }
     let Some(f) = f else {
-        return crate::flight::body_render_matrix(body);
+        return crate::game::flight::body_render_matrix(body);
     };
-    let h = crate::flight::BUILT_HISTORY.lock().ok()?.get(&body).cloned().unwrap_or_default();
+    let h = crate::game::flight::BUILT_HISTORY.lock().ok()?.get(&body).cloned().unwrap_or_default();
     let (prev, cur, case) = match h.iter().position(|(t, _)| *t == f.ts) {
         Some(i) => (h[i.saturating_sub(1)].1, h[i].1, 0),
         // The game built again after our last record (update thread hasn't reached our hook yet):
         // that build's pose is already in body+0x308.
-        None if h.last().is_some_and(|(t, _)| *t < f.ts) => (h.last()?.1, crate::flight::body_built_matrix(body)?, 1),
+        None if h.last().is_some_and(|(t, _)| *t < f.ts) => (h.last()?.1, crate::game::flight::body_built_matrix(body)?, 1),
         None => {
-            let m = h.first().map(|x| x.1).or_else(|| crate::flight::body_built_matrix(body))?;
+            let m = h.first().map(|x| x.1).or_else(|| crate::game::flight::body_built_matrix(body))?;
             (m, m, 2)
         }
     };
@@ -2269,7 +2269,7 @@ fn interp(prev: &[f64; 16], cur: &[f64; 16], alpha: f32) -> [f64; 16] {
     let rel = |m: &[f64; 16]| -> [f32; 16] { std::array::from_fn(|k| (if (12..15).contains(&k) { m[k] - t[k - 12] } else { m[k] }) as f32) };
     let (p, c) = (rel(prev), rel(cur));
     let mut out = [0f32; 16];
-    match crate::flight::MATRIX_INTERP.get() {
+    match crate::game::flight::MATRIX_INTERP.get() {
         Some(f) => unsafe { f(p.as_ptr(), c.as_ptr(), alpha, out.as_mut_ptr()) },
         None => out = std::array::from_fn(|k| p[k] + (c[k] - p[k]) * alpha),
     }
@@ -2277,13 +2277,13 @@ fn interp(prev: &[f64; 16], cur: &[f64; 16], alpha: f32) -> [f64; 16] {
 }
 
 /// Bodies the next frame's draw capture should look for, with their recorded poses [build n-1, build n].
-fn publish_track(data: &[crate::flight::VehicleDebug]) {
+fn publish_track(data: &[crate::game::flight::VehicleDebug]) {
     let mut track: Vec<usize> = Vec::new();
     for a in data.iter().flat_map(|v| v.arrows.iter()) {
         if !track.contains(&a.body) {
             track.push(a.body);
         }
     }
-    *crate::drawcap::TRACK.lock().unwrap_or_else(|p| p.into_inner()) = track;
+    *crate::game::drawcap::TRACK.lock().unwrap_or_else(|p| p.into_inner()) = track;
 }
 

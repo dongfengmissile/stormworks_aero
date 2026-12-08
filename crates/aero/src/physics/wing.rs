@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 
-use crate::body::aero_pos;
+use crate::physics::body::aero_pos;
 use crate::math::{v3, V3};
 use crate::voxel::{Grid, DIRS, EMPTY, INTERIOR, VOXEL_M};
 
