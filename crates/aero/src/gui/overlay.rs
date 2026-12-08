@@ -1486,24 +1486,6 @@ impl Overlay {
                 ui.dummy([0.0, if k == 0 { 2.0 } else { 10.0 }]);
                 swatch(ui, color(k), &c.def);
                 rule(ui);
-                field(ui, "Shape");
-                let auto = if u.def.airscrew { "Auto prop" } else { "Auto rotor" };
-                let mut pick = match self.des.shapes.get(&c.pos) {
-                    None => 0,
-                    Some(true) => 1,
-                    Some(false) => 2,
-                };
-                if ui.combo_simple_string(format!("##shape{k}"), &mut pick, &[auto, "Propeller", "Rotor"]) {
-                    match pick {
-                        1 => self.des.shapes.insert(c.pos, true),
-                        2 => self.des.shapes.insert(c.pos, false),
-                        _ => self.des.shapes.remove(&c.pos),
-                    };
-                    self.designations_changed();
-                }
-                if ui.is_item_hovered() {
-                    hover_tip(ui, "Blade profile. Propeller uses cambered, twisted rigid blades for aircraft. Rotor uses symmetric, flapping blades for helicopters. Auto selects Propeller for parts with a single pitch input or \"propeller\" in the name. Saved on the part.");
-                }
                 field(ui, "Shaft speed");
                 ui.input_float(format!("##rps{k}"), &mut self.prop_rps[k]).display_format("%.1f RPS").build();
                 let rps = self.prop_rps[k] as f64;
@@ -1523,6 +1505,10 @@ impl Overlay {
                     ));
                 }
                 kv(ui, "Blades", &format!("{blades} x {:.2} m", geom.radius));
+                kv(ui, "Chord", &format!("{:.2} m", geom.chord));
+                if ui.is_item_hovered() {
+                    hover_tip(ui, "Blade width, leading to trailing edge, the same along the blade. Set by blade length and the part's Blade Width setting.");
+                }
                 if u.def.rotor() {
                     let t = self.des.tilts.get(&c.pos).copied().unwrap_or(0.0);
                     kv(ui, "Mast tilt", &if t == 0.0 { "none".into() } else { format!("{:.0} deg {}", t.abs(), if t > 0.0 { "forward" } else { "back" }) });

@@ -682,9 +682,9 @@ unsafe fn pitched(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) 
         [m[4] / n, m[5] / n, m[6] / n]
     };
     let f = |o: usize| f32::from_bits(read_u32_at(c + o)) as f64;
-    // The part's blade shape (`marks` `sh:`), else its definition's.
+    // The part's blade shape, from its definition.
     let def = read_usize_at(c + 0x58);
-    let airscrew = crate::marks::get(c).and_then(|m| m.airscrew).or_else(|| prop_info(def).map(|i| i.airscrew)).unwrap_or(false);
+    let airscrew = prop_info(def).is_some_and(|i| i.airscrew);
     let p = Pitch { collective: read_u32_at(c + OFF_PROP_PITCH) as i32 as f64 + f(OFF_PROP_COLLECTIVE), cyclic: f(OFF_PROP_CYCLIC).hypot(f(OFF_PROP_CYCLIC + 4)), airscrew, back: crate::game::flight::prop_shaft_speed(c) < 0.0 };
     let p = if p.collective.is_finite() && p.cyclic.is_finite() { p } else { Pitch { collective: 0.0, cyclic: 0.0, airscrew: false, back: false } };
     PITCH.with(|x| x.set((read_usize_at(c + 0x58), row1(ma), row1(mb), p)));

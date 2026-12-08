@@ -58,7 +58,7 @@ unsafe fn keeps(comp: usize, m: Option<&crate::marks::Mark>) -> Option<bool> {
     if flags & DEF_FLAG_COAXIAL == 0 {
         return None;
     }
-    let rotor = m.and_then(|m| m.airscrew).map_or(flags & 4 == 0, |a| !a);
+    let rotor = flags & 4 == 0;
     Some(!rotor || keeps_top(m.and_then(|m| m.hub)))
 }
 

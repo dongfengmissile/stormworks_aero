@@ -516,8 +516,8 @@ unsafe fn add_prop_rows(comp: usize, ctx: usize, panel: usize) {
         let (lo, hi) = crate::marks::MAST_TILT_RANGE;
         TILT.add(comp, ctx, panel, "Mast Tilt", "%.0f deg", mark.mast_tilt.unwrap_or(0.0).round(), (lo, hi, 1.0));
     }
-    // Parts flown as rotors (flapping blades): the shape choice, else rotors with cyclic.
-    if mark.airscrew.map_or(read_u32_at(def + crate::offsets::OFF_DEF_PROP_FLAGS) & 4 == 0, |a| !a) {
+    // Parts flown as rotors (flapping blades): rotors with cyclic.
+    if read_u32_at(def + crate::offsets::OFF_DEF_PROP_FLAGS) & 4 == 0 {
         use crate::physics::prop::Hub;
         // The coaxial heads only on parts with a top power connection to stack on.
         let stacks = top_connection(def);
@@ -545,7 +545,7 @@ unsafe fn teetering(comp: usize) -> bool {
     }
     let flags = read_u32_at(def + crate::offsets::OFF_DEF_PROP_FLAGS);
     let mark = crate::marks::get(comp).unwrap_or_default();
-    flags & 2 == 0 && mark.airscrew.map_or(flags & 4 == 0, |a| !a) && crate::physics::prop::Hub::of(mark.hub) == crate::physics::prop::Hub::Teetering
+    flags & 2 == 0 && flags & 4 == 0 && crate::physics::prop::Hub::of(mark.hub) == crate::physics::prop::Hub::Teetering
 }
 
 /// A coaxial rotor part with a top power connection (`rotor_coaxial_*` but the `_end` parts):

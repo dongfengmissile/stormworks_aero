@@ -23,8 +23,6 @@ pub struct Mark {
     pub sw: Switches,
     /// Propeller/rotor blade width, x the part's own (`BLADE_WIDTH_RANGE`).
     pub blade_width: Option<f32>,
-    /// Blade shape chosen for a propeller/rotor: true propeller, false rotor (None: auto).
-    pub airscrew: Option<bool>,
     /// Rotor mast tilt, degrees (`MAST_TILT_RANGE`): + leans the shaft toward the part's +z, the
     /// way forward cyclic tilts the disc.
     pub mast_tilt: Option<f32>,
@@ -80,7 +78,6 @@ impl Mark {
         let mut sw = self.sw;
         t.extend(sw.tokens().into_iter().filter_map(|(k, v)| v.map(|b| format!("{k}:{}", if b { "on" } else { "off" }))));
         t.extend(self.blade_width.map(|w| format!("bw:{w:.2}")));
-        t.extend(self.airscrew.map(|a| format!("sh:{}", if a { "prop" } else { "rotor" })));
         t.extend(self.mast_tilt.map(|d| format!("mt:{}", (d * 10.0).round() / 10.0)));
         t.extend(self.hub.map(|h| format!("hub:{}", h.token())));
         t.extend(self.blade_stiffness.map(|b| format!("bs:{b:.2}")));
@@ -105,8 +102,8 @@ impl Mark {
                 Some(("f", v)) => m.foil = aerofoil_index(v),
                 Some(("fd", v)) => m.default_foil = aerofoil_index(v),
                 Some(("ff", v)) => m.default_fin = aerofoil_index(v),
-                Some(("sh", "prop")) => m.airscrew = Some(true),
-                Some(("sh", "rotor")) => m.airscrew = Some(false),
+                // The blade shape choice (propeller/rotor), dropped 2026-12: the part's own is used.
+                Some(("sh", "prop" | "rotor")) => {}
                 Some(("mt", v)) => m.mast_tilt = v.parse::<f32>().ok().filter(|d| d.is_finite() && *d != 0.0).map(|d| d.clamp(MAST_TILT_RANGE.0, MAST_TILT_RANGE.1)),
                 Some(("hub", v)) if Hub::parse(v).is_some() => m.hub = Hub::parse(v),
                 Some(("bs", v)) => m.blade_stiffness = v.parse::<f32>().ok().filter(|b| b.is_finite()).map(|b| b.clamp(BLADE_STIFFNESS_RANGE.0, BLADE_STIFFNESS_RANGE.1)),
@@ -153,7 +150,6 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
             default_fin: if first { des.default_fin } else { None },
             sw: if first { des.sw } else { Switches::default() },
             blade_width: des.widths.get(&c.pos).map(|&w| w as f32),
-            airscrew: des.shapes.get(&c.pos).copied(),
             mast_tilt: des.tilts.get(&c.pos).map(|&d| d as f32),
             hub: des.hubs.get(&c.pos).copied(),
             blade_stiffness: des.stiffness.get(&c.pos).map(|&b| b as f32),
@@ -186,9 +182,6 @@ pub fn to_designations(comps: &[Comp], marks: &[Mark]) -> Option<Designations> {
         }
         if let Some(w) = m.blade_width {
             d.widths.insert(c.pos, w as f64);
-        }
-        if let Some(a) = m.airscrew {
-            d.shapes.insert(c.pos, a);
         }
         if let Some(t) = m.mast_tilt {
             d.tilts.insert(c.pos, t as f64);
@@ -285,7 +278,8 @@ mod tests {
 
     #[test]
     fn blade_width_round_trips_and_clamps() {
-        let m = Mark { blade_width: Some(1.5), airscrew: Some(false), ..Default::default() };
+        let m = Mark { blade_width: Some(1.5), ..Default::default() };
+        assert_eq!(Mark::decode("bw:1.5 sh:rotor"), m);
         assert_eq!(Mark::decode(&m.encode()), m);
         assert_eq!(Mark::decode("bw:9").blade_width, Some(BLADE_WIDTH_RANGE.1));
         assert_eq!(Mark::decode("bw:nan").blade_width, None);

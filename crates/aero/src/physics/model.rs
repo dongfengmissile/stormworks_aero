@@ -76,8 +76,6 @@ pub struct Designations {
     pub sw: Switches,
     /// Propeller/rotor blade width by component position, x the part's own.
     pub widths: HashMap<[i32; 3], f64>,
-    /// Propeller/rotor blade shape chosen by position: true propeller, false rotor (else auto).
-    pub shapes: HashMap<[i32; 3], bool>,
     /// Rotor mast tilt by position, degrees: + leans the shaft toward the part's +z
     /// (`bladepose::mast_lean`).
     pub tilts: HashMap<[i32; 3], f64>,
@@ -1292,7 +1290,7 @@ impl Model {
                     ez: grid_to_aero(dir(lean(v3(0.0, 0.0, 1.0)))),
                     spin: if det < 0.0 { -1.0 } else { 1.0 },
                     width: des.widths.get(&c.pos).map_or(1.0, |&w| w.clamp(0.25, 2.0)),
-                    airscrew: des.shapes.get(&c.pos).copied().unwrap_or(def.airscrew),
+                    airscrew: def.airscrew,
                     hub_type: des.hubs.get(&c.pos).copied(),
                     stiffness: des.stiffness.get(&c.pos).map_or(1.0, |&s| s.clamp(crate::marks::BLADE_STIFFNESS_RANGE.0 as f64, crate::marks::BLADE_STIFFNESS_RANGE.1 as f64)),
                     lag_damping: des.lag_damping.get(&c.pos).map_or(1.0, |&d| d.clamp(crate::marks::LAG_DAMPING_RANGE.0 as f64, crate::marks::LAG_DAMPING_RANGE.1 as f64)),

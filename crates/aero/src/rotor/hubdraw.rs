@@ -474,7 +474,7 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
     }
     let marks = crate::marks::get(c);
     let info = crate::rotor::blur::prop_info(variant).ok_or(Quiet)?;
-    if info.heavy || marks.as_ref().and_then(|m| m.airscrew).unwrap_or(info.airscrew) {
+    if info.heavy || info.airscrew {
         return Err(Quiet);
     }
     if !loader_ok() {
