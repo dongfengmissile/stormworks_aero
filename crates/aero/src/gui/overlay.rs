@@ -158,6 +158,11 @@ pub(crate) struct Overlay {
     stroke_start: Designations,
     /// Id render of the vehicle through the workbench camera (`pick_world`).
     pick: Option<PickCache>,
+    /// The id render in progress on a worker thread (`pick_world`): its key, and the result.
+    pick_job: Option<((usize, [u64; 16], usize, usize), Arc<Mutex<Option<PickCache>>>)>,
+    /// `model::part_kind` per definition of the workbench parts, filled while the snapshot
+    /// arrives, so edits need no library lock (a model build holds it for tens of ms).
+    kinds: std::collections::HashMap<String, (bool, bool)>,
     /// The camera last seen, and since when it has not moved.
     pick_clip: Option<([f64; 16], std::time::Instant)>,
     /// Hover preview: what it was worked out for, and the faces to light up.
@@ -253,6 +258,8 @@ impl Overlay {
             stroke_start: Designations::default(),
             pick: None,
             pick_clip: None,
+            pick_job: None,
+            kinds: std::collections::HashMap::new(),
             hover_key: None,
             hover_faces: Vec::new(),
             role_pick: 1,
@@ -509,6 +516,7 @@ impl Overlay {
 
     /// Publish the workbench paint (voxel colours per body) when the model or colouring changed.
     fn publish_paint(&mut self) {
+        let _slow = SlowLog("paint publish", std::time::Instant::now());
         let Some(m) = self.model.clone() else { return };
         let key = (Arc::as_ptr(&m) as usize, self.tool.colours(), self.des.wings.len() + self.des.splits.len(), self.target, self.selected, self.sel_pos);
         if self.paint_key == Some(key) {
@@ -578,8 +586,14 @@ impl Overlay {
         // An old vehicle's role-only sub-grids: their blocks marked, so the Wing tool reaches them
         // (stored on the parts with the next edit).
         if let Ok(mut lib) = self.lib.lock() {
-            d.wings.extend(crate::physics::model::bare_role_blocks(&snap.comps, &d, &mut lib));
+            for c in &snap.comps {
+                if !self.kinds.contains_key(&c.def) {
+                    self.kinds.insert(c.def.clone(), crate::physics::model::part_kind(&mut lib, &c.def));
+                }
+            }
         }
+        let kinds = &self.kinds;
+        d.wings.extend(crate::physics::model::bare_role_blocks(&snap.comps, &d, &mut |k| kinds.get(k).copied().unwrap_or_default()));
         if d != self.des {
             self.des = d;
             self.model_dirty = true;
@@ -594,8 +608,9 @@ impl Overlay {
     }
 
     fn designations_changed(&mut self) {
-        if let (Some(snap), Ok(mut lib)) = (&self.snapshot, self.lib.lock()) {
-            crate::physics::model::drop_bare_roles(&snap.comps, &mut self.des, &mut lib);
+        if let Some(snap) = &self.snapshot {
+            let kinds = &self.kinds;
+            crate::physics::model::drop_bare_roles(&snap.comps, &mut self.des, &mut |k| kinds.get(k).copied().unwrap_or_default());
         }
         self.model_dirty = true;
         self.store_marks();
@@ -1083,13 +1098,43 @@ impl Overlay {
         }
         let settled = self.pick_clip.is_some_and(|c| c.1.elapsed().as_millis() >= 200);
         if self.pick.as_ref().is_none_or(|p| p.key != key) {
-            if !now && !settled {
+            // A click or drag (the camera moving, the model rebuilt per block): only the face under
+            // the point, not a whole id render per frame (that one made drag painting while
+            // turning the view crawl). The hover preview keeps the render, for `visible`.
+            if now {
+                let (dw, dh) = (display[0].max(1.0) as f64, display[1].max(1.0) as f64);
+                let pr = view::Projection::from_clip(clip, dw as usize, dh as usize);
+                return view::pick_point(&self.faces, &pr, (at[0] as f64 + 1.0) * 0.5 * dw, (at[1] as f64 + 1.0) * 0.5 * dh);
+            }
+            if !settled {
                 return None;
             }
-            let img = view::render_with(&self.faces, &|_| [0, 0, 0], &view::Projection::from_clip(clip, w, h), w, h, [0; 4]);
-            let mut visible = vec![false; self.faces.len()];
-            img.id.iter().filter(|&&id| id != 0).for_each(|&id| visible[id as usize - 1] = true);
-            self.pick = Some(PickCache { key, id: img.id, visible });
+            // The hover preview's render (50-100 ms in game) runs on a worker, one at a time;
+            // the hover shows once it is done.
+            match &self.pick_job {
+                Some((k, out)) => {
+                    let Some(done) = out.lock().ok().and_then(|mut o| o.take()) else { return None };
+                    let fits = *k == key;
+                    self.pick = Some(done);
+                    self.pick_job = None;
+                    if !fits {
+                        return None;
+                    }
+                }
+                None => {
+                    let (faces, out) = (self.faces.clone(), Arc::new(Mutex::new(None)));
+                    self.pick_job = Some((key, out.clone()));
+                    std::thread::spawn(move || {
+                        let img = view::render_with(&faces, &|_| [0, 0, 0], &view::Projection::from_clip(clip, w, h), w, h, [0; 4]);
+                        let mut visible = vec![false; faces.len()];
+                        img.id.iter().filter(|&&id| id != 0).for_each(|&id| visible[id as usize - 1] = true);
+                        if let Ok(mut o) = out.lock() {
+                            *o = Some(PickCache { key, id: img.id, visible });
+                        }
+                    });
+                    return None;
+                }
+            }
         }
         let (fx, fy) = ((at[0] + 1.0) * 0.5 * w as f32, (at[1] + 1.0) * 0.5 * h as f32);
         if !(0.0..w as f32).contains(&fx) || !(0.0..h as f32).contains(&fy) {
@@ -1316,7 +1361,7 @@ impl Overlay {
                 let role = Role::ALL[self.role_pick.min(4)];
                 // One entry per body (or per vanilla control surface): drop older ones first.
                 let body = comp.body;
-                let is_cs = self.lib.lock().map(|mut l| l.get(&comp.def).is_some_and(|d| d.is_control_surface())).unwrap_or(false);
+                let is_cs = self.kinds.get(&comp.def).is_some_and(|k| k.0);
                 if is_cs {
                     self.des.roles.remove(&comp.pos);
                 } else {
@@ -1330,8 +1375,9 @@ impl Overlay {
                     // A sub-grid with no wing blocks yet: all of it becomes the surface (marked,
                     // so the Wing tool can trim it).
                     if !is_cs {
-                        if let (Some(snap), Ok(mut lib)) = (&self.snapshot, self.lib.lock()) {
-                            self.des.wings.extend(crate::physics::model::bare_role_blocks(&snap.comps, &self.des, &mut lib));
+                        if let Some(snap) = &self.snapshot {
+                            let kinds = &self.kinds;
+                            self.des.wings.extend(crate::physics::model::bare_role_blocks(&snap.comps, &self.des, &mut |k| kinds.get(k).copied().unwrap_or_default()));
                         }
                     }
                 }
@@ -1363,6 +1409,8 @@ impl Overlay {
     /// the press started (marking or unmarking). The whole drag is one undo step.
     fn stroke_step(&mut self, ui: &Ui, m: &Arc<Model>) {
         let Some((add, last)) = self.stroke else { return };
+        let t0 = std::time::Instant::now();
+        let _slow = SlowLog("drag paint step", t0);
         if !ui.io().mouse_down[0] || ui.io().want_capture_mouse || self.tool != Tool::Wing {
             self.stroke = None;
             return;
@@ -1459,7 +1507,7 @@ impl Overlay {
                 _ => vec![comp.pos],
             },
             Tool::Foil => wing(),
-            Tool::Role if self.lib.lock().map(|mut l| l.get(&comp.def).is_some_and(|d| d.is_control_surface())).unwrap_or(false) => vec![comp.pos],
+            Tool::Role if self.kinds.get(&comp.def).is_some_and(|k| k.0) => vec![comp.pos],
             Tool::Role => body(),
         };
         out.into_iter().collect()
@@ -1467,6 +1515,7 @@ impl Overlay {
 
     /// Hover preview: the faces a press here would change, lit up over the vehicle.
     fn hover_preview(&mut self, ui: &Ui, m: &Arc<Model>) {
+        let _slow = SlowLog("hover preview", std::time::Instant::now());
         let io = ui.io();
         let mode = crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed);
         let ctrl = crate::settings::WING_PICK_KEY.down(ui) && self.tool == Tool::Wing && mode != 2;
@@ -1867,6 +1916,21 @@ enum Press {
     Nothing,
     /// Nothing: Shift + click on a block of no wing.
     NotWing,
+}
+
+/// Logs (rate-limited) when the guarded scope took over 4 ms: where a slow frame goes.
+struct SlowLog(&'static str, std::time::Instant);
+
+impl Drop for SlowLog {
+    fn drop(&mut self) {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ms = self.1.elapsed().as_secs_f64() * 1e3;
+        let now = crate::game::editor::now_ms();
+        if ms > 4.0 && now.saturating_sub(LAST.load(Ordering::Relaxed)) > 1000 {
+            LAST.store(now, Ordering::Relaxed);
+            log_line(&format!("slow: {} took {ms:.1} ms", self.0));
+        }
+    }
 }
 
 const NO_WING: &str = "select a wing first: Shift + click a wing, or Ctrl + click to start a new one";

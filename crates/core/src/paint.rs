@@ -231,6 +231,14 @@ pub unsafe extern "system" fn draw_elements_detour(mode: u32, count: i32, ty: u3
 static N_HIT: AtomicU64 = AtomicU64::new(0);
 static N_NO_TRIS: AtomicU64 = AtomicU64::new(0);
 static N_PAINTED: AtomicU64 = AtomicU64::new(0);
+/// Render-thread microseconds spent finding painted triangle runs (after each colour change).
+static RUNS_US: AtomicU64 = AtomicU64::new(0);
+static RUNS_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// Run rebuilds this frame (microseconds): past `REBUILD_BUDGET_US` a mesh keeps drawing its
+/// previous runs until a later frame, so a colour change spreads over frames instead of one
+/// spike (every painted mesh used to be redone in the frame after each marked block).
+static FRAME_REBUILD_US: AtomicU64 = AtomicU64::new(0);
+const REBUILD_BUDGET_US: u64 = 2000;
 
 static LAST_DIAG: AtomicU64 = AtomicU64::new(0);
 
@@ -253,6 +261,8 @@ pub fn main_view(on: bool) {
 /// Once per presented frame (overlay render, before SwapBuffers).
 pub fn new_frame() {
     FRAME_RUNS.store(0, Ordering::Relaxed);
+    let frame = FRAME_REBUILD_US.swap(0, Ordering::Relaxed);
+    RUNS_MAX_US.fetch_max(frame, Ordering::Relaxed);
     if WORKBENCH_ACTIVE.load(Ordering::Relaxed) || FLIGHT_ACTIVE.load(Ordering::Relaxed) {
         let _ = std::panic::catch_unwind(diag);
     }
@@ -536,10 +546,12 @@ fn diag() {
         return;
     }
     log_line(&format!(
-        "paint: target hits {} no-readback {} painted {}",
+        "paint: target hits {} no-readback {} painted {}, run rebuilds {} ms (worst frame {} ms)",
         N_HIT.swap(0, Ordering::Relaxed),
         N_NO_TRIS.swap(0, Ordering::Relaxed),
-        N_PAINTED.swap(0, Ordering::Relaxed)
+        N_PAINTED.swap(0, Ordering::Relaxed),
+        RUNS_US.swap(0, Ordering::Relaxed) / 1000,
+        RUNS_MAX_US.swap(0, Ordering::Relaxed) / 1000
     ));
 }
 
@@ -586,8 +598,13 @@ unsafe fn paint(
     let key = (mesh, first, count);
     let runs = match CACHE.with(|c| c.borrow().runs.get(&key).cloned()) {
         Some((v, r)) if v == version => r,
+        Some((_, r)) if FRAME_REBUILD_US.load(Ordering::Relaxed) >= REBUILD_BUDGET_US => r,
         _ => {
+            let t0 = std::time::Instant::now();
             let r = Arc::new(groups(colour_runs(&tris, first, count, &set, corners)));
+            let us = t0.elapsed().as_micros() as u64;
+            RUNS_US.fetch_add(us, Ordering::Relaxed);
+            FRAME_REBUILD_US.fetch_add(us, Ordering::Relaxed);
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.runs.len() > 4096 {

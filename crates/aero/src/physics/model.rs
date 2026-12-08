@@ -682,12 +682,24 @@ pub const CYCLIC_RAD: f64 = 0.2;
 
 /// Bodies whose control role sits on one of their blocks (not on a vanilla control surface)
 /// while none of their blocks is marked as wing.
-fn bare_role_bodies(comps: &[Comp], des: &Designations, lib: &mut Library) -> HashSet<u32> {
+/// What the role helpers need of a part definition: (a control surface, lifts as its own plates
+/// once marked). A closure, so the workbench can answer from a cache without the library lock
+/// (a model build holds it for tens of milliseconds).
+pub type PartKind<'a> = dyn FnMut(&str) -> (bool, bool) + 'a;
+
+pub fn part_kind(lib: &mut Library, def: &str) -> (bool, bool) {
+    lib.get(def).map_or((false, false), |d| {
+        let plates = !d.plates.is_empty() && !d.block && ![crate::defs::TYPE_RUDDER, crate::defs::TYPE_MULTIBODY].contains(&d.type_);
+        (d.is_control_surface(), plates)
+    })
+}
+
+fn bare_role_bodies(comps: &[Comp], des: &Designations, kind: &mut PartKind) -> HashSet<u32> {
     let marked: HashSet<u32> = comps.iter().filter(|c| des.wings.contains(&c.pos)).map(|c| c.body).collect();
     comps
         .iter()
         .filter(|c| des.roles.get(&c.pos).is_some_and(|r| *r != Role::None) && !marked.contains(&c.body))
-        .filter(|c| lib.get(&c.def).is_none_or(|d| !d.is_control_surface()))
+        .filter(|c| !kind(&c.def).0)
         .map(|c| c.body)
         .collect()
 }
@@ -697,27 +709,17 @@ fn bare_role_bodies(comps: &[Comp], des: &Designations, lib: &mut Library) -> Ha
 /// parts that lift as their own plates once marked. Vehicles from before the Wing tool gave a
 /// whole sub-grid a role this way. `Model::build` counts them as wing blocks; the workbench marks
 /// them on load (so they can be selected and erased), and `drop_bare_roles` after each edit.
-pub fn bare_role_blocks(comps: &[Comp], des: &Designations, lib: &mut Library) -> Vec<[i32; 3]> {
-    let bodies = bare_role_bodies(comps, des, lib);
-    comps
-        .iter()
-        .filter(|c| bodies.contains(&c.body))
-        .filter(|c| {
-            lib.get(&c.def).is_none_or(|d| {
-                let plates = !d.plates.is_empty() && !d.block && ![crate::defs::TYPE_RUDDER, crate::defs::TYPE_MULTIBODY].contains(&d.type_);
-                !d.is_control_surface() && !plates
-            })
-        })
-        .map(|c| c.pos)
-        .collect()
+pub fn bare_role_blocks(comps: &[Comp], des: &Designations, kind: &mut PartKind) -> Vec<[i32; 3]> {
+    let bodies = bare_role_bodies(comps, des, kind);
+    comps.iter().filter(|c| bodies.contains(&c.body) && kind(&c.def) == (false, false)).map(|c| c.pos).collect()
 }
 
 /// An edit left a body with a role but no wing blocks (the Eraser took the last): its role goes
 /// too, or `bare_role_blocks` would make the whole body lift again.
-pub fn drop_bare_roles(comps: &[Comp], des: &mut Designations, lib: &mut Library) {
-    let bodies = bare_role_bodies(comps, des, lib);
+pub fn drop_bare_roles(comps: &[Comp], des: &mut Designations, kind: &mut PartKind) {
+    let bodies = bare_role_bodies(comps, des, kind);
     for c in comps.iter().filter(|c| bodies.contains(&c.body)) {
-        if lib.get(&c.def).is_none_or(|d| !d.is_control_surface()) {
+        if !kind(&c.def).0 {
             des.roles.remove(&c.pos);
         }
     }
@@ -1142,7 +1144,7 @@ impl Model {
         // size): rocket fins always, other non-block parts once marked as wing. Vanilla wing
         // parts stay voxel panels, so they keep joining into whole wings.
         let mut plates: Vec<(usize, Arc<crate::defs::Def>)> = Vec::new();
-        let bare: HashSet<[i32; 3]> = bare_role_blocks(&comps, des, lib).into_iter().collect();
+        let bare: HashSet<[i32; 3]> = bare_role_blocks(&comps, des, &mut |d| part_kind(lib, d)).into_iter().collect();
         for (i, c) in comps.iter().enumerate() {
             if let Some(d) = lib.get(&c.def) {
                 is_cs[i] = d.is_control_surface();
@@ -2201,13 +2203,13 @@ mod tests {
         };
         let whole = cells(&des, &mut lib);
         assert!(whole > 0, "a role-only sub-grid lifts");
-        assert_eq!(bare_role_blocks(&comps, &des, &mut lib).len(), comps.len());
+        assert_eq!(bare_role_blocks(&comps, &des, &mut |d| part_kind(&mut lib, d)).len(), comps.len());
         des.wings.extend(comps.iter().filter(|c| c.pos[0] < 3).map(|c| c.pos));
         let part = cells(&des, &mut lib);
         assert!(part > 0 && part < whole, "only the marked half lifts: {part} of {whole}");
-        assert!(bare_role_blocks(&comps, &des, &mut lib).is_empty());
+        assert!(bare_role_blocks(&comps, &des, &mut |d| part_kind(&mut lib, d)).is_empty());
         des.wings.clear();
-        drop_bare_roles(&comps, &mut des, &mut lib);
+        drop_bare_roles(&comps, &mut des, &mut |d| part_kind(&mut lib, d));
         assert!(des.roles.is_empty());
         assert_eq!(cells(&des, &mut lib), 0);
     }

@@ -210,6 +210,43 @@ pub fn render_with(faces: &[Face], color: &dyn Fn(usize) -> [u8; 3], pr: &Projec
     img
 }
 
+/// The face `render_with` would show at pixel position (`x`, `y`) (its centre, like a pixel's),
+/// without drawing: the nearest face whose projected polygon holds the point. About a
+/// millisecond for a large vehicle, where the id render costs tens (it fills every pixel).
+pub fn pick_point(faces: &[Face], pr: &Projection, x: f64, y: f64) -> Option<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    let mut p: Vec<(f64, f64, f64)> = Vec::with_capacity(8);
+    for (fi, f) in faces.iter().enumerate() {
+        if pr.clip.is_none() && f.normal.dot(f.poly[0] - pr.eye) >= 0.0 {
+            continue; // back face
+        }
+        p.clear();
+        p.extend(f.poly.iter().map(|c| pr.project(*c)));
+        if p.iter().any(|q| q.2 <= 0.05) || p.iter().all(|q| q.0 < x) || p.iter().all(|q| q.0 > x) || p.iter().all(|q| q.1 < y) || p.iter().all(|q| q.1 > y) {
+            continue;
+        }
+        for i in 1..p.len() - 1 {
+            let t = [p[0], p[i], p[i + 1]];
+            let area = (t[1].0 - t[0].0) * (t[2].1 - t[0].1) - (t[2].0 - t[0].0) * (t[1].1 - t[0].1);
+            if area.abs() < 1e-9 {
+                continue;
+            }
+            let w0 = ((t[1].0 - x) * (t[2].1 - y) - (t[2].0 - x) * (t[1].1 - y)) / area;
+            let w1 = ((t[2].0 - x) * (t[0].1 - y) - (t[0].0 - x) * (t[2].1 - y)) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9 {
+                continue;
+            }
+            let z = w0 * t[0].2 + w1 * t[1].2 + w2 * t[2].2;
+            if best.is_none_or(|b| z < b.0) {
+                best = Some((z, fi));
+            }
+            break;
+        }
+    }
+    best.map(|b| b.1)
+}
+
 fn raster(img: &mut Image, depth: &mut [f64], p: [(f64, f64, f64); 3], outline: [bool; 3], col: [u8; 3], edge: [u8; 3], id: u32) {
     let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
     if area.abs() < 1e-9 {
@@ -280,6 +317,57 @@ mod tests {
         let img2 = render_with(&f, &|_| [200, 200, 200], &Projection::from_clip(m, 64, 48), 64, 48, [0; 4]);
         assert_eq!(img2.id[24 * 64 + 32], centre);
         assert_eq!(img2.rgba[3], 0, "transparent background");
+    }
+
+    /// A slab with holes and a tower, seen at an angle: every pixel's `pick_point` is the face
+    /// the id render shows there.
+    fn scene() -> (Vec<Face>, Projection, usize, usize) {
+        let mut cells = Vec::new();
+        for x in -40..40 {
+            for z in -40..40 {
+                if (x * 7 + z * 3) % 11 != 0 {
+                    cells.push(([x, 0, z], 1.0, cells.len() as u32));
+                }
+            }
+        }
+        for y in 1..12 {
+            cells.push(([3, y, 2], 1.0, cells.len() as u32));
+        }
+        let f = faces(&Grid::from_cells(&cells));
+        let cam = Camera { yaw: 0.7, pitch: 0.5, dist: 9.0, target: aero_pos([0, 0, 0]) };
+        (f, cam.projection(960, 540), 960, 540)
+    }
+
+    #[test]
+    fn pick_point_matches_the_id_render() {
+        let (f, pr, w, h) = scene();
+        let img = render_with(&f, &|_| [0, 0, 0], &pr, w, h, [0; 4]);
+        let mut checked = 0;
+        for y in (0..h).step_by(7) {
+            for x in (0..w).step_by(7) {
+                let id = img.id[y * w + x];
+                let got = pick_point(&f, &pr, x as f64 + 0.5, y as f64 + 0.5).map_or(0, |i| i as u32 + 1);
+                assert_eq!(got, id, "pixel {x}, {y}");
+                checked += (id != 0) as usize;
+            }
+        }
+        assert!(checked > 1000, "the scene fills the view: {checked}");
+    }
+
+    #[test]
+    #[ignore = "timing: cargo test --release -- --ignored --nocapture pick_cost"]
+    fn pick_cost() {
+        let (f, pr, w, h) = scene();
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            std::hint::black_box(render_with(&f, &|_| [0, 0, 0], &pr, w, h, [0; 4]));
+        }
+        let render = t.elapsed() / 10;
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(pick_point(&f, &pr, 480.5, 270.5));
+        }
+        println!("{} faces at {w}x{h}: id render {render:?}, pick_point {:?}", f.len(), t.elapsed() / 100);
     }
 }
 
