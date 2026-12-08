@@ -33,7 +33,6 @@ const REBUILD_PROLOGUE: [u8; 24] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x
 /// Editor: build context (`E+8`), grid-lines setting byte pointer (`E+0xE38`).
 const OFF_EDITOR_CTX: usize = 0x8;
 const OFF_EDITOR_GRID: usize = 0xE38;
-const OFF_COMP_BODY: usize = 0x28;
 /// Surface record: orientation, shape.
 const OFF_SURF_ORIENT: usize = 0xC;
 const OFF_SURF_SHAPE: usize = 0x38;
@@ -98,41 +97,50 @@ pub(crate) unsafe fn install(base: usize) {
     }
 }
 
-/// Each part's top-connection state as last baked, by component.
-static BAKED: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Each part's top-connection state as last baked, by component, for the workbench vehicle
+/// `BAKED.0`.
+static BAKED: Mutex<Option<(usize, HashMap<usize, bool>)>> = Mutex::new(None);
 static SEEN_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Workbench tick: when the marks change, rebuild the chunks of every body whose coaxial part
-/// changed whether its top connection shows (also after a vehicle loads, its marks read after
-/// the build).
+/// Workbench tick: when the marks change, rebuild the chunks of every body of the workbench
+/// vehicle whose coaxial part changed whether its top connection shows (also after a vehicle
+/// loads, its marks read after the build).
+///
+/// Only the live workbench vehicle's parts and bodies, read from the vehicle this tick. This
+/// once walked the whole marks table instead: it keeps the pointers of parts long freed (any
+/// vehicle, flown or despawned), and a freed part whose memory read as a coaxial one had its
+/// "body" rebuilt, which crashed inside the game's chunk builder (issue #9, moving a vehicle to
+/// the workbench: the marks change then).
 pub(crate) unsafe fn editor_tick(editor: usize) {
     let gen = crate::marks::GEN.load(Ordering::Relaxed);
     if SEEN_GEN.swap(gen, Ordering::Relaxed) == gen || editor < PTR_MIN || !readable(editor + OFF_EDITOR_GRID, 8) {
         return;
     }
+    let vehicle = read_usize_at(editor + stormworks_core::offsets::OFF_EDITOR_VEHICLE);
+    let (Some((raw, ptrs)), Some(bodies)) = (stormworks_core::editor::read_raw(editor), stormworks_core::editor::vehicle_bodies(vehicle)) else {
+        return;
+    };
     let mut baked = BAKED.lock().unwrap_or_else(|p| p.into_inner());
-    let baked = baked.get_or_insert_with(HashMap::new);
-    // Marked coaxial parts; a part without marks was built as `keeps(comp, None)`.
-    let marked: Vec<(usize, String)> = stormworks_core::marks::table().iter().map(|(c, t)| (*c, t.clone())).collect();
+    // Another vehicle: its chunks were built before its marks were read, as without marks.
+    if baked.as_ref().is_none_or(|b| b.0 != vehicle) {
+        *baked = Some((vehicle, HashMap::new()));
+    }
+    let Some((_, baked)) = baked.as_mut() else { return };
     let mut now: HashMap<usize, bool> = HashMap::new();
-    for (comp, text) in &marked {
-        if let Some(k) = keeps(*comp, Some(&crate::marks::Mark::decode(text))) {
-            now.insert(*comp, k);
-        }
-    }
-    let mut bodies: Vec<usize> = Vec::new();
-    for (&comp, &keep) in &now {
+    let mut stale: Vec<usize> = Vec::new();
+    for (r, &comp) in raw.iter().zip(&ptrs) {
+        let Some(keep) = keeps(comp, crate::marks::get(comp).as_ref()) else { continue };
+        now.insert(comp, keep);
         if baked.get(&comp).copied().or_else(|| keeps(comp, None)) != Some(keep) {
-            bodies.push(comp);
-        }
-    }
-    for (&comp, &keep) in baked.iter() {
-        if !now.contains_key(&comp) && keeps(comp, None).is_some_and(|k| k != keep) {
-            bodies.push(comp);
+            if let Some(&body) = bodies.get(r.3 as usize) {
+                if !stale.contains(&body) {
+                    stale.push(body);
+                }
+            }
         }
     }
     *baked = now;
-    if bodies.is_empty() {
+    if stale.is_empty() {
         return;
     }
     let base = stormworks_core::state::MODULE_BASE.load(Ordering::Relaxed);
@@ -145,21 +153,8 @@ pub(crate) unsafe fn editor_tick(editor: usize) {
     if ctx < PTR_MIN || grid < PTR_MIN || !readable(grid, 1) {
         return;
     }
-    let mut done = Vec::new();
-    for comp in bodies {
-        // Only live coaxial parts (a stale pointer's def no longer reads as one).
-        if !readable(comp + 0x58, 8) || !readable(comp + OFF_COMP_BODY, 8) {
-            continue;
-        }
-        let v = read_usize_at(comp + 0x58);
-        if !readable(v + OFF_DEF_PROP_FLAGS, 4) || read_u32_at(v + OFF_DEF_PROP_FLAGS) & DEF_FLAG_COAXIAL == 0 {
-            continue;
-        }
-        let body = read_usize_at(comp + OFF_COMP_BODY);
-        if body < PTR_MIN || done.contains(&body) {
-            continue;
-        }
-        done.push(body);
+    let done = stale;
+    for &body in &done {
         rebuild(body, ctx, *(grid as *const u8));
     }
     if !done.is_empty() {
