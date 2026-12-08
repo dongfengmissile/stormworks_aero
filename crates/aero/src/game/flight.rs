@@ -641,6 +641,9 @@ struct Craft {
     prop_v: Vec<f64>,
     prop_ring: Vec<f64>,
     prop_peak: Vec<(f64, u64)>,
+    /// Per `Model::props`: the blades' cyclic lag (`lag`), the stabilizer bar (`stabbar`).
+    prop_lag: Vec<crate::rotor::lag::State>,
+    prop_bar: Vec<crate::rotor::stabbar::Bar>,
     /// Vehicle key whose marks `sw` was read from (they gate the build).
     read_key: u64,
     /// Wingtip condensation trails (`fx`).
@@ -856,6 +859,20 @@ fn prop_loads() -> std::sync::MutexGuard<'static, HashMap<usize, PropLoad>> {
     PROP_LOADS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Flapping rotors the plugin flies, by component pointer: how their blades ride (`blur`), and
+/// the step it was taken.
+static ROTOR_POSES: std::sync::LazyLock<Mutex<HashMap<usize, (crate::rotor::bladepose::RotorPose, u64)>>> = std::sync::LazyLock::new(Default::default);
+
+fn rotor_poses() -> std::sync::MutexGuard<'static, HashMap<usize, (crate::rotor::bladepose::RotorPose, u64)>> {
+    ROTOR_POSES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A rotor's blade pose from the last half second of flight, if the plugin flies it.
+pub(crate) fn rotor_pose(comp: usize) -> Option<crate::rotor::bladepose::RotorPose> {
+    let step = STEP.load(Ordering::Relaxed);
+    rotor_poses().get(&comp).filter(|p| p.1 + 30 >= step).map(|p| p.0)
+}
+
 /// The plugin flies this propeller now: the game's own thrust for it is dropped.
 pub(crate) fn prop_modeled(comp: usize) -> bool {
     prop_loads().get(&comp).is_some_and(|l| l.step + 30 >= STEP.load(Ordering::Relaxed))
@@ -895,6 +912,13 @@ fn note_wash(comp: usize, def: &str, why: &'static str) {
     }
 }
 
+/// A propeller part's shaft speed (game units, signed). Linked, comp+0x150 is the speed handed back
+/// to the network (after our load), not the shaft's.
+pub(crate) unsafe fn prop_shaft_speed(comp: usize) -> f64 {
+    let linked = read_usize_at(comp + OFF_PROP_LINK) != 0;
+    f32::from_bits(read_u32_at(comp + if linked { OFF_PROP_SHAFT } else { OFF_PROP_SPEED })) as f64
+}
+
 /// Live state of a propeller part.
 unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::physics::model::PropLive, bool, bool)> {
     if !ptr_ok(comp, OFF_PROP_FORCE_ACC) {
@@ -909,8 +933,7 @@ unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::physics::m
     let pitch = (read_u32_at(comp + OFF_PROP_PITCH) as i32 as f64 + f(OFF_PROP_COLLECTIVE)).clamp(-1.0, 1.0);
     let linked = read_usize_at(comp + OFF_PROP_LINK) != 0;
     let live = crate::physics::model::PropLive {
-        // Linked, comp+0x150 is the speed handed back to the network (after our load), not the shaft's.
-        w: f(if linked { OFF_PROP_SHAFT } else { OFF_PROP_SPEED }),
+        w: prop_shaft_speed(comp),
         pitch,
         cyclic: if rotor { [f(OFF_PROP_CYCLIC), f(OFF_PROP_CYCLIC + 4)] } else { [0.0; 2] },
         blades: active,
@@ -1330,6 +1353,7 @@ impl Drop for Done {
 pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let step = STEP.fetch_add(1, Ordering::Relaxed) + 1;
     prop_loads().retain(|_, l| l.step + 30 >= step);
+    rotor_poses().retain(|_, p| p.1 + 30 >= step);
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     air_constants(&mut st, ENABLED.load(Ordering::Relaxed) && !AIR_PER_BODY.load(Ordering::Relaxed));
     let mut flown: HashMap<usize, (bool, bool, bool)> = HashMap::new();
@@ -1434,6 +1458,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             prop_v: Vec::new(),
             prop_ring: Vec::new(),
             prop_peak: Vec::new(),
+            prop_lag: Vec::new(),
+            prop_bar: Vec::new(),
             read_key: 0,
             trails: crate::fx::Trails::default(),
             mist: crate::fx::wing::Mist::default(),
@@ -1556,6 +1582,25 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 }
             }
         }
+        // A sleeping body (parked and left alone) steps no physics, but its rotors are still drawn
+        // flown: their last pose kept, or a stopped rotor's, so the mast tilt and the blades' bend
+        // stay when the player walks off. Before (2026-12) both ended 30 ticks after it fell asleep.
+        if props_on {
+            let step = STEP.load(Ordering::Relaxed);
+            for (k, u) in model.props.iter().enumerate() {
+                let Some(&ptr) = craft.comp_ptrs.get(u.comp) else { continue };
+                if u.airscrew || live.get(u.body as usize).is_some_and(|l| l.is_some()) {
+                    continue;
+                }
+                let mut poses = rotor_poses();
+                if let Some(p) = poses.get_mut(&ptr) {
+                    p.1 = step;
+                } else if let Some((s, _, _)) = prop_live_state(ptr, u.def.rotor()) {
+                    let (cone, bend) = model.prop_rest(k, &s);
+                    poses.insert(ptr, (crate::rotor::bladepose::RotorPose { disc: [0.0, 1.0, 0.0], cone, bend, ..Default::default() }, step));
+                }
+            }
+        }
         let Some((mb, _, _)) = live.get(main).copied().flatten() else {
             continue;
         };
@@ -1621,6 +1666,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         craft.prop_v.resize(model.props.len(), 0.0);
         craft.prop_ring.resize(model.props.len(), 0.0);
         craft.prop_peak.resize(model.props.len(), (0.0, 0));
+        craft.prop_lag.resize(model.props.len(), crate::rotor::lag::State::default());
+        craft.prop_bar.resize(model.props.len(), crate::rotor::stabbar::Bar::default());
         let slips: Vec<Option<crate::physics::model::Slipstream>> = (0..model.props.len())
             .map(|k| {
                 let u = &model.props[k];
@@ -1678,10 +1725,25 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 prop_loads().remove(&ptr);
                 continue;
             };
-            let out = model.prop_live(k, &lb, &s, craft.prop_v[k] + craft.prop_ring[k], vrs);
+            // Teetering heads' stabilizer bar (`stabbar`): its tilt from the shaft adds cyclic.
+            let (ex, ey, ez) = (lb.dir_to_world(u.ex).norm(), lb.dir_to_world(u.axis).norm(), lb.dir_to_world(u.ez).norm());
+            let bar = (u.def.rotor() && !u.airscrew && crate::physics::prop::Hub::of(u.hub_type) == crate::physics::prop::Hub::Teetering).then(|| {
+                let omega = 2.0 * std::f64::consts::PI * s.w.abs() * u.def.rotation_speed;
+                crate::rotor::stabbar::cyclic(craft.prop_bar[k].step(ey, omega, craft.dt), ex, ez)
+            });
+            if bar.is_none() {
+                craft.prop_bar[k] = crate::rotor::stabbar::Bar::default();
+            }
+            let bar_cyc = bar.unwrap_or([0.0; 2]);
+            let flown = crate::physics::model::PropLive { cyclic: [s.cyclic[0] + bar_cyc[0], s.cyclic[1] + bar_cyc[1]], ..s };
+            let mut out = model.prop_live(k, &lb, &flown, craft.prop_v[k] + craft.prop_ring[k], vrs);
             if !(out.force.len().is_finite() && out.moment.len().is_finite() && out.v_target.is_finite()) {
                 continue;
             }
+            // Flap stops: their stiff gyroscopic moment taken implicitly (`model::stops_implicit`).
+            let stop = crate::physics::model::stops_implicit(out.stop, out.gyro, model.inertia, |m| mb.axial_to_aero(m), craft.dt);
+            out.moment += stop - out.stop;
+            out.stop = stop;
             craft.prop_v[k] += (craft.dt / out.tau).min(1.0) * (out.v_base - craft.prop_v[k]);
             craft.prop_ring[k] += (craft.dt / out.tau_ring).min(1.0) * (out.v_ring - craft.prop_ring[k]);
             // Peak power over the last 2 s (F9 label).
@@ -1710,8 +1772,80 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     s.reversed,
                     s.flip
                 ));
+                if u.def.rotor() {
+                    // Helicopter state for diagnosis: inputs, where the disc leans, and how the craft moves.
+                    let d = out.force.norm();
+                    let (nose, right) = (mb.dir_to_world(v3(1.0, 0.0, 0.0)), mb.dir_to_world(v3(0.0, 1.0, 0.0)));
+                    let (vb, wb) = (mb.dir_to_aero(mb.vel - mb.wind), mb.axial_to_aero(mb.omega));
+                    let deg = |x: f64| x.clamp(-1.0, 1.0).asin().to_degrees();
+                    log_line(&format!(
+                        "rotor {k}: cyclic [{:.2}, {:.2}], stabilizer bar adds [{:.2}, {:.2}], thrust leans {:.1} deg forward {:.1} deg right; craft fwd {:.1} right {:.1} up {:.1} m/s, pitch {:.1} roll {:.1} deg, rates roll {:.0} pitch {:.0} yaw {:.0} deg/s",
+                        s.cyclic[0],
+                        s.cyclic[1],
+                        bar_cyc[0],
+                        bar_cyc[1],
+                        deg(d.dot(nose)),
+                        deg(d.dot(right)),
+                        vb.x,
+                        vb.y,
+                        -vb.z,
+                        deg(nose.y),
+                        deg(-right.y),
+                        wb.x.to_degrees(),
+                        wb.y.to_degrees(),
+                        wb.z.to_degrees()
+                    ));
+                }
             }
             prop_loads().insert(ptr, PropLoad { torque: out.torque, sign: if s.w < 0.0 { -1.0 } else { 1.0 }, per_nm, step });
+            // Lead-lag (`lag`): every blade's steady lag under the torque, and the cyclic lag,
+            // which the hub's sway drives and which pushes the hub back (ground resonance).
+            let lag = match model.prop_lag(k, s.blades, s.length).filter(|_| !u.airscrew) {
+                Some(p) => {
+                    let lag0 = p.steady(out.torque, out.omega);
+                    let turn = if s.reversed { -1.0 } else { 1.0 };
+                    let axis = lb.dir_to_world(u.axis).norm() * turn;
+                    let spin = axis * out.spin;
+                    let up = out.disc.dot(axis);
+                    let flap = if up > 0.1 { out.disc.reject(axis) * (-1.0 / up) } else { V3::ZERO };
+                    let f = p.forcing(out.lag_harm, spin, out.omega, out.cone * turn, flap);
+                    let v_hub = lb.vel + lb.omega.cross(out.at - lb.com);
+                    let push = craft.prop_lag[k].step(&p, spin, out.omega, v_hub, f, lag0, craft.dt);
+                    out.force += push;
+                    if cfg!(feature = "logging") && step % 60 == 0 && p.whirls() {
+                        log_line(&format!(
+                            "rotor {k} lag: steady {:.2} deg, cyclic {:.2} deg, hub push {:.0} N, hub sway {:.3} m/s (ν {:.2}, damping {:.2}, whirl {:.2} Hz)",
+                            lag0.to_degrees(),
+                            craft.prop_lag[k].z.len().to_degrees(),
+                            push.len(),
+                            v_hub.reject(axis).len(),
+                            p.nu2.sqrt(),
+                            p.zeta,
+                            (1.0 - p.nu2.sqrt()) * out.omega / std::f64::consts::TAU
+                        ));
+                    }
+                    lag0
+                }
+                None => {
+                    craft.prop_lag[k] = crate::rotor::lag::State::default();
+                    0.0
+                }
+            };
+            if !u.airscrew {
+                // How the drawn blades ride: the tip-path plane in the part's mesh frame, and the coning.
+                let n = if out.disc.dot(ey) < 0.0 { -out.disc } else { out.disc };
+                let z = craft.prop_lag[k].z;
+                let b = craft.prop_bar[k].normal;
+                let pose = crate::rotor::bladepose::RotorPose {
+                    disc: [n.dot(ex), n.dot(ey), n.dot(ez)],
+                    cone: out.cone,
+                    bend: out.bend,
+                    lag,
+                    lag_cyc: [z.dot(ex), z.dot(ey), z.dot(ez)],
+                    bar: [b.dot(ex), b.dot(ey), b.dot(ez)],
+                };
+                rotor_poses().insert(ptr, (pose, step));
+            }
             // The air's torque on the spin axis reaches the airframe through a driven shaft (the
             // engine or hinge motor holds it); a free rotor just changes speed. A hinge motor only
             // holds the hub's speed: the air never loads the hub, so it reacts with nothing itself.

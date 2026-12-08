@@ -6,6 +6,7 @@ pub use stormworks_core::marks::GEN;
 use stormworks_core::marks as raw;
 
 use crate::physics::model::{Designations, Switches};
+use crate::physics::prop::Hub;
 use crate::vehicle::Comp;
 use crate::physics::wing::{aerofoil_index, Role, AEROFOILS};
 
@@ -24,6 +25,15 @@ pub struct Mark {
     pub blade_width: Option<f32>,
     /// Blade shape chosen for a propeller/rotor: true propeller, false rotor (None: auto).
     pub airscrew: Option<bool>,
+    /// Rotor mast tilt, degrees (`MAST_TILT_RANGE`): + leans the shaft toward the part's +z, the
+    /// way forward cyclic tilts the disc.
+    pub mast_tilt: Option<f32>,
+    /// Rotor hub type (None: auto).
+    pub hub: Option<Hub>,
+    /// Rotor blade stiffness, x a typical blade's (`BLADE_STIFFNESS_RANGE`).
+    pub blade_stiffness: Option<f32>,
+    /// Rotor lag damping, x the hub's own (`LAG_DAMPING_RANGE`).
+    pub lag_damping: Option<f32>,
     /// A player spawned the vehicle (set by the host on each body's first part as it spawns).
     /// Not a designation: a vehicle with only this still has its wings found automatically.
     pub player: bool,
@@ -34,6 +44,12 @@ pub struct Mark {
 
 /// Blade width multiplier range.
 pub const BLADE_WIDTH_RANGE: (f32, f32) = (0.25, 2.0);
+/// Rotor mast tilt range, degrees.
+pub const MAST_TILT_RANGE: (f32, f32) = (-20.0, 20.0);
+/// Rotor blade stiffness multiplier range.
+pub const BLADE_STIFFNESS_RANGE: (f32, f32) = (0.5, 2.0);
+/// Rotor lag damping multiplier range.
+pub const LAG_DAMPING_RANGE: (f32, f32) = (0.0, 2.0);
 
 fn foil_id(i: usize) -> &'static str {
     AEROFOILS[i.min(AEROFOILS.len() - 1)].id
@@ -45,7 +61,8 @@ impl Mark {
     }
 
     /// Attribute value: space-separated `w`, `s` / `s:<n>`, `r:<role>`, `f:<foil>`, `fd:<foil>`, `ff:<foil>`,
-    /// `fm:on|off`, `vrs:on|off`, `pm:on|off`, `ge:on|off`, `js:on|off`, `bw:<width>`, `sh:prop|rotor`, `pl`.
+    /// `fm:on|off`, `vrs:on|off`, `pm:on|off`, `ge:on|off`, `js:on|off`, `bw:<width>`, `sh:prop|rotor`, `mt:<deg>`,
+    /// `hub:teeter|hinged|hingeless|coax_lower|coax_upper`, `bs:<stiffness>`, `ld:<lag damping>`, `pl`.
     pub fn encode(&self) -> String {
         let mut t: Vec<String> = Vec::new();
         if self.wing {
@@ -64,6 +81,10 @@ impl Mark {
         t.extend(sw.tokens().into_iter().filter_map(|(k, v)| v.map(|b| format!("{k}:{}", if b { "on" } else { "off" }))));
         t.extend(self.blade_width.map(|w| format!("bw:{w:.2}")));
         t.extend(self.airscrew.map(|a| format!("sh:{}", if a { "prop" } else { "rotor" })));
+        t.extend(self.mast_tilt.map(|d| format!("mt:{}", (d * 10.0).round() / 10.0)));
+        t.extend(self.hub.map(|h| format!("hub:{}", h.token())));
+        t.extend(self.blade_stiffness.map(|b| format!("bs:{b:.2}")));
+        t.extend(self.lag_damping.map(|d| format!("ld:{d:.2}")));
         if self.player {
             t.push("pl".into());
         }
@@ -86,6 +107,10 @@ impl Mark {
                 Some(("ff", v)) => m.default_fin = aerofoil_index(v),
                 Some(("sh", "prop")) => m.airscrew = Some(true),
                 Some(("sh", "rotor")) => m.airscrew = Some(false),
+                Some(("mt", v)) => m.mast_tilt = v.parse::<f32>().ok().filter(|d| d.is_finite() && *d != 0.0).map(|d| d.clamp(MAST_TILT_RANGE.0, MAST_TILT_RANGE.1)),
+                Some(("hub", v)) if Hub::parse(v).is_some() => m.hub = Hub::parse(v),
+                Some(("bs", v)) => m.blade_stiffness = v.parse::<f32>().ok().filter(|b| b.is_finite()).map(|b| b.clamp(BLADE_STIFFNESS_RANGE.0, BLADE_STIFFNESS_RANGE.1)),
+                Some(("ld", v)) => m.lag_damping = v.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(LAG_DAMPING_RANGE.0, LAG_DAMPING_RANGE.1)),
                 Some(("bw", v)) => m.blade_width = v.parse::<f32>().ok().filter(|w| w.is_finite()).map(|w| w.clamp(BLADE_WIDTH_RANGE.0, BLADE_WIDTH_RANGE.1)),
                 Some((k, v)) if m.sw.tokens().iter().any(|(t, _)| *t == k) => {
                     if let Some((_, slot)) = m.sw.tokens().into_iter().find(|(t, _)| *t == k) {
@@ -94,6 +119,10 @@ impl Mark {
                 }
                 _ => m.other.push(tok.to_string()),
             }
+        }
+        // A coaxial head stacks on the shaft: no mast tilt.
+        if m.hub.is_some_and(Hub::coaxial) {
+            m.mast_tilt = None;
         }
         m
     }
@@ -125,6 +154,10 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
             sw: if first { des.sw } else { Switches::default() },
             blade_width: des.widths.get(&c.pos).map(|&w| w as f32),
             airscrew: des.shapes.get(&c.pos).copied(),
+            mast_tilt: des.tilts.get(&c.pos).map(|&d| d as f32),
+            hub: des.hubs.get(&c.pos).copied(),
+            blade_stiffness: des.stiffness.get(&c.pos).map(|&b| b as f32),
+            lag_damping: des.lag_damping.get(&c.pos).map(|&d| d as f32),
             player: false,
             other: Vec::new(),
         })
@@ -156,6 +189,18 @@ pub fn to_designations(comps: &[Comp], marks: &[Mark]) -> Option<Designations> {
         }
         if let Some(a) = m.airscrew {
             d.shapes.insert(c.pos, a);
+        }
+        if let Some(t) = m.mast_tilt {
+            d.tilts.insert(c.pos, t as f64);
+        }
+        if let Some(h) = m.hub {
+            d.hubs.insert(c.pos, h);
+        }
+        if let Some(b) = m.blade_stiffness {
+            d.stiffness.insert(c.pos, b as f64);
+        }
+        if let Some(l) = m.lag_damping {
+            d.lag_damping.insert(c.pos, l as f64);
         }
     }
     d.default_foil = marks.iter().find_map(|m| m.default_foil).unwrap_or(0);
@@ -247,6 +292,33 @@ mod tests {
         let comps = [comp([1, 2, 3])];
         let des = to_designations(&comps, &[m.clone()]).unwrap();
         assert_eq!(des.widths.get(&[1, 2, 3]), Some(&1.5));
+        assert_eq!(from_designations(&des, &comps)[0], m);
+    }
+
+    #[test]
+    fn hub_and_stiffness_round_trip() {
+        let m = Mark { hub: Some(Hub::Hingeless), blade_stiffness: Some(1.5), ..Default::default() };
+        assert_eq!(m.encode(), "hub:hingeless bs:1.50");
+        assert_eq!(Mark::decode(&m.encode()), m);
+        assert_eq!(Mark::decode("bs:9").blade_stiffness, Some(BLADE_STIFFNESS_RANGE.1));
+        let l = Mark { lag_damping: Some(0.0), ..Default::default() };
+        assert_eq!(Mark::decode(&l.encode()), l);
+        assert_eq!(Mark::decode("ld:7").lag_damping, Some(LAG_DAMPING_RANGE.1));
+        // An unknown hub (a newer plugin's) is kept as it was.
+        assert_eq!(Mark::decode("hub:coaxial").other, vec!["hub:coaxial".to_string()]);
+    }
+
+    #[test]
+    fn mast_tilt_round_trips_and_clamps() {
+        let m = Mark { mast_tilt: Some(-7.5), ..Default::default() };
+        assert_eq!(m.encode(), "mt:-7.5");
+        assert_eq!(Mark::decode(&m.encode()), m);
+        assert_eq!(Mark::decode("mt:45").mast_tilt, Some(MAST_TILT_RANGE.1));
+        assert_eq!(Mark::decode("mt:0").mast_tilt, None);
+        assert_eq!(Mark::decode("mt:inf").mast_tilt, None);
+        let comps = [comp([1, 2, 3])];
+        let des = to_designations(&comps, &[m.clone()]).unwrap();
+        assert_eq!(des.tilts.get(&[1, 2, 3]), Some(&-7.5));
         assert_eq!(from_designations(&des, &comps)[0], m);
     }
 

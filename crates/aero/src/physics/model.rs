@@ -78,6 +78,15 @@ pub struct Designations {
     pub widths: HashMap<[i32; 3], f64>,
     /// Propeller/rotor blade shape chosen by position: true propeller, false rotor (else auto).
     pub shapes: HashMap<[i32; 3], bool>,
+    /// Rotor mast tilt by position, degrees: + leans the shaft toward the part's +z
+    /// (`bladepose::mast_lean`).
+    pub tilts: HashMap<[i32; 3], f64>,
+    /// Rotor hub type by position (else auto, `prop::Prop::hub_spring`).
+    pub hubs: HashMap<[i32; 3], crate::physics::prop::Hub>,
+    /// Rotor blade stiffness by position, x a typical blade's.
+    pub stiffness: HashMap<[i32; 3], f64>,
+    /// Rotor lag damping by position, x the hub's own (`lag::Params`).
+    pub lag_damping: HashMap<[i32; 3], f64>,
 }
 
 /// Whole wings: union of panels with face-adjacent cells (a wing and the surfaces hinged on it).
@@ -465,6 +474,11 @@ pub struct PropUnit {
     pub width: f64,
     /// Propeller blades (cambered, helical twist, rigid), else rotor: the choice, or `def.airscrew`.
     pub airscrew: bool,
+    /// Rotor hub type (`Designations::hubs`) and blade stiffness (`Designations::stiffness`).
+    pub hub_type: Option<crate::physics::prop::Hub>,
+    pub stiffness: f64,
+    /// Lag damping, x the hub's own (`Designations::lag_damping`).
+    pub lag_damping: f64,
 }
 
 /// A propeller's live state, read from the game each step.
@@ -506,6 +520,34 @@ pub struct PropOut {
     /// Blade angle at 0.75 R (rad, collective only) and the stalled share of the blades (0..1).
     pub blade_angle: f64,
     pub stalled: f64,
+    /// The plane the blade tips ride in (`prop::PropForce::axis`, world, unit) and the blades'
+    /// coning toward the part's own shaft (`PropUnit::axis`), rad (`prop::Prop::coning`).
+    pub disc: V3,
+    pub cone: f64,
+    /// The part of `cone` the blades bend through rather than turn at the hub (`prop::Prop::bend_of`).
+    pub bend: f64,
+    /// First harmonic of each blade's torque round the disc (`prop::PropForce::lag_harm`), world.
+    pub lag_harm: V3,
+    /// Rotors on their flap stops: the part of `moment` the stops carry (world), and the blades'
+    /// gyroscopic stiffness (`prop::Prop::gyro`), for `stops_implicit`.
+    pub stop: V3,
+    pub gyro: f64,
+}
+
+/// The flap stops' moment `stop` (world, `PropOut::stop`) as an implicit step of `dt` s takes it.
+/// On the stops the disc goes with the shaft, so they carry the blades' whole gyroscopic moment, a
+/// damper of `gyro` (N·I_b·Ω) on the airframe's turn across the shaft: on a light airframe far too
+/// stiff for an explicit 60 Hz step (a 2 t UH-1-like build: about 100/s, the roll rate flipped
+/// every tick). Implicit Euler scales it by 1/(1 + dt·gyro/I), I the airframe's inertia about the
+/// moment (`inertia`: `Model::inertia`, aero body frame; `to_aero` turns a world axial vector into it).
+pub fn stops_implicit(stop: V3, gyro: f64, inertia: [f64; 6], to_aero: impl Fn(V3) -> V3, dt: f64) -> V3 {
+    if !(stop.len() > 0.0) || !(gyro > 0.0) {
+        return stop;
+    }
+    let n = to_aero(stop).norm();
+    let [ix, iy, iz, ixy, iyz, ixz] = inertia;
+    let i = n.x * (ix * n.x + ixy * n.y + ixz * n.z) + n.y * (ixy * n.x + iy * n.y + iyz * n.z) + n.z * (ixz * n.x + iyz * n.y + iz * n.z);
+    stop * (1.0 / (1.0 + dt * gyro / i.max(1.0)))
 }
 
 /// Shaft inertia per unit of the game's slot mass, kg·m². The shaft network conserves slot
@@ -603,12 +645,41 @@ impl Slipstream {
     }
 }
 
-/// Blade angle at 0.75 R per unit pitch input (collective), rad: full input feathers the blades
-/// at 90°. The game's own is 0.75 (43°, `knowledge/vehicle-model.md`); `blur` draws ours.
+/// Propeller blade angle at 0.75 R per unit pitch input, rad: full input feathers the blades at
+/// 90°. The game's own is 0.75 (43°, `knowledge/vehicle-model.md`); `blur` draws ours.
 pub const BLADE_PITCH_RAD: f64 = std::f64::consts::FRAC_PI_2;
+/// Rotor blade angle at 0.75 R at full collective up and down, rad: the pitch stops of a real
+/// head (a rotor feathered to 90° has no use). Linear either side of 0 (flat blades); the drawn
+/// heads' swashplates are built for this whole range plus full cyclic (`hubmodel`).
+pub const ROTOR_PITCH_UP: f64 = 20.0 * std::f64::consts::PI / 180.0;
+pub const ROTOR_PITCH_DOWN: f64 = 6.0 * std::f64::consts::PI / 180.0;
+
+/// Blade angle at 0.75 R for collective input `p` (−1..1): rotor blades (`airscrew` false)
+/// between their stops, propeller blades to feathering.
+pub fn blade_pitch(p: f64, airscrew: bool) -> f64 {
+    let p = p.clamp(-1.0, 1.0);
+    if airscrew {
+        BLADE_PITCH_RAD * p
+    } else if p >= 0.0 {
+        ROTOR_PITCH_UP * p
+    } else {
+        ROTOR_PITCH_DOWN * p
+    }
+}
+
+/// The blade angle as drawn in the part's frame for collective `p`: `blade_pitch`, its stops
+/// mirrored when the shaft turns backwards (`back`), as `prop_live` flies it: the mirror-image
+/// rotor, whose climb range is negative collective.
+pub fn drawn_pitch(p: f64, airscrew: bool, back: bool) -> f64 {
+    if back {
+        -blade_pitch(-p, airscrew)
+    } else {
+        blade_pitch(p, airscrew)
+    }
+}
 
 /// Cyclic blade angle per unit input, rad.
-const CYCLIC_RAD: f64 = 0.2;
+pub const CYCLIC_RAD: f64 = 0.2;
 
 impl Model {
     /// Guess what nobody marked yet (the Detect button): wing blocks, and the roles of vanilla
@@ -838,10 +909,26 @@ impl Model {
             blades: blades.clamp(2, 8),
             foil: if self.props[k].airscrew { 2 } else { 4 }, // NACA 2412 propellers, NACA 0012 rotors
             propeller: self.props[k].airscrew,
+            hub_type: self.props[k].hub_type,
+            stiffness: self.props[k].stiffness,
         }
     }
 
+    /// The lead-lag of rotor `k` (None: propellers and teetering heads).
+    pub fn prop_lag(&self, k: usize, blades: u32, length: f64) -> Option<crate::rotor::lag::Params> {
+        crate::rotor::lag::Params::of(&self.prop_geom(k, blades, length), self.props[k].lag_damping)
+    }
+
     /// Forces of propeller `k` on body pose `lb` at mean inflow `v` (m/s).
+    /// A stopped rotor's drawn coning and bend (`PropOut::cone`, `bend`), shaft upright: for a body
+    /// that is asleep and steps no physics.
+    pub fn prop_rest(&self, k: usize, s: &PropLive) -> (f64, f64) {
+        let geom = self.prop_geom(k, s.blades, s.length);
+        let cone = geom.coning(0.0, 0.0, 9.81);
+        let turn = if s.reversed { -1.0 } else { 1.0 };
+        (cone * turn, geom.bend_of(cone) * turn)
+    }
+
     pub fn prop_live(&self, k: usize, lb: &LiveBody, s: &PropLive, v: f64, vrs: bool) -> PropOut {
         let u = &self.props[k];
         let geom = self.prop_geom(k, s.blades, s.length);
@@ -854,17 +941,19 @@ impl Model {
         // The game has no left-handed blades, so the trailing edge leading is not held against it.
         let back = s.w < 0.0;
         let spin = u.spin * if back { -1.0 } else { 1.0 } * if s.flip { -1.0 } else { 1.0 };
-        let beta = BLADE_PITCH_RAD * s.pitch.clamp(-1.0, 1.0);
+        // Its pitch stops are mirrored too: negative collective is its climb range (`ROTOR_PITCH_UP`).
+        let beta = blade_pitch(if back { -s.pitch } else { s.pitch }, u.airscrew);
         let mut cyclic = V3::ZERO;
         if u.def.rotor() {
             let t = lb.dir_to_world(u.ex) * s.cyclic[0] + lb.dir_to_world(u.ez) * s.cyclic[1];
             cyclic = axis.cross(t) * (CYCLIC_RAD * spin);
         }
         let flow = crate::physics::prop::PropFlow {
+            rate: lb.omega,
             axis,
             spin,
             omega: 2.0 * PI * s.w.abs() * u.def.rotation_speed,
-            pitch: if back { -beta } else { beta },
+            pitch: beta,
             cyclic,
             air,
             rho: atm.rho,
@@ -873,6 +962,9 @@ impl Model {
         // "Coaxial" rotors are one disc with a power output on top for a second rotor.
         let f = geom.forces(&flow, v);
         let q = geom.inflow(&flow, &f, v, vrs);
+        // The thrust and coning act along `axis`, which is the part's shaft turned round when reversed.
+        let cone = geom.coning(f.thrust, flow.omega, 9.81 * axis.y);
+        let turn = if s.reversed { -1.0 } else { 1.0 };
         PropOut {
             force: f.force,
             at,
@@ -890,6 +982,12 @@ impl Model {
             vrs: q.depth,
             blade_angle: flow.pitch,
             stalled: f.stalled,
+            disc: f.axis,
+            cone: cone * turn,
+            bend: geom.bend_of(cone) * turn,
+            lag_harm: f.lag_harm,
+            stop: f.stop,
+            gyro: geom.gyro(flow.omega),
         }
     }
 
@@ -1181,16 +1279,23 @@ impl Model {
                 let dir = |p: V3| v3(p.x * r[0] + p.y * r[3] + p.z * r[6], p.x * r[1] + p.y * r[4] + p.z * r[7], p.x * r[2] + p.y * r[5] + p.z * r[8]);
                 let pos = v3(c.pos[0] as f64, c.pos[1] as f64, c.pos[2] as f64) * VOXEL_M;
                 let det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]);
+                // A tilted mast turns the shaft and the cyclic axes with it, about its base.
+                let (lo, hi) = crate::marks::MAST_TILT_RANGE;
+                let tilt = des.tilts.get(&c.pos).filter(|_| def.rotor()).map_or(0.0, |&d| d.clamp(lo as f64, hi as f64));
+                let lean = |p: V3| crate::rotor::bladepose::mast_lean(p, tilt);
                 Some(PropUnit {
                     comp: i,
                     body: c.body,
-                    hub: grid_to_aero(pos + dir(v3(0.0, def.blade_height, 0.0))),
-                    axis: grid_to_aero(dir(def.axis)),
-                    ex: grid_to_aero(dir(v3(1.0, 0.0, 0.0))),
-                    ez: grid_to_aero(dir(v3(0.0, 0.0, 1.0))),
+                    hub: grid_to_aero(pos + dir(crate::rotor::bladepose::mast_hub(def.blade_height, def.mast_base, tilt))),
+                    axis: grid_to_aero(dir(lean(def.axis))),
+                    ex: grid_to_aero(dir(lean(v3(1.0, 0.0, 0.0)))),
+                    ez: grid_to_aero(dir(lean(v3(0.0, 0.0, 1.0)))),
                     spin: if det < 0.0 { -1.0 } else { 1.0 },
                     width: des.widths.get(&c.pos).map_or(1.0, |&w| w.clamp(0.25, 2.0)),
                     airscrew: des.shapes.get(&c.pos).copied().unwrap_or(def.airscrew),
+                    hub_type: des.hubs.get(&c.pos).copied(),
+                    stiffness: des.stiffness.get(&c.pos).map_or(1.0, |&s| s.clamp(crate::marks::BLADE_STIFFNESS_RANGE.0 as f64, crate::marks::BLADE_STIFFNESS_RANGE.1 as f64)),
+                    lag_damping: des.lag_damping.get(&c.pos).map_or(1.0, |&d| d.clamp(crate::marks::LAG_DAMPING_RANGE.0 as f64, crate::marks::LAG_DAMPING_RANGE.1 as f64)),
                     def,
                 })
             })
@@ -1504,7 +1609,11 @@ impl Model {
         let c = |a: f64| self.eval(&Cond { alpha: a.to_radians(), mach, alt, ..Default::default() }, &mut self.fresh_stall());
         let (a, b) = (c(1.0), c(3.0));
         let dcl = b.cl - a.cl;
-        if dcl.abs() < 1e-6 {
+        // Only an airframe whose lift rises with angle of attack has one. A helicopter's fuselage and
+        // fin barely lift and can lose lift as the nose rises; dividing by that put the point metres
+        // ahead and read "unstable" for an airframe that weathervanes (2026-12, the game's preset
+        // helicopter: lift slope −0.01 per 2°, moment stable, point 3 m ahead).
+        if dcl < 1e-6 {
             return None;
         }
         // Lift increment ΔL at x ahead of the CoM gives ΔM = x·ΔL (Cm nose-up): x = c·dCm/dCL, aft when stable.
