@@ -58,6 +58,10 @@ pub const RVA_FORCE_EMITTER_DRAW: usize = 0x0034_3930;
 /// `draw_def_mesh1(def, queue+8, f64 matA[16], f64 matB[16], &c1, &c2, &c3, 0, flag)`: draws one
 /// blade for `force_emitter_draw` (call at 0x3443B2), matA = Pre_i·a3 (c38c03ff756b) [high].
 pub const RVA_DRAW_DEF_MESH1: usize = 0x0032_3680;
+/// `draw_def_mesh0`, same arguments (`def+0x4E0` mesh_0): a force emitter's hub, `force_emitter_draw`
+/// call at 0x343CD6 with matA = R_hub·a3 (c38c03ff756b; prologue checked on d854d6983591) [high].
+/// Same prologue as `draw_def_mesh1`.
+pub const RVA_DRAW_DEF_MESH0: usize = 0x0032_3360;
 /// `force_emitter_editor_draw` (vtable slot 87): the editor's highlight copy of the part (Select
 /// tool), its own blade chain calling `draw_def_mesh1` at 0x344C53 (c38c03ff756b) [high].
 pub const RVA_FORCE_EMITTER_EDITOR_DRAW: usize = 0x0034_4450;

@@ -749,3 +749,119 @@ impl SliderRow {
     }
 }
 
+
+// Dropdown rows (knowledge/editor-ui.md "Dropdown row"): the vanilla Blade Count row's calls.
+const RVA_ADD_DROPDOWN_ROW: usize = 0x0090_77E0;
+const ADD_DROPDOWN_ROW_PROLOGUE: [u8; 18] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40];
+const RVA_DROPDOWN_ADD_OPTION: usize = 0x008A_9850;
+const DROPDOWN_ADD_OPTION_PROLOGUE: [u8; 24] =
+    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC];
+const RVA_DROPDOWN_SELECT: usize = 0x008B_57A0;
+const DROPDOWN_SELECT_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x8B, 0x59, 0x70, 0x45, 0x33, 0xDB, 0x8B, 0xEA, 0x4C, 0x8B];
+/// `(panel, ctx, label (copied, ours), u32* target) -> dropdown`.
+type AddDropdownRow = unsafe extern "system" fn(usize, usize, *mut GStr, *mut u32) -> usize;
+/// `(dropdown, ctx, value, text (the callee frees it))`.
+type DropdownAddOption = unsafe extern "system" fn(usize, usize, u32, *mut GStr);
+/// `(dropdown, value)`: selects the option with that value.
+type DropdownSelect = unsafe extern "system" fn(usize, u32);
+
+/// A plugin-owned dropdown row: as `SliderRow`, the row writes the chosen option's value into
+/// `cell` every frame.
+pub struct DropdownRow {
+    cell: AtomicU32,
+    comp: AtomicUsize,
+    seen: AtomicU32,
+    label: OnceLock<(usize, u32, u32)>,
+}
+
+impl DropdownRow {
+    pub const fn new() -> DropdownRow {
+        DropdownRow { cell: AtomicU32::new(0), comp: AtomicUsize::new(0), seen: AtomicU32::new(0), label: OnceLock::new() }
+    }
+
+    /// Adds the row to `panel` for `comp` with `options` (value, text), showing `value`.
+    pub unsafe fn add(&self, comp: usize, ctx: usize, panel: usize, label: &str, options: &[(u32, &str)], value: u32) {
+        let base = MODULE_BASE.load(Ordering::Relaxed);
+        let Some(f) = fns() else { return };
+        if options.is_empty()
+            || !bytes_match(base + RVA_ADD_DROPDOWN_ROW, &ADD_DROPDOWN_ROW_PROLOGUE)
+            || !bytes_match(base + RVA_DROPDOWN_ADD_OPTION, &DROPDOWN_ADD_OPTION_PROLOGUE)
+            || !bytes_match(base + RVA_DROPDOWN_SELECT, &DROPDOWN_SELECT_PROLOGUE)
+        {
+            return;
+        }
+        self.cell.store(value, Ordering::SeqCst);
+        self.seen.store(value, Ordering::SeqCst);
+        self.comp.store(comp, Ordering::SeqCst);
+        let &(data, len, cap) = self.label.get_or_init(|| {
+            let g = gstr(f, label);
+            (g.data as usize, g.len, g.cap)
+        });
+        if data == 0 {
+            return;
+        }
+        let mut label = GStr { data: data as *mut u8, len, cap };
+        let add: AddDropdownRow = std::mem::transmute(base + RVA_ADD_DROPDOWN_ROW);
+        let dd = add(panel, ctx, &mut label, self.cell.as_ptr());
+        // The row's per-frame update reads the chosen option's value: it needs at least one.
+        if dd < PTR_MIN {
+            return;
+        }
+        let option: DropdownAddOption = std::mem::transmute(base + RVA_DROPDOWN_ADD_OPTION);
+        for &(v, text) in options {
+            let mut t = gstr(f, text);
+            option(dd, ctx, v, &mut t);
+        }
+        let select: DropdownSelect = std::mem::transmute(base + RVA_DROPDOWN_SELECT);
+        select(dd, value);
+    }
+
+    /// The part and its new value when the choice changed while that part is still selected.
+    pub unsafe fn moved(&self, editor: usize) -> Option<(usize, u32)> {
+        let comp = self.comp.load(Ordering::Relaxed);
+        let v = self.cell.load(Ordering::Relaxed);
+        if comp == 0 || v == self.seen.load(Ordering::Relaxed) || !readable(editor + OFF_SELECTED_COMP, 8) {
+            return None;
+        }
+        self.seen.store(v, Ordering::Relaxed);
+        (read_usize_at(editor + OFF_SELECTED_COMP) == comp).then_some((comp, v))
+    }
+}
+
+// Rebuilding the part panel (knowledge/editor-ui.md "Component configuration panel"): what the
+// editor does when it picks a part, without changing the selection.
+const OFF_EDITOR_PANEL: usize = 0x8F0;
+const OFF_EDITOR_UI_CTX: usize = 0x448;
+const RVA_PANEL_RESET: usize = 0x008C_9FE0;
+const PANEL_RESET_PROLOGUE: [u8; 28] =
+    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x33, 0xFF, 0x48, 0x89, 0x39, 0x48, 0x8B, 0x49, 0x30, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x08];
+const RVA_PANEL_SHOW: usize = 0x008C_ACB0;
+const PANEL_SHOW_PROLOGUE: [u8; 8] = [0x48, 0x8B, 0x41, 0x20, 0x84, 0xD2, 0x74, 0x24];
+/// Slot 67 (`+0x218`): the part's panel builder `(comp, ctx, panel)`.
+const OFF_VFN_BUILD_PANEL: usize = 0x218;
+
+/// Rebuild the selected part's panel (rows that come and go with a setting): reset the panel,
+/// run the part's builder and show it, as the editor's pick does (`0x80253A`..`0x80256D`). Only
+/// from the editor tick (not while the rows update), and only for `comp` still selected.
+pub unsafe fn rebuild_panel(editor: usize, comp: usize) -> bool {
+    let base = MODULE_BASE.load(Ordering::Relaxed);
+    if !bytes_match(base + RVA_PANEL_RESET, &PANEL_RESET_PROLOGUE) || !bytes_match(base + RVA_PANEL_SHOW, &PANEL_SHOW_PROLOGUE) {
+        return false;
+    }
+    if comp < PTR_MIN || !readable(editor + OFF_SELECTED_COMP, 8) || read_usize_at(editor + OFF_SELECTED_COMP) != comp || !readable(comp, 8) {
+        return false;
+    }
+    let vt = read_usize_at(comp);
+    if vt < PTR_MIN || !readable(vt + OFF_VFN_BUILD_PANEL, 8) {
+        return false;
+    }
+    let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_EDITOR_UI_CTX);
+    let reset: unsafe extern "system" fn(usize, usize) = std::mem::transmute(base + RVA_PANEL_RESET);
+    let show: unsafe extern "system" fn(usize, u8) = std::mem::transmute(base + RVA_PANEL_SHOW);
+    let build: unsafe extern "system" fn(usize, usize, usize) = std::mem::transmute(read_usize_at(vt + OFF_VFN_BUILD_PANEL));
+    reset(panel, ctx);
+    *(panel as *mut usize) = comp;
+    build(comp, ctx, panel);
+    show(panel, 1);
+    true
+}

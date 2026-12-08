@@ -177,7 +177,7 @@ pub unsafe fn def_name(def: usize) -> Option<String> {
 }
 
 /// A string field of a definition (data pointer, then u32 length).
-unsafe fn def_string(def: usize, off: usize) -> Option<String> {
+pub unsafe fn def_string(def: usize, off: usize) -> Option<String> {
     if !ptr_ok(def, off + 0x10) {
         return None;
     }

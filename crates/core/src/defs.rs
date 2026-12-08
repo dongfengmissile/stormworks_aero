@@ -202,6 +202,9 @@ pub struct PropDef {
     /// `force_emitter_rotation_speed`: blade revolutions per unit of shaft speed.
     pub rotation_speed: f64,
     pub blade_height: f64,
+    /// Height up the part's mesh y where the hub mesh (`mesh_0`, mast and head) starts: a tilted
+    /// mast leans about it. The blade height if there is no hub mesh.
+    pub mast_base: f64,
     pub default_pitch: i32,
     /// `force_emitter_max_force`: shaft slot mass ×1000.
     pub max_force: f64,
@@ -209,6 +212,8 @@ pub struct PropDef {
     pub mesh: String,
     /// One blade's mesh points at scale 1 (part frame, metres, blade along −x, spin about y).
     pub blade: Vec<V3>,
+    /// The blade's `.mesh` file as stored (rom or the mod's `.bin`), for drawing it bent.
+    pub blade_file: Arc<Vec<u8>>,
     /// Tip and root radius, chord at 0.75 R, metres at scale 1.
     pub radius: f64,
     pub root: f64,
@@ -1043,7 +1048,11 @@ impl Library {
                 let raw = (!p.mesh.is_empty()).then(|| bin_mesh(bytes, &p.mesh).filter(|b| mesh_triangles(b).is_some()).map(<[u8]>::to_vec).or_else(|| rom_mesh(&p.mesh))).flatten();
                 let blade = raw.as_deref().and_then(mesh_triangles).unwrap_or_default();
                 p.blade = blade.iter().flat_map(|t| t.0).collect();
+                p.blade_file = Arc::new(raw.clone().unwrap_or_default());
                 p.disc = raw.as_deref().and_then(mesh_triangle_colours).and_then(|c| disc_profile(&blade, &c)).unwrap_or_default();
+                // Air blades: the only moving piece is mesh_0 at rest.
+                let low = moving.iter().flatten().flat_map(|t| t.0).map(|v| v.y).fold(f64::INFINITY, f64::min);
+                p.mast_base = if low.is_finite() { low.min(p.blade_height) } else { p.blade_height };
                 if !p.measure() {
                     def.prop = None;
                 }
