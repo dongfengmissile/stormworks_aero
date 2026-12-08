@@ -547,7 +547,7 @@ unsafe fn force_dir(comp: usize) -> Option<[f64; 3]> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn draw_detour(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize) -> usize {
     let head = flown(c);
-    crate::rotor::hubdraw::headed(c, ma, mb, head, || tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10))))))
+    crate::rotor::hubdraw::headed(c, ma, mb, head, false, || tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10))))))
 }
 
 /// A part definition's mirror signs (x, y, z: ±1), `def+0x40`.
@@ -711,12 +711,13 @@ fn repitched(m: &[f64; 16], r1: [f64; 3], to: impl Fn(f64, [f64; 3]) -> f64) -> 
     Some(crate::math::rotated4(m, [1.0, 0.0, 0.0], to(phi, [m[0] / s, m[1] / s, m[2] / s]) - phi))
 }
 
-/// The editor's highlight copy (Select tool): widened and its mast tilted like the part itself
-/// (`a4`: the part's matrix, for hub and blades alike).
+/// The editor's highlight copy (Select tool): the modelled head in the game's hub and blades'
+/// place, or widened and its mast tilted like the part itself (`a4`: the part's matrix, for hub
+/// and blades alike).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn editor_draw_detour(c: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize) -> usize {
     let Some(orig) = ORIGINAL_EDITOR_DRAW.get() else { return 0 };
-    tilted(c, a4, a4, || widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8)))
+    crate::rotor::hubdraw::headed(c, a4, a4, flown(c), true, || tilted(c, a4, a4, || widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8))))
 }
 
 /// Run a part's draw with its blade width set for `mesh1_detour`.

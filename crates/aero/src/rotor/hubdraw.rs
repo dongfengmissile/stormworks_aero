@@ -323,6 +323,10 @@ struct Drawing {
     inp: Input,
     /// Blades the part still has (`OFF_PROP_ACTIVE`).
     active: u32,
+    /// The part, and whether this is the Select tool's highlight copy, which the game draws
+    /// without the hub's turn: posed at the azimuth the part's own draw last showed.
+    comp: usize,
+    still: bool,
 }
 
 thread_local! {
@@ -334,6 +338,8 @@ thread_local! {
     static WHY: RefCell<HashMap<usize, &'static str>> = RefCell::new(HashMap::new());
     /// A cut coaxial part drawing without a head: its variant, matrices and the cut-out remainder.
     static REST: RefCell<Option<Rest>> = const { RefCell::new(None) };
+    /// Each part's hub azimuth as its own draw last posed it, for the highlight copy (`still`).
+    static AZIMUTHS: RefCell<HashMap<usize, f64>> = RefCell::new(HashMap::new());
 }
 
 fn row(m: &[f64; 16], i: usize) -> [f64; 3] {
@@ -375,10 +381,13 @@ fn world(xf: &Xf, part: &[f64; 16]) -> [f64; 16] {
     })
 }
 
-/// Run a part's draw with its head, if it has one and the plugin flies it.
-pub(crate) unsafe fn headed(c: usize, ma: usize, mb: usize, flown: bool, draw: impl FnOnce() -> usize) -> usize {
-    let d = if flown { std::panic::catch_unwind(|| drawing(c, ma, mb)).unwrap_or(Err(Why::Log("panicked"))) } else if is_rotor(c) { Err(Why::Log("the plugin does not fly this part")) } else { Err(Why::Quiet) };
-    why(c, d.as_ref().map(|_| ()).map_err(|w| *w));
+/// Run a part's draw with its head, if it has one and the plugin flies it. `still`: the Select
+/// tool's highlight copy (`force_emitter_editor_draw`), drawn without the hub's turn.
+pub(crate) unsafe fn headed(c: usize, ma: usize, mb: usize, flown: bool, still: bool, draw: impl FnOnce() -> usize) -> usize {
+    let d = if flown { std::panic::catch_unwind(|| drawing(c, ma, mb).map(|d| Drawing { still, ..d })).unwrap_or(Err(Why::Log("panicked"))) } else if is_rotor(c) { Err(Why::Log("the plugin does not fly this part")) } else { Err(Why::Quiet) };
+    if !still {
+        why(c, d.as_ref().map(|_| ()).map_err(|w| *w));
+    }
     let Ok(d) = d else {
         let rest = std::panic::catch_unwind(|| rest_of(c, ma, mb)).ok().flatten();
         if rest.is_none() {
@@ -547,7 +556,7 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
     }
     let read = |p: usize| (p as *const [f64; 16]).read_unaligned();
     let (pa, pb) = (read(ma), read(mb));
-    Ok(Drawing { variant, inp: inputs(c, &head.kit, &pa, tilt, s), head, s, pa, pb, active: read_u32_at(c + OFF_PROP_ACTIVE) })
+    Ok(Drawing { variant, inp: inputs(c, &head.kit, &pa, tilt, s), head, s, pa, pb, active: read_u32_at(c + OFF_PROP_ACTIVE), comp: c, still: false })
 }
 
 /// The kit's inputs for a part (all but the azimuth): the plugin's blade angle and the cyclic
@@ -626,7 +635,19 @@ pub(crate) unsafe fn draw_hub(variant: usize, q: usize, ma: usize, mb: usize, a5
         (-x[2]).atan2(x[0])
     };
     let (ha, hb) = (read(ma), read(mb));
-    let (az_a, az_b) = (azimuth(&ha, &d.pa), azimuth(&hb, &d.pb));
+    let (az_a, az_b) = AZIMUTHS.with(|m| {
+        let mut m = m.borrow_mut();
+        if d.still {
+            let az = m.get(&d.comp).copied().unwrap_or(0.0);
+            return (az, az);
+        }
+        if m.len() > 4096 {
+            m.clear(); // dead parts
+        }
+        let az = (azimuth(&ha, &d.pa), azimuth(&hb, &d.pb));
+        m.insert(d.comp, az.0);
+        az
+    });
     let head = &d.head;
     let (pa, _) = hubmodel::pose(&head.kit, &Input { azimuth: az_a, ..d.inp });
     let (pb, _) = hubmodel::pose(&head.kit, &Input { azimuth: az_b, ..d.inp });
