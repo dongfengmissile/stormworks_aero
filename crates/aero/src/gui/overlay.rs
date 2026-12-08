@@ -1523,6 +1523,32 @@ impl Overlay {
                     ));
                 }
                 kv(ui, "Blades", &format!("{blades} x {:.2} m", geom.radius));
+                if u.def.rotor() {
+                    let t = self.des.tilts.get(&c.pos).copied().unwrap_or(0.0);
+                    kv(ui, "Mast tilt", &if t == 0.0 { "none".into() } else { format!("{:.0} deg {}", t.abs(), if t > 0.0 { "forward" } else { "back" }) });
+                    if ui.is_item_hovered() {
+                        hover_tip(ui, "Set in the part's own settings (Mast Tilt). Forward is the part's front, the way forward cyclic tilts the disc. The mast leans from where it leaves the base block, so the hub moves a little with it; mast and blades are drawn tilted, the base block stays. Saved on the part.");
+                    }
+                }
+                if !u.airscrew {
+                    let hub = crate::physics::prop::Hub::of(self.des.hubs.get(&c.pos).copied()).name();
+                    kv(ui, "Hub", &hub);
+                    if ui.is_item_hovered() {
+                        hover_tip(ui, "Set in the part's own settings (Hub Type). How the blades are held at the hub, which sets how hard the rotor head turns the airframe when the disc tilts. Teetering (Robinson, Huey): none, the gentlest and slowest response. Articulated (Puma, Black Hawk): a little. Hingeless (Bo 105, Lynx), the default: about four times articulated, for quick, crisp response and strong damping, but more nose-up with speed and more twitch in gusts. Coaxial (lower/upper): articulated Kamov heads for stacked rotors; only the lower one keeps the top power connection. Saved on the part.");
+                    }
+                    let st = self.des.stiffness.get(&c.pos).copied().unwrap_or(1.0);
+                    kv(ui, "Blade stiffness", &format!("{:.0}%", st * 100.0));
+                    if ui.is_item_hovered() {
+                        hover_tip(ui, "Set in the part's own settings (Blade Stiffness), against a typical blade. A hingeless hub's blades bend instead of hinging, so on that hub this scales how hard the rotor head turns the airframe. On every hub it sets how far the drawn blades droop when stopped, and on a hingeless one how much they cone. Saved on the part.");
+                    }
+                    if crate::physics::prop::Hub::of(self.des.hubs.get(&c.pos).copied()) != crate::physics::prop::Hub::Teetering {
+                        let ld = self.des.lag_damping.get(&c.pos).copied().unwrap_or(1.0);
+                        kv(ui, "Lag damping", &format!("{:.0}%", ld * 100.0));
+                        if ui.is_item_hovered() {
+                            hover_tip(ui, "Set in the part's own settings (Lag Damping), against the hub's own: the hydraulic lag dampers of an articulated or coaxial head, the blades' own damping on a hingeless one. The blades swing forward and back in the disc (lead-lag); with three or more blades that swing moves the rotor's centre of mass round the shaft. On the ground a soft undercarriage can rock in step with it and the two feed each other, worse each turn: ground resonance, which can shake the vehicle apart at some rotor speeds. Damping here and in the undercarriage holds it. Teetering heads are stiff in the disc plane and cannot do it. Saved on the part.");
+                        }
+                    }
+                }
                 kv(ui, "Position", &format!("{}, {}, {}", c.pos[0], c.pos[1], c.pos[2]));
             }
         }
@@ -1558,7 +1584,7 @@ impl Overlay {
                 }
                 let need = p - setting;
                 let out = !(-1.0..=1.0).contains(&need);
-                let vals = [format!("{need:.2}"), format!("{:.1}°", (crate::physics::model::BLADE_PITCH_RAD * p).to_degrees()), format!("{:.1} kN", thrust / 1000.0), format!("{:.0} kW", power / 1000.0)];
+                let vals = [format!("{need:.2}"), format!("{:.1}°", crate::physics::model::blade_pitch(p, u.airscrew).to_degrees()), format!("{:.1} kN", thrust / 1000.0), format!("{:.0} kW", power / 1000.0)];
                 for (i, v) in vals.iter().enumerate() {
                     ui.table_set_column_index(1 + i);
                     right(ui, v, if i > 0 { None } else if out { Some(WARN) } else { Some(CL_COLOR) });

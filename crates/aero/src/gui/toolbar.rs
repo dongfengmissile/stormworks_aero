@@ -430,14 +430,61 @@ pub(crate) static ORIGINAL_PROP_PANEL: std::sync::OnceLock<PartPanel> = std::syn
 
 /// Blade width, % of the part's own.
 static WIDTH: SliderRow = SliderRow::new();
+/// Rotor mast tilt, degrees (+ toward the part's front, the way forward cyclic tilts the disc).
+static TILT: SliderRow = SliderRow::new();
+/// Rotor hub type: `Hub::ALL` in order.
+static HUB: DropdownRow = DropdownRow::new();
+/// Blade count of a teetering rotor: only 2 (replaces the game's 2..8 row).
+static BLADES: DropdownRow = DropdownRow::new();
+/// The game's Blade Count row is added when this byte of the def's mesh object is set
+/// (`cmp byte [*def+0x580], 0` at `0x3450A6` on `22e792753489`, these bytes) [high].
+const BLADE_ROW_TEST: usize = 0x0034_50A6;
+const BLADE_ROW_TEST_BYTES: [u8; 7] = [0x44, 0x38, 0xA0, 0x80, 0x05, 0x00, 0x00];
+/// Rotor blade stiffness, % of a typical blade's.
+static STIFF: SliderRow = SliderRow::new();
+/// Rotor lag damping, % of the hub's own (not on teetering heads).
+static LAG: SliderRow = SliderRow::new();
+/// Blade length, the game's own setting (`comp+0x294`, the blades drawn at `0.8 + 0.4 x` their
+/// size), shown as the game shows it (`x` in %), 0..400 % instead of the game's 0..100 %.
+static LENGTH: SliderRow = SliderRow::new();
+const LENGTH_MAX: f32 = 400.0;
+/// Definition flag of the parts the game gives its own Blade Length row (the coaxial rotors).
+const DEF_FLAG_LENGTH_ROW: u32 = 0x4000_0000;
 
 pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, panel: usize) {
     let Some(orig) = ORIGINAL_PROP_PANEL.get() else { return };
+    // The game's own Blade Length row (coaxial rotors, 0..100 %) would clamp a longer blade and
+    // write it back every frame: its flag is cleared while the game builds the panel and ours is
+    // added instead. The workbench builds panels on the main thread, with the sim stopped.
+    let flags = if readable(comp + 0x58, 8) { read_usize_at(comp + 0x58) + crate::offsets::OFF_DEF_PROP_FLAGS } else { 0 };
+    let had = flags >= PTR_MIN && readable(flags, 4) && read_u32_at(flags) & DEF_FLAG_LENGTH_ROW != 0;
+    if had {
+        *(flags as *mut u32) &= !DEF_FLAG_LENGTH_ROW;
+    }
+    // A teetering rotor has two blades: the game's 2..8 row is left out the same way (its test
+    // byte cleared) and `add_prop_rows` adds one with only 2.
+    let base = stormworks_core::state::MODULE_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    let teeter = teetering(comp) && crate::hook::verify(base + BLADE_ROW_TEST, &BLADE_ROW_TEST_BYTES);
+    let test = if teeter { read_usize_at(comp + 0x58) } else { 0 };
+    let test = if test >= PTR_MIN && readable(test, 8) { read_usize_at(test) + crate::offsets::OFF_DEF_MESH1 } else { 0 };
+    let shown = test >= PTR_MIN && readable(test, 1) && *(test as *const u8) != 0;
+    if teeter {
+        *((comp + crate::offsets::OFF_PROP_BLADES) as *mut u32) = 2;
+    }
+    if shown {
+        *(test as *mut u8) = 0;
+    }
     orig(comp, ctx, panel);
-    let _ = std::panic::catch_unwind(|| add_width_row(comp, ctx, panel));
+    if shown {
+        *(test as *mut u8) = 1;
+    }
+    if had {
+        *(flags as *mut u32) |= DEF_FLAG_LENGTH_ROW;
+    }
+    let _ = std::panic::catch_unwind(|| add_prop_rows(comp, ctx, panel));
 }
 
-unsafe fn add_width_row(comp: usize, ctx: usize, panel: usize) {
+unsafe fn add_prop_rows(comp: usize, ctx: usize, panel: usize) {
     if !readable(comp + 0x58, 8) {
         return;
     }
@@ -450,18 +497,118 @@ unsafe fn add_width_row(comp: usize, ctx: usize, panel: usize) {
     if mesh < PTR_MIN || !readable(mesh + crate::offsets::OFF_DEF_MESH1, 8) || read_usize_at(mesh + crate::offsets::OFF_DEF_MESH1) == 0 {
         return;
     }
-    let w = crate::marks::get(comp).and_then(|m| m.blade_width).unwrap_or(1.0);
+    let mark = crate::marks::get(comp).unwrap_or_default();
+    if teetering(comp) {
+        BLADES.add(comp, ctx, panel, "Blade Count", &[(2, "2 Blades")], 2);
+    }
+    if readable(comp + crate::offsets::OFF_PROP_LENGTH, 4) {
+        let l = f32::from_bits(read_u32_at(comp + crate::offsets::OFF_PROP_LENGTH));
+        let l = if l.is_finite() { (l * 100.0).round().clamp(0.0, LENGTH_MAX) } else { 50.0 };
+        LENGTH.add(comp, ctx, panel, "Blade Length", "%.0f%%", l, (0.0, LENGTH_MAX, 1.0));
+    }
+    let w = mark.blade_width.unwrap_or(1.0);
     let (lo, hi) = crate::marks::BLADE_WIDTH_RANGE;
     WIDTH.add(comp, ctx, panel, "Blade Width", "%.0f%%", (w * 100.0).round(), (lo * 100.0, hi * 100.0, 5.0));
+    // Rotors (cyclic and collective: `PropDef::rotor`), not propellers or tail rotors; a coaxial
+    // head stacks on the shaft, so it has no tilt.
+    let coaxial = mark.hub.is_some_and(crate::physics::prop::Hub::coaxial);
+    if read_u32_at(def + crate::offsets::OFF_DEF_PROP_FLAGS) & 4 == 0 && !coaxial {
+        let (lo, hi) = crate::marks::MAST_TILT_RANGE;
+        TILT.add(comp, ctx, panel, "Mast Tilt", "%.0f deg", mark.mast_tilt.unwrap_or(0.0).round(), (lo, hi, 1.0));
+    }
+    // Parts flown as rotors (flapping blades): the shape choice, else rotors with cyclic.
+    if mark.airscrew.map_or(read_u32_at(def + crate::offsets::OFF_DEF_PROP_FLAGS) & 4 == 0, |a| !a) {
+        use crate::physics::prop::Hub;
+        // The coaxial heads only on parts with a top power connection to stack on.
+        let stacks = top_connection(def);
+        let opts: Vec<(u32, &str)> = Hub::ALL.iter().enumerate().filter(|(_, h)| stacks || !h.coaxial() || mark.hub == Some(**h)).map(|(i, h)| (i as u32, h.name())).collect();
+        let hub = Hub::of(mark.hub);
+        let v = Hub::ALL.iter().position(|&x| x == hub).unwrap_or(0) as u32;
+        HUB.add(comp, ctx, panel, "Hub Type", &opts, v);
+        let (lo, hi) = crate::marks::BLADE_STIFFNESS_RANGE;
+        STIFF.add(comp, ctx, panel, "Blade Stiffness", "%.0f%%", (mark.blade_stiffness.unwrap_or(1.0) * 100.0).round(), (lo * 100.0, hi * 100.0, 5.0));
+        if hub != Hub::Teetering {
+            let (lo, hi) = crate::marks::LAG_DAMPING_RANGE;
+            LAG.add(comp, ctx, panel, "Lag Damping", "%.0f%%", (mark.lag_damping.unwrap_or(1.0) * 100.0).round(), (lo * 100.0, hi * 100.0, 5.0));
+        }
+    }
+}
+
+/// A bladed part flown as a rotor with the teetering head (it takes two blades).
+unsafe fn teetering(comp: usize) -> bool {
+    if comp < PTR_MIN || !readable(comp + 0x58, 8) {
+        return false;
+    }
+    let def = read_usize_at(comp + 0x58);
+    if def < PTR_MIN || !readable(def + crate::offsets::OFF_DEF_PROP_FLAGS, 4) {
+        return false;
+    }
+    let flags = read_u32_at(def + crate::offsets::OFF_DEF_PROP_FLAGS);
+    let mark = crate::marks::get(comp).unwrap_or_default();
+    flags & 2 == 0 && mark.airscrew.map_or(flags & 4 == 0, |a| !a) && crate::physics::prop::Hub::of(mark.hub) == crate::physics::prop::Hub::Teetering
+}
+
+/// A coaxial rotor part with a top power connection (`rotor_coaxial_*` but the `_end` parts):
+/// `def.flags & 0x40000000`, knowledge/vehicle-model.md "Top power connection".
+unsafe fn top_connection(def: usize) -> bool {
+    read_u32_at(def + crate::offsets::OFF_DEF_PROP_FLAGS) & DEF_FLAG_LENGTH_ROW != 0 && crate::game::editor::def_name(def).is_some_and(|n| !n.ends_with("_end"))
 }
 
 /// Editor tick: a moved slider sets the selected part's mark (the workbench re-reads it).
 pub(crate) unsafe fn panel_rows_tick(editor: usize) {
+    if let Some((comp, v)) = LENGTH.moved(editor) {
+        if readable(comp + crate::offsets::OFF_PROP_LENGTH, 4) {
+            *((comp + crate::offsets::OFF_PROP_LENGTH) as *mut f32) = v.round().clamp(0.0, LENGTH_MAX) / 100.0;
+        }
+    }
     if let Some((comp, v)) = WIDTH.moved(editor) {
         let (lo, hi) = crate::marks::BLADE_WIDTH_RANGE;
         let w = ((v).round() / 100.0).clamp(lo, hi);
         let mut m = crate::marks::get(comp).unwrap_or_default();
         m.blade_width = (w != 1.0).then_some(w);
+        crate::marks::set(comp, Some(m), true);
+    }
+    if let Some((comp, v)) = TILT.moved(editor) {
+        let (lo, hi) = crate::marks::MAST_TILT_RANGE;
+        let d = v.round().clamp(lo, hi);
+        let mut m = crate::marks::get(comp).unwrap_or_default();
+        m.mast_tilt = (d != 0.0).then_some(d);
+        crate::marks::set(comp, Some(m), true);
+    }
+    if let Some((comp, v)) = HUB.moved(editor) {
+        use crate::physics::prop::Hub;
+        let mut m = crate::marks::get(comp).unwrap_or_default();
+        let rows = |h: Option<Hub>| (Hub::of(h).coaxial(), Hub::of(h) == Hub::Teetering);
+        let was = rows(m.hub);
+        m.hub = Hub::ALL.get(v as usize).copied();
+        if m.hub.is_some_and(Hub::coaxial) {
+            m.mast_tilt = None;
+        }
+        let now = rows(m.hub);
+        crate::marks::set(comp, Some(m), true);
+        // The Mast Tilt row comes and goes with the coaxial heads, the 2..8 Blade Count row with
+        // the teetering one (which sets 2 blades): build the panel again.
+        if now != was && !stormworks_core::toolbar::rebuild_panel(editor, comp) {
+            crate::logging::log_line("part panel: not rebuilt (unknown game build); select the part again to see Mast Tilt and Blade Count change");
+        }
+    }
+    if let Some((comp, _)) = BLADES.moved(editor) {
+        if readable(comp + crate::offsets::OFF_PROP_BLADES, 4) {
+            *((comp + crate::offsets::OFF_PROP_BLADES) as *mut u32) = 2;
+        }
+    }
+    if let Some((comp, v)) = STIFF.moved(editor) {
+        let (lo, hi) = crate::marks::BLADE_STIFFNESS_RANGE;
+        let b = (v.round() / 100.0).clamp(lo, hi);
+        let mut m = crate::marks::get(comp).unwrap_or_default();
+        m.blade_stiffness = (b != 1.0).then_some(b);
+        crate::marks::set(comp, Some(m), true);
+    }
+    if let Some((comp, v)) = LAG.moved(editor) {
+        let (lo, hi) = crate::marks::LAG_DAMPING_RANGE;
+        let d = (v.round() / 100.0).clamp(lo, hi);
+        let mut m = crate::marks::get(comp).unwrap_or_default();
+        m.lag_damping = (d != 1.0).then_some(d);
         crate::marks::set(comp, Some(m), true);
     }
 }
