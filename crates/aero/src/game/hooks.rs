@@ -22,6 +22,7 @@ unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, 
     // A panic cannot unwind out of an extern "system" fn: contain it here.
     let _ = std::panic::catch_unwind(|| crate::game::editor::on_tick(a1));
     let _ = std::panic::catch_unwind(|| crate::gui::toolbar::panel_rows_tick(a1));
+    let _ = std::panic::catch_unwind(|| crate::rotor::coaxport::editor_tick(a1));
     let _ = std::panic::catch_unwind(|| stormworks_core::toolbar::on_tick(a1));
 }
 
@@ -142,6 +143,7 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
     install_paint_hook();
     install_tint_hooks();
     install_blur_hooks();
+    crate::rotor::coaxport::install(stormworks_core::state::MODULE_BASE.load(Ordering::Relaxed));
     if let Err(e) = crate::fx::draw::install(MODULE_BASE.load(Ordering::SeqCst)) {
         log_line(&e);
     }

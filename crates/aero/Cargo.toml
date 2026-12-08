@@ -13,6 +13,7 @@ logging = ["stormworks_core/logging"]
 
 [dependencies]
 stormworks_core = { path = "../core", features = ["swml"] }
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 minhook = "0.9"

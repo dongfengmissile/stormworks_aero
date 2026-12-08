@@ -83,6 +83,7 @@ pub(crate) unsafe extern "system" fn finalize_detour(def: usize, fs: usize, evq:
     let Some(orig) = ORIGINAL_FINALIZE.get() else { return 0 };
     let r = orig(def, fs, evq, a4, a5, a6);
     let _ = std::panic::catch_unwind(|| build(def, evq));
+    let _ = std::panic::catch_unwind(|| crate::rotor::hubdraw::strip_base(def, evq));
     r
 }
 

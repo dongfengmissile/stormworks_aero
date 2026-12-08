@@ -186,7 +186,13 @@ pub extern "C" fn swml_ready() -> bool {
 /// Mod loader: out of the game, so the DLL can be freed (and a new build loaded).
 #[no_mangle]
 pub extern "C" fn swml_unload() -> bool {
-    stormworks_core::unload::unload(|| unsafe { crate::game::hooks::restore_jet_slot() }, crate::game::flight::restore_air_constants)
+    stormworks_core::unload::unload(
+        || unsafe {
+            crate::game::hooks::restore_jet_slot();
+            crate::game::midhook::restore_all();
+        },
+        crate::game::flight::restore_air_constants,
+    )
 }
 
 #[no_mangle]

@@ -546,7 +546,8 @@ unsafe fn force_dir(comp: usize) -> Option<[f64; 3]> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn draw_detour(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize) -> usize {
-    tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10)))))
+    let head = flown(c);
+    crate::rotor::hubdraw::headed(c, ma, mb, head, || tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10))))))
 }
 
 /// A part definition's mirror signs (x, y, z: ±1), `def+0x40`.
@@ -622,6 +623,17 @@ unsafe fn flexing(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn mesh0_detour(def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let Some(orig) = ORIGINAL_MESH0.get() else { return 0 };
+    // A modelled head draws in the hub's place (`hubdraw`).
+    match std::panic::catch_unwind(|| crate::rotor::hubdraw::draw_hub(def, q, ma, mb, a5, a6, a7, a8, a9)) {
+        Ok(Some(r)) => return r,
+        Ok(None) => {}
+        Err(_) => {
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                log_line("rotor head: the head's draw panicked: hub drawn as the game's");
+            }
+        }
+    }
     match lean_of(def) {
         Some((la, lb)) if readable(ma, 128) && readable(mb, 128) => {
             let (a, b) = (la.matrix(&(ma as *const [f64; 16]).read_unaligned()), lb.matrix(&(mb as *const [f64; 16]).read_unaligned()));
@@ -757,13 +769,16 @@ pub(crate) unsafe extern "system" fn mesh1_detour(def: usize, q: usize, ma: usiz
         Some((_, rise)) => BladeFlex { a: Flap { cone: f.a.cone - rise, ..f.a }, b: Flap { cone: f.b.cone - rise, ..f.b }, ..f },
         None => f,
     });
-    let draw = |a: usize, b: usize| match bent.and_then(|(block, _)| crate::rotor::bentblades::with_variant(def, block, |v| orig(v, q, a, b, a5, a6, a7, a8, a9))) {
+    // A modelled head draws its own blades (`hubdraw::draw_hub`): the game's are read, not drawn.
+    let headed = crate::rotor::hubdraw::active(def);
+    let draw = |a: usize, b: usize| match bent.filter(|_| !headed).and_then(|(block, _)| crate::rotor::bentblades::with_variant(def, block, |v| orig(v, q, a, b, a5, a6, a7, a8, a9))) {
         Some(r) => r,
+        None if headed => 0,
         None => orig(def, q, a, b, a5, a6, a7, a8, a9),
     };
     // Other parts' meshes (14 callers): straight through, no memory checks.
     if !(tilt.is_some() || flex.is_some() || widen || pitch || flat > 0.0) || !readable(ma, 128) || !readable(mb, 128) {
-        return orig(def, q, ma, mb, a5, a6, a7, a8, a9);
+        return if headed { 0 } else { orig(def, q, ma, mb, a5, a6, a7, a8, a9) };
     }
     if !(widen || pitch || flat > 0.0) {
         let pair = match (tilt, flex) {
@@ -942,7 +957,7 @@ pub(crate) unsafe extern "system" fn push232_detour(
         return orig(a1, a2, a3, a4, ma, mb, bounds, light, c1, c2, c3, a12, a13, a14, a15, a16);
     }
     let s = slot((tag >> 8) & 0x7FFF);
-    let is_blade = a2 == s.blade || crate::rotor::bentblades::holds(s.base, a2);
+    let is_blade = a2 == s.blade || crate::rotor::bentblades::holds(s.base, a2) || crate::rotor::hubdraw::holds_blade(s.base, a2);
     if tag & COPY == 0 {
         if is_blade {
             return 0; // the sharp blade, replaced by the copies (its shadow stays)
