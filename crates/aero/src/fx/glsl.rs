@@ -340,6 +340,31 @@ float overlap(float a, float b, float c, float d) {
     return max(0.0, min(b, d) - max(a, c));
 }
 
+// The ring slab at radius r: its depth along the shaft and its middle (tip radii).
+vec2 slab_at(float r) {
+    float fr = min(r * 48.0 - 0.5, 47.0);
+    int i = int(floor(fr));
+    float u = i < 0 ? 0.0 : fr - float(i);
+    return mix(slabs[clamp(i, 0, 47)].xy, slabs[min(i + 1, 47)].xy, u);
+}
+
+// How much of a blade slab a ray step passes through: the slab's weight across its depth (1 in
+// the middle half, falling to 0 at 3/4 of the depth either side) averaged over the step's span
+// h0..h1 of height above the slab's middle. Exact for any step length, so a thin coned slab is
+// not missed or hit by turns between steps (that showed as concentric rings).
+float slab_int(float h, float a, float b) {
+    float x = abs(h);
+    float g = x <= a ? x : (x < b ? a + ((b - a) * (b - a) - (b - x) * (b - x)) / (2.0 * (b - a)) : 0.5 * (a + b));
+    return h < 0.0 ? -g : g;
+}
+float slab_weight(float h0, float h1, float depth) {
+    float a = 0.25 * depth;
+    float b = 0.75 * depth;
+    float dh = h1 - h0;
+    if (abs(dh) < 1e-3 * depth) return 1.0 - clamp((abs(0.5 * (h0 + h1)) - a) / (b - a), 0.0, 1.0);
+    return (slab_int(h1, a, b) - slab_int(h0, a, b)) / dh;
+}
+
 // The game's sun term (light.glslf: diffuse + GGX specular, l·n applied twice to the specular).
 vec3 lit(vec3 dir, vec3 rgb, vec3 n, vec3 v, vec3 albedo, float gloss) {
     float l_dot_n = max(0.0, -dot(dir, n));
@@ -417,10 +442,10 @@ void main() {
         int hi = min(i + 1, 47);
         vec4 ring = mix(rings[lo], i + 1 < 48 ? rings[hi] : vec4(rings[lo].rgb, 0.0), u);
         if (ring.a <= 0.0) continue;
-        vec2 slab = mix(slabs[lo].xy, slabs[hi].xy, u);
-        float depth = max(slab.x, 1e-4);
-        float dz = abs(p.z - slab.y);
-        float wz = 1.0 - smoothstep(0.25 * depth, 0.75 * depth, dz);
+        float depth = max(mix(slabs[lo].x, slabs[hi].x, u), 1e-4);
+        vec3 p0 = p - 0.5 * dt * d;
+        vec3 p1 = p + 0.5 * dt * d;
+        float wz = slab_weight(p0.z - slab_at(length(p0.xy)).y, p1.z - slab_at(length(p1.xy)).y, depth);
         if (wz <= 0.0) continue;
         float streak = mix(1.0, 0.55 + 0.9 * noise(vec2(r * 55.0 + waver, 0.5)), streaky);
         // Time-averaged cover: each blade smeared over the angle it turned through. Past 3/4 of

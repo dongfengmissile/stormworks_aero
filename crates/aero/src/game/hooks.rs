@@ -354,6 +354,22 @@ unsafe fn install_blur_hooks() {
     } else {
         log_line("draw_def_mesh1 prologue mismatch: blades drawn at their own width");
     }
+    // Bent blades: the game loads the plugin's bent copies of each blade mesh with the definitions.
+    if crate::hook::verify(base + crate::rotor::bentblades::RVA_FINALIZE, &crate::rotor::bentblades::FINALIZE_PROLOGUE) {
+        if let Some(o) = hook(crate::rotor::bentblades::RVA_FINALIZE, crate::rotor::bentblades::finalize_detour as *mut c_void) {
+            let _ = crate::rotor::bentblades::ORIGINAL_FINALIZE.set(std::mem::transmute::<*mut c_void, crate::rotor::bentblades::Finalize>(o));
+        }
+    } else {
+        log_line("definition_finalize_variant prologue mismatch: blades drawn straight");
+    }
+    // Mast tilt: the hub and mast lean with the blades.
+    if crate::hook::verify(base + RVA_DRAW_DEF_MESH0, &DRAW_DEF_MESH1_PROLOGUE) {
+        if let Some(o) = hook(RVA_DRAW_DEF_MESH0, crate::rotor::blur::mesh0_detour as *mut c_void) {
+            let _ = crate::rotor::blur::ORIGINAL_MESH0.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Mesh1Draw>(o));
+        }
+    } else {
+        log_line("draw_def_mesh0 prologue mismatch: a tilted mast's hub is drawn upright");
+    }
     log_line("rotor blur hooks installed");
 }
 
@@ -481,6 +497,9 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
     let r = original(comp, a2, a3, a4, a5, a6, a7, a8);
     if let Some(w) = w_in {
         let _ = std::panic::catch_unwind(|| crate::game::flight::prop_after_tick(comp, w));
+        if w.abs() > 0.01 {
+            keep_hub_awake(comp, a3);
+        }
     }
     if let (Some(before), Some(w)) = (angle, w_in) {
         true_spin(comp, before, w);
@@ -488,6 +507,42 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
         let _ = std::panic::catch_unwind(|| crate::rotor::blur::track_hinge(comp, step as f64));
     }
     r
+}
+
+/// `physics_scene_queue_set_activate(scene, physics object)` (knowledge/vehicle-model.md, "Sleep").
+const RVA_QUEUE_ACTIVATE: usize = 0x001A_7810;
+const QUEUE_ACTIVATE_PROLOGUE: [u8; 24] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x48, 0x8D, 0x79, 0x30, 0xB9, 0x18];
+/// A rotating-hub rotor's hub physics object; its btRigidBody, and there the activation state
+/// (i32: 2 asleep, 3 wants to sleep, 4 never sleeps) and the time it has been still (f64).
+const OFF_PROP_HUB_OBJECT: usize = 0x2F8;
+const OFF_OBJECT_BODY: usize = 184;
+const OFF_RB_ACTIVATION: usize = 0x1B0;
+const OFF_RB_STILL_TIME: usize = 0x1B8;
+
+/// A turning rotor's hub must not sleep: the game turns it by a hinge motor, which never wakes
+/// it, so a slow rotor on a vehicle at rest stops turning on screen once Bullet puts the hub to
+/// sleep (0.5 rad/s for 2 s). Waking the hub keeps its whole vehicle awake (one island).
+unsafe fn keep_hub_awake(comp: usize, scene: usize) {
+    use crate::memory::{bytes_match, readable, PTR_MIN};
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let base = MODULE_BASE.load(Ordering::Relaxed);
+    if !*OK.get_or_init(|| bytes_match(base + RVA_QUEUE_ACTIVATE, &QUEUE_ACTIVATE_PROLOGUE)) || scene < PTR_MIN || !readable(comp + OFF_PROP_HUB_OBJECT, 8) {
+        return;
+    }
+    let hub = read_usize_at(comp + OFF_PROP_HUB_OBJECT);
+    if hub < PTR_MIN || !readable(hub + OFF_OBJECT_BODY, 8) {
+        return;
+    }
+    let rb = read_usize_at(hub + OFF_OBJECT_BODY);
+    if rb < PTR_MIN || !readable(rb + OFF_RB_ACTIVATION, 16) {
+        return;
+    }
+    let state = crate::memory::read_u32_at(rb + OFF_RB_ACTIVATION);
+    let still = ((rb + OFF_RB_STILL_TIME) as *const f64).read_unaligned();
+    if matches!(state, 2 | 3) || (state == 1 && still > 1.0) {
+        let activate: unsafe extern "system" fn(usize, usize) -> usize = std::mem::transmute(base + RVA_QUEUE_ACTIVATE);
+        activate(scene, hub);
+    }
 }
 
 /// Air props and rotors drawn at their real speed (shaft RPS × rotation_speed rev/s). The game

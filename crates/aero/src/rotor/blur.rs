@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::logging::log_line;
 use crate::math::{v3, V3};
+use crate::rotor::bladepose::{game_input, plugin_pitch, unclamped, unit, CyclicFit, Flap, Lean, Pitch};
 use crate::memory::{read_u32_at, read_usize_at, readable};
 use crate::offsets::*;
 
@@ -31,6 +32,8 @@ type PushDither = unsafe extern "system" fn(usize, usize, usize, usize, usize, u
 pub(crate) static ORIGINAL_DRAW: OnceLock<ClassDraw> = OnceLock::new();
 pub(crate) type Mesh1Draw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 pub(crate) static ORIGINAL_MESH1: OnceLock<Mesh1Draw> = OnceLock::new();
+/// `draw_def_mesh0`: same arguments as `draw_def_mesh1`.
+pub(crate) static ORIGINAL_MESH0: OnceLock<Mesh1Draw> = OnceLock::new();
 pub(crate) type EditorDraw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 pub(crate) static ORIGINAL_EDITOR_DRAW: OnceLock<EditorDraw> = OnceLock::new();
 pub(crate) static ORIGINAL_232: OnceLock<Push232> = OnceLock::new();
@@ -116,12 +119,12 @@ const MAX_COPIES: usize = 40;
 /// Sweep (rad) at which a propeller is a disc alone (its sharp blades dropped), or a little under
 /// the angle between blades if that is less; the disc fades in from `MIN_SWEEP`.
 const DISC_FULL_SWEEP: f64 = 0.6;
-/// One side of a disc for the shader (`fxglsl::DISC_FRAGMENT`), per ring: linear colour and the
+/// One side of a disc for the shader (`fx::glsl::DISC_FRAGMENT`), per ring: linear colour and the
 /// share one blade covers; the blades' face normal there (across the ring, along the disc's up,
 /// along the turn).
 pub(crate) type DiscRings = [[f32; 4]; crate::defs::DISC_BANDS];
 
-/// A blurred propeller drawn as a see-through disc (`fxdraw`), placed on its body where the game
+/// A blurred propeller drawn as a see-through disc (`fx::draw`), placed on its body where the game
 /// draws that body. Its fixed frame: `up` (the blade mesh's +y) and `ref` across it; angles turn
 /// from `ref` towards `up × ref`.
 #[derive(Clone, Copy)]
@@ -155,7 +158,7 @@ pub(crate) struct Disc {
 /// A blade's matrices as `mesh1_detour` gets them: this build's and the last.
 type BladePair = ([f64; 16], [f64; 16]);
 
-/// The discs by part, from the latest frame builds (update thread), drawn by `fxdraw`.
+/// The discs by part, from the latest frame builds (update thread), drawn by `fx::draw`.
 static DISCS: LazyLock<Mutex<HashMap<usize, Disc>>> = LazyLock::new(Default::default);
 /// Largest move (mm) of a disc's hub within its body between frame builds since the last log: 0
 /// when the hub and body poses read at the build are of one moment.
@@ -174,9 +177,10 @@ fn to_local(m: &[f64; 16], d: V3) -> V3 {
 }
 
 /// From the first blade's matrices (`ba` this build, `bb` the last; `mesh1_detour`): where the
-/// disc is and how it turns. `up`: the part's y (the blade mesh's +y) in the world.
+/// disc is and how it turns. `up`: the part's y (the blade mesh's +y) in the world, or the plane
+/// the tips ride in when the blades flap, and `cone` their coning toward it (rad).
 #[allow(clippy::too_many_arguments)]
-fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, shape: &DiscShape, blades: u32, paint: [u32; 3], forced: bool, fade: f32, sweep: f64) {
+fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, cone: f64, shape: &DiscShape, blades: u32, paint: [u32; 3], forced: bool, fade: f32, sweep: f64) {
     let body = unsafe { read_usize_at(comp + 0x28) };
     // The poses the blade matrices were made from (submit: matA = `body+0x2C8` · `vehicle+0x190`,
     // matB = `body+0x308` · `vehicle+0x210`, which still holds the last build here).
@@ -229,7 +233,8 @@ fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, shape: &DiscSh
         let sin_d = (1.0 - cos_d * cos_d).sqrt();
         cover[k] = ((chord * cos_d + thick * sin_d) / (std::f64::consts::TAU * r)) as f32;
         let depth = (chord * sin_d + thick * cos_d).max(0.002);
-        let mid = (rot[1] * (0.5 * (top.height + bottom.height)) as f64 + rot[2] * top.across as f64).dot(up) / tip;
+        // Coned blades: each ring as high as the blade there.
+        let mid = (rot[1] * (0.5 * (top.height + bottom.height)) as f64 + rot[2] * top.across as f64).dot(up) / tip + r * cone.tan();
         slabs[k] = [depth as f32, mid as f32, 0.0, 0.0];
         slab = (slab.0.min((mid - 0.75 * depth) as f32), slab.1.max((mid + 0.75 * depth) as f32));
     }
@@ -287,30 +292,54 @@ pub(crate) fn live_discs() -> Vec<Disc> {
     DISCS.lock().map(|d| d.values().filter(|d| ms.saturating_sub(d.ms) < 150).copied().collect()).unwrap_or_default()
 }
 
-/// A blade definition's disc (`defs::PropDef::disc`) and tip radius at scale 1, read from its file
-/// on a worker thread the first time: None until then, or if it has none.
-fn disc_shape(def: usize) -> Option<Arc<DiscShape>> {
-    type Shapes = HashMap<usize, Option<Arc<DiscShape>>>;
-    static SHAPES: LazyLock<Mutex<Shapes>> = LazyLock::new(Default::default);
+/// What the draw takes from a propeller definition's files (`defs::PropDef`).
+pub(crate) struct PropInfo {
+    /// The disc (`defs::PropDef::disc`) and tip radius at scale 1, if the blades have colours.
+    disc: Option<Arc<DiscShape>>,
+    /// Where its mast starts, up the mesh's y (`defs::PropDef::mast_base`).
+    pub(crate) mast_base: f64,
+    /// Propeller blades by default (`defs::PropDef::airscrew`).
+    pub(crate) airscrew: bool,
+    /// Blade height (`defs::PropDef::blade_height`); a heavy rotor (its dome hides any head).
+    pub(crate) blade_height: f64,
+    pub(crate) heavy: bool,
+}
+
+/// A propeller definition's draw data, read from its files on a worker thread the first time:
+/// None until then, or if it is not a propeller with blades.
+pub(crate) fn prop_info(def: usize) -> Option<Arc<PropInfo>> {
+    type Infos = HashMap<usize, Option<Arc<PropInfo>>>;
+    static INFOS: LazyLock<Mutex<Infos>> = LazyLock::new(Default::default);
     static LIB: OnceLock<Option<Mutex<crate::defs::Library>>> = OnceLock::new();
-    let mut shapes = SHAPES.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = shapes.get(&def) {
+    let mut infos = INFOS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(s) = infos.get(&def) {
         return s.clone();
     }
-    shapes.insert(def, None);
+    infos.insert(def, None);
     let name = unsafe { crate::game::editor::def_name(def) }?;
+    let heavy = name.rsplit(['/', '\\']).next().is_some_and(|n| n.starts_with("heavy"));
     let _ = std::thread::Builder::new().name("aero-disc".into()).spawn(move || {
         let lib = LIB.get_or_init(|| crate::game::flight::PATHS.get().map(|(g, a)| Mutex::new(crate::defs::Library::new(g, a))));
-        let prop = lib.as_ref().and_then(|l| l.lock().unwrap_or_else(|p| p.into_inner()).get(&name)).and_then(|d| d.prop.clone());
-        let shape = prop.filter(|p| p.radius > 0.05 && p.disc.iter().all(|s| !s.is_empty())).map(|p| Arc::new((p.radius, p.disc)));
-        let text = shape.as_ref().map_or("no blade colours, drawn as blade copies".into(), |s| {
-            let cover: Vec<String> = s.1[0].iter().step_by(8).map(|b| format!("{:.2}", b.cover)).collect();
-            format!("disc, tip {:.2} m at scale 1, one blade covers {} (hub to tip)", s.0, cover.join(" "))
+        let prop = lib.as_ref().and_then(|l| l.lock().unwrap_or_else(|p| p.into_inner()).get(&name)).and_then(|d| d.prop.clone()).map(|p| {
+            let a = p.airscrew;
+            (p, a)
         });
-        log_line(&format!("rotor blur: {name}: {text}"));
-        SHAPES.lock().unwrap_or_else(|p| p.into_inner()).insert(def, shape);
+        let info = prop.map(|(p, airscrew)| {
+            let disc = (p.radius > 0.05 && p.disc.iter().all(|s| !s.is_empty())).then(|| Arc::new((p.radius, p.disc.clone())));
+            let text = disc.as_ref().map_or("no blade colours, drawn as blade copies".into(), |s| {
+                let cover: Vec<String> = s.1[0].iter().step_by(8).map(|b| format!("{:.2}", b.cover)).collect();
+                format!("disc, tip {:.2} m at scale 1, one blade covers {} (hub to tip)", s.0, cover.join(" "))
+            });
+            log_line(&format!("rotor blur: {name}: {text}; mast from {:.2} m", p.mast_base));
+            Arc::new(PropInfo { disc, mast_base: p.mast_base, airscrew, blade_height: p.blade_height, heavy })
+        });
+        INFOS.lock().unwrap_or_else(|p| p.into_inner()).insert(def, info);
     });
     None
+}
+
+fn disc_shape(def: usize) -> Option<Arc<DiscShape>> {
+    prop_info(def)?.disc.clone()
 }
 
 /// The part's matrices turned by `phi` about its shaft (hinged rotors).
@@ -328,7 +357,13 @@ const FLAT_PITCH: f64 = 0.3;
 /// slower than the blades' real speed. Per part: last hinge angle, and the extra drawn angle (rad)
 /// that makes the drawn hub advance by the real step each tick, in the hinge's direction, and
 /// whether the hinge turns against the shaft speed's sign (the model's default spin).
+/// The hinge carries the blades' collision, so the extra bleeds back to zero (`HINGE_CATCH_UP`)
+/// whenever the hinge keeps up: slow or stopped, the blades are drawn where they can be hit.
 static HINGE_EXTRA: LazyLock<Mutex<HashMap<usize, (f64, f64, bool, u32)>>> = LazyLock::new(Default::default);
+
+/// Bleeding off the hinge's extra drawn angle: a share of the blades' real travel per tick, and
+/// at least this many rad per tick (0.48 rad/s, a stopped rotor's drift back onto its hinge).
+const HINGE_CATCH_UP: (f64, f64) = (0.25, 0.008);
 
 fn wrap_pi(a: f64) -> f64 {
     (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
@@ -362,6 +397,14 @@ pub(crate) unsafe fn track_hinge(comp: usize, true_step: f64) {
             log_line(&format!("rotor {comp:#x}: hinge turns {} the shaft speed's spin; the model follows the hinge", if against { "against" } else { "with" }));
         }
     }
+    // The hinge keeps up (slow, or stopped): drift the drawn blades back onto it. Before (2026-12)
+    // the extra a fast spin left stayed for good, and a stopped rotor's blades were drawn turned
+    // away from their collision.
+    let ts = if true_step.is_finite() { wrap_pi(true_step).abs() } else { 0.0 };
+    if (dh.abs() - ts).abs() <= 0.1 * dh.abs().max(ts) + 1e-4 {
+        let x = wrap_pi(e.1);
+        e.1 = (x - x.signum() * x.abs().min((HINGE_CATCH_UP.0 * ts).max(HINGE_CATCH_UP.1))).rem_euclid(std::f64::consts::TAU);
+    }
 }
 
 /// The hinge drives this rotor the other way from its shaft speed's sign: the model flips its spin.
@@ -373,9 +416,23 @@ fn hinge_extra(comp: usize) -> f64 {
     HINGE_EXTRA.lock().unwrap_or_else(|p| p.into_inner()).get(&comp).map_or(0.0, |e| e.1)
 }
 
+/// Where a flapping rotor's blades ride, for this frame's and the last frame's matrix (`a`, `b`),
+/// the definition's x and y mirrors (±1), and how far the blades bend (rad, toward the mesh's +y:
+/// `bentblades`).
+#[derive(Clone, Copy)]
+struct BladeFlex {
+    a: Flap,
+    b: Flap,
+    sx: f64,
+    sy: f64,
+    bend: f64,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Slot {
     blade: usize,
+    /// The part's base definition, whose bent copies (`bentblades`) are blades too.
+    base: usize,
     colours: [u32; 3],
 }
 
@@ -388,7 +445,13 @@ thread_local! {
     static WIDEN: Cell<(usize, f64)> = const { Cell::new((0, 1.0)) };
     /// While a propeller the plugin flies draws: its definition and the part's spin axis (world,
     /// this frame's and the previous frame's matrix), for `mesh1_detour` to set the blade angle.
-    static PITCH: Cell<(usize, [f64; 3], [f64; 3])> = const { Cell::new((0, [0.0; 3], [0.0; 3])) };
+    static PITCH: Cell<(usize, [f64; 3], [f64; 3], Pitch)> = const { Cell::new((0, [0.0; 3], [0.0; 3], Pitch { collective: 0.0, cyclic: 0.0, airscrew: false, back: false })) };
+    /// While a pitched part draws: the part, its x axis (world, this frame) for the rotor-plane
+    /// basis of its `CyclicFit`, and whether its blades go to `mesh1_detour` at the game's own
+    /// azimuth (no blur copies, no hinge lead), so their read-back cyclic may feed the fit.
+    static CYCLIC: Cell<(usize, [f64; 3], bool)> = const { Cell::new((0, [0.0; 3], false)) };
+    /// Per part: the fitted cyclic (`bladepose::CyclicFit`).
+    static CYCLIC_FITS: RefCell<HashMap<usize, CyclicFit>> = RefCell::new(HashMap::new());
     /// While a blurred part draws its copies: its definition, how flat (0..1) and its spin axis
     /// (world, both matrices). Pitched, lit copies each show a bright leading edge, so a disc of
     /// them read as a turbine of a hundred blades; nearer the disc plane they shade more alike
@@ -398,6 +461,12 @@ thread_local! {
     /// (this frame's, the previous frame's) and scale, taken in `mesh1_detour`.
     static CAPTURE: Cell<(usize, Option<BladePair>)> = const { Cell::new((0, None)) };
     static FLAT: Cell<(usize, f64, [f64; 3], [f64; 3])> = const { Cell::new((0, 0.0, [0.0; 3], [0.0; 3])) };
+    /// While a rotor with a tilted mast draws: its definition and the lean for each matrix (this
+    /// frame's, the last), for the hub (`mesh0_detour`) and the blades (`mesh1_detour`).
+    static TILT: Cell<(usize, Option<(Lean, Lean)>)> = const { Cell::new((0, None)) };
+    /// While a flapping rotor the plugin flies draws: its definition, where its blades ride for
+    /// each matrix, and its x mirror (±1).
+    static FLEX: Cell<(usize, Option<BladeFlex>)> = const { Cell::new((0, None)) };
 }
 
 /// Diagnostics: copy items routed as blade / dropped as hub.
@@ -477,19 +546,122 @@ unsafe fn force_dir(comp: usize) -> Option<[f64; 3]> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn draw_detour(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize) -> usize {
-    pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10)))
+    tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10)))))
 }
 
-/// The game draws blades at `0.75 · input` rad; the plugin flies them at
-/// `model::BLADE_PITCH_RAD · input`. Ratio less one: the extra turn per radian drawn.
-const PITCH_EXTRA: f64 = crate::physics::model::BLADE_PITCH_RAD / 0.75 - 1.0;
+/// A part definition's mirror signs (x, y, z: ±1), `def+0x40`.
+unsafe fn mirror_signs(def: usize) -> Option<[f64; 3]> {
+    readable(def + OFF_DEF_MIRROR, 1).then(|| {
+        let m = *((def + OFF_DEF_MIRROR) as *const u8);
+        [1, 2, 4].map(|b| if m & b != 0 { -1.0 } else { 1.0 })
+    })
+}
+
+/// The plugin flies this part (or, on the workbench, would).
+unsafe fn flown(c: usize) -> bool {
+    crate::game::flight::prop_modeled(c) || crate::game::flight::rotor_pose(c).is_some() || (crate::game::editor::editor_active() && crate::game::flight::props_on_by_default())
+}
+
+/// Run a rotor's draw with its mast tilt (`marks` `mt:`) set for `mesh0_detour` and
+/// `mesh1_detour`: the mast (the hub mesh) and the blades lean about the mast's base, as
+/// `bladepose::mast_lean` and `mast_hub` place the shaft the plugin flies. The part's base block
+/// (`mesh_data`) stays as built.
+unsafe fn tilted(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) -> usize {
+    let deg = crate::marks::get(c).and_then(|m| m.mast_tilt).unwrap_or(0.0) as f64;
+    if deg == 0.0 || !readable(c + 0x58, 8) || !readable(ma, 128) || !readable(mb, 128) || !flown(c) {
+        return draw();
+    }
+    let def = read_usize_at(c + 0x58);
+    if !readable(def + OFF_DEF_PROP_FLAGS, 4) || read_u32_at(def + OFF_DEF_PROP_FLAGS) & 4 != 0 {
+        return draw(); // not a rotor (`PropDef::rotor`)
+    }
+    // Drawn upright until the definition's files are read (a frame or two).
+    let (Some(info), Some([_, sy, sz])) = (prop_info(def), mirror_signs(def)) else { return draw() };
+    let lean = |p: usize| Lean::of_part(&(p as *const [f64; 16]).read_unaligned(), deg, info.mast_base, sy, sz);
+    let (Some(la), Some(lb)) = (lean(ma), lean(mb)) else { return draw() };
+    TILT.with(|x| x.set((def, Some((la, lb)))));
+    let r = draw();
+    TILT.with(|x| x.set((0, None)));
+    r
+}
+
+/// The mast lean set for this definition's draw (`tilted`).
+fn lean_of(def: usize) -> Option<(Lean, Lean)> {
+    let (d, lean) = TILT.with(|x| x.get());
+    lean.filter(|_| def != 0 && d == def)
+}
+
+/// Run a flapping rotor's draw with where its blades ride set for `mesh1_detour`: coned, and
+/// flapped into the tip-path plane the rotor model flies them in (`flight::rotor_pose`).
+unsafe fn flexing(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) -> usize {
+    let Some(pose) = crate::game::flight::rotor_pose(c) else { return draw() };
+    if !readable(c + 0x58, 8) || !readable(ma, 128) || !readable(mb, 128) {
+        return draw();
+    }
+    let def = read_usize_at(c + 0x58);
+    let Some([sx, sy, sz]) = mirror_signs(def) else { return draw() };
+    let lean = lean_of(def);
+    // The mesh's axes in the world (the part's, mirrored, on the leaned mast); the blades turn about
+    // the part's own y, which `force_emitter_draw` lifts them along whatever the mirror.
+    let flap = |p: usize, lean: Option<Lean>| -> Option<Flap> {
+        let m = (p as *const [f64; 16]).read_unaligned();
+        let axis = |i: usize, sign: f64| unit([m[4 * i], m[4 * i + 1], m[4 * i + 2]]).map(|r| r.map(|v| v * sign)).map(|r| lean.map_or(r, |l| l.dir(r)));
+        let (x, y, z, up) = (axis(0, sx)?, axis(1, sy)?, axis(2, sz)?, axis(1, 1.0)?);
+        let n: [f64; 3] = std::array::from_fn(|k| pose.disc[0] * x[k] + pose.disc[1] * y[k] + pose.disc[2] * z[k]);
+        let flip = if n[0] * up[0] + n[1] * up[1] + n[2] * up[2] < 0.0 { -1.0 } else { 1.0 };
+        Some(Flap { up, disc: unit(n.map(|v| v * flip))?, cone: pose.cone * sy })
+    };
+    let (Some(fa), Some(fb)) = (flap(ma, lean.map(|l| l.0)), flap(mb, lean.map(|l| l.1))) else { return draw() };
+    FLEX.with(|x| x.set((def, Some(BladeFlex { a: fa, b: fb, sx, sy, bend: pose.bend }))));
+    let r = draw();
+    FLEX.with(|x| x.set((0, None)));
+    r
+}
+
+/// The hub and mast (`draw_def_mesh0`): leaned with the mast while a tilted rotor draws.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe extern "system" fn mesh0_detour(def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
+    let Some(orig) = ORIGINAL_MESH0.get() else { return 0 };
+    match lean_of(def) {
+        Some((la, lb)) if readable(ma, 128) && readable(mb, 128) => {
+            let (a, b) = (la.matrix(&(ma as *const [f64; 16]).read_unaligned()), lb.matrix(&(mb as *const [f64; 16]).read_unaligned()));
+            orig(def, q, a.as_ptr() as usize, b.as_ptr() as usize, a5, a6, a7, a8, a9)
+        }
+        _ => orig(def, q, ma, mb, a5, a6, a7, a8, a9),
+    }
+}
+
+/// Whether the read-back blade angle is the game's φ (+1) or −φ (−1): checked in game against
+/// the collective with the cyclic centred, where the game's angle in input units is the collective.
+static PITCH_SIGN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+/// The read-back angle's sign as last seen (`pitch_sign`).
+pub(crate) fn pitch_sign_now() -> f64 {
+    PITCH_SIGN.load(Ordering::Relaxed) as f64
+}
+
+/// A part's fitted cyclic: k = w · r (`bladepose::CyclicFit`), on the thread that draws it.
+pub(crate) fn cyclic_weights(comp: usize) -> Option<[f64; 2]> {
+    CYCLIC_FITS.with(|f| f.borrow().get(&comp).and_then(|f| f.weights()))
+}
+
+fn pitch_sign(phi: f64, p: Pitch, v88: f64) -> f64 {
+    let c = p.collective;
+    if p.cyclic < 0.01 && (0.05..0.95).contains(&c.abs()) {
+        let u = phi / (-0.75 * v88);
+        let seen = if (u - c).abs() < 0.02 { 1 } else if (u + c).abs() < 0.02 { -1 } else { 0 };
+        if seen != 0 && PITCH_SIGN.swap(seen, Ordering::Relaxed) != seen {
+            log_line(&format!("blade pitch: read-back angle sign {seen} (collective {c:.2}, game input {u:.2})"));
+        }
+    }
+    PITCH_SIGN.load(Ordering::Relaxed) as f64
+}
 
 /// Run a part's draw with its spin axis set for `mesh1_detour`, if the plugin flies it (or, on
 /// the workbench, would). `ma`/`mb`: the part's matrices (row vectors; row 1 is the part's y, the
 /// spin axis of every blade `force_emitter_draw` places).
 unsafe fn pitched(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) -> usize {
-    let ours = crate::game::flight::prop_modeled(c) || (crate::game::editor::editor_active() && crate::game::flight::props_on_by_default());
-    if !ours || !readable(c + 0x58, 8) || !readable(ma, 128) || !readable(mb, 128) {
+    if !flown(c) || !readable(c + 0x58, 8) || !readable(ma, 128) || !readable(mb, 128) {
         return draw();
     }
     let row1 = |p: usize| {
@@ -497,31 +669,42 @@ unsafe fn pitched(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) 
         let n = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt();
         [m[4] / n, m[5] / n, m[6] / n]
     };
-    PITCH.with(|x| x.set((read_usize_at(c + 0x58), row1(ma), row1(mb))));
+    let f = |o: usize| f32::from_bits(read_u32_at(c + o)) as f64;
+    // The part's blade shape (`marks` `sh:`), else its definition's.
+    let def = read_usize_at(c + 0x58);
+    let airscrew = crate::marks::get(c).and_then(|m| m.airscrew).or_else(|| prop_info(def).map(|i| i.airscrew)).unwrap_or(false);
+    let p = Pitch { collective: read_u32_at(c + OFF_PROP_PITCH) as i32 as f64 + f(OFF_PROP_COLLECTIVE), cyclic: f(OFF_PROP_CYCLIC).hypot(f(OFF_PROP_CYCLIC + 4)), airscrew, back: crate::game::flight::prop_shaft_speed(c) < 0.0 };
+    let p = if p.collective.is_finite() && p.cyclic.is_finite() { p } else { Pitch { collective: 0.0, cyclic: 0.0, airscrew: false, back: false } };
+    PITCH.with(|x| x.set((read_usize_at(c + 0x58), row1(ma), row1(mb), p)));
+    let m = (ma as *const [f64; 16]).read_unaligned();
+    CYCLIC.with(|x| x.set((c, [m[0], m[1], m[2]], false)));
     let r = draw();
-    PITCH.with(|x| x.set((0, [0.0; 3], [0.0; 3])));
+    PITCH.with(|x| x.set((0, [0.0; 3], [0.0; 3], Pitch { collective: 0.0, cyclic: 0.0, airscrew: false, back: false })));
+    CYCLIC.with(|x| x.set((0, [0.0; 3], false)));
     r
 }
 
-/// A blade matrix turned about its span (mesh x) to `mult` times the game's blade angle. The
+/// A blade matrix turned about its span (mesh x) to `to(φ)`, φ the game's blade angle. The
 /// game's angle is read back from the matrix: rows 1 and 2 are the spin axis `r1` and the chord
 /// turned by it, `s·(cos φ r1 + sin φ r2)` and `s·(−sin φ r1 + cos φ r2)`. None if the rows do
 /// not fit that.
-fn repitched(m: &[f64; 16], r1: [f64; 3], mult: f64) -> Option<[f64; 16]> {
+fn repitched(m: &[f64; 16], r1: [f64; 3], to: impl Fn(f64, [f64; 3]) -> f64) -> Option<[f64; 16]> {
     let dot = |i: usize| (0..3).map(|k| m[4 * i + k] * r1[k]).sum::<f64>();
     let s = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
     let (c, sn) = (dot(1), -dot(2));
     if !(s > 1e-6) || ((c * c + sn * sn).sqrt() / s - 1.0).abs() > 0.02 || dot(0).abs() > 0.02 * s {
         return None;
     }
-    Some(crate::math::rotated4(m, [1.0, 0.0, 0.0], (mult - 1.0) * sn.atan2(c)))
+    let phi = sn.atan2(c);
+    Some(crate::math::rotated4(m, [1.0, 0.0, 0.0], to(phi, [m[0] / s, m[1] / s, m[2] / s]) - phi))
 }
 
-/// The editor's highlight copy (Select tool): widened like the part itself.
+/// The editor's highlight copy (Select tool): widened and its mast tilted like the part itself
+/// (`a4`: the part's matrix, for hub and blades alike).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn editor_draw_detour(c: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize) -> usize {
     let Some(orig) = ORIGINAL_EDITOR_DRAW.get() else { return 0 };
-    widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8))
+    tilted(c, a4, a4, || widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8)))
 }
 
 /// Run a part's draw with its blade width set for `mesh1_detour`.
@@ -543,31 +726,102 @@ unsafe fn widened(c: usize, draw: impl FnOnce() -> usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn mesh1_detour(def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let Some(orig) = ORIGINAL_MESH1.get() else { return 0 };
+    let read = |p: usize| (p as *const [f64; 16]).read_unaligned();
+    // A tilted mast (`tilted`): the blade carried with it about the mast's base.
+    let lean = lean_of(def).filter(|_| readable(ma, 128) && readable(mb, 128));
+    let tilt = lean.map(|(la, lb)| (la.matrix(&read(ma)), lb.matrix(&read(mb))));
     CAPTURE.with(|x| {
         if let (cd, None) = x.get() {
             if cd == def && readable(ma, 128) && readable(mb, 128) {
-                x.set((cd, Some(((ma as *const [f64; 16]).read_unaligned(), (mb as *const [f64; 16]).read_unaligned()))));
+                x.set((cd, Some(tilt.unwrap_or_else(|| (read(ma), read(mb))))));
             }
         }
     });
     let (d, w) = WIDEN.with(|x| x.get());
-    let (pd, mut r1a, mut r1b) = PITCH.with(|x| x.get());
+    let (pd, mut r1a, mut r1b, inputs) = PITCH.with(|x| x.get());
     let (fd, flat, fa, fb) = FLAT.with(|x| x.get());
     let flat = if fd == def { flat } else { 0.0 };
     if flat > 0.0 {
         (r1a, r1b) = (fa, fb);
     }
+    if let Some((la, lb)) = lean {
+        (r1a, r1b) = (la.dir(r1a), lb.dir(r1b));
+    }
+    // Flapping blades (`flexing`): coned and in the tip-path plane, after everything else.
+    let flex = FLEX.with(|x| x.get());
+    let flex = flex.1.filter(|_| flex.0 == def && def != 0);
     let (widen, pitch) = (d == def && w != 1.0, pd == def);
-    if !(widen || pitch || flat > 0.0) || !readable(ma, 128) || !readable(mb, 128) {
+    // Bent blades (`bentblades`): the copy nearest the bend, the hub turning them through the rest.
+    let bent = flex.and_then(|f| crate::rotor::bentblades::pick(def, f.bend).map(|(block, angle)| (block, f.sy * angle)));
+    let flex = flex.map(|f| match bent {
+        Some((_, rise)) => BladeFlex { a: Flap { cone: f.a.cone - rise, ..f.a }, b: Flap { cone: f.b.cone - rise, ..f.b }, ..f },
+        None => f,
+    });
+    let draw = |a: usize, b: usize| match bent.and_then(|(block, _)| crate::rotor::bentblades::with_variant(def, block, |v| orig(v, q, a, b, a5, a6, a7, a8, a9))) {
+        Some(r) => r,
+        None => orig(def, q, a, b, a5, a6, a7, a8, a9),
+    };
+    // Other parts' meshes (14 callers): straight through, no memory checks.
+    if !(tilt.is_some() || flex.is_some() || widen || pitch || flat > 0.0) || !readable(ma, 128) || !readable(mb, 128) {
         return orig(def, q, ma, mb, a5, a6, a7, a8, a9);
+    }
+    if !(widen || pitch || flat > 0.0) {
+        let pair = match (tilt, flex) {
+            (_, Some(f)) => {
+                let (ta, tb) = tilt.unwrap_or_else(|| (read(ma), read(mb)));
+                Some((f.a.blade(&ta, f.sx), f.b.blade(&tb, f.sx)))
+            }
+            (t, None) => t,
+        };
+        return match pair {
+            Some((ta, tb)) => draw(ta.as_ptr() as usize, tb.as_ptr() as usize),
+            None => draw(ma, mb),
+        };
     }
     // The blade angle (the plugin's, laid flat as the blur grows) and thickness first, then the
     // width across the turned blade's own chord.
-    let mult = if pitch { 1.0 + PITCH_EXTRA } else { 1.0 } * (1.0 - (1.0 - FLAT_PITCH) * flat);
-    let fix = |p: usize, r1: [f64; 3]| {
-        let mut m = (p as *const [f64; 16]).read_unaligned();
-        if mult != 1.0 {
-            match repitched(&m, r1, mult) {
+    let keep = 1.0 - (1.0 - FLAT_PITCH) * flat;
+    let v88 = mirror_signs(def).map_or(1.0, |[_, sy, sz]| if sy * sz < 0.0 { -1.0 } else { 1.0 });
+    let (cyc_comp, part_x, straight) = CYCLIC.with(|x| x.get());
+    // The blade's cyclic share (input units): read back where the game did not clamp it and the
+    // blade sits at the game's azimuth (and fitted from those), else from the part's fit.
+    let to = |phi: f64, span: [f64; 3], r1: [f64; 3], current: bool| {
+        if !pitch {
+            return phi * keep;
+        }
+        let sign = pitch_sign(phi, inputs, v88);
+        let u = game_input(phi, v88, sign);
+        let read = u - inputs.collective.clamp(-1.0, 1.0);
+        // Rotor-plane basis: the part's x off the spin axis, and the axis across it.
+        let d = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let ex = unit(std::array::from_fn(|k| part_x[k] - d(part_x, r1) * r1[k]));
+        let r = ex.map(|ex| {
+            let ey = [r1[1] * ex[2] - r1[2] * ex[1], r1[2] * ex[0] - r1[0] * ex[2], r1[0] * ex[1] - r1[1] * ex[0]];
+            [d(span, ex), d(span, ey)]
+        });
+        let k = match r.filter(|_| cyc_comp != 0) {
+            Some(r) => CYCLIC_FITS.with(|f| {
+                let mut f = f.borrow_mut();
+                if f.len() > 4096 {
+                    f.clear(); // dead parts
+                }
+                let fit = f.entry(cyc_comp).or_default();
+                if straight && unclamped(u) {
+                    if current {
+                        fit.add(r, read);
+                    }
+                    read
+                } else {
+                    fit.predict(r).unwrap_or(read)
+                }
+            }),
+            None => read,
+        };
+        plugin_pitch(k, inputs, v88, sign) * keep
+    };
+    let fix = |mut m: [f64; 16], r1: [f64; 3], current: bool| {
+        if pitch || keep != 1.0 {
+            match repitched(&m, r1, |phi, span| to(phi, span, r1, current)) {
                 Some(t) => m = t,
                 None if !PITCH_MISFIT.swap(true, Ordering::Relaxed) => log_line("blade matrix does not fit the spin axis: drawn at the game's blade angle"),
                 None => {}
@@ -580,8 +834,12 @@ pub(crate) unsafe extern "system" fn mesh1_detour(def: usize, q: usize, ma: usiz
         }
         m
     };
-    let (wa, wb) = (fix(ma, r1a), fix(mb, r1b));
-    orig(def, q, wa.as_ptr() as usize, wb.as_ptr() as usize, a5, a6, a7, a8, a9)
+    let (ma0, mb0) = tilt.unwrap_or_else(|| (read(ma), read(mb)));
+    let (mut wa, mut wb) = (fix(ma0, r1a, true), fix(mb0, r1b, false));
+    if let Some(f) = flex {
+        (wa, wb) = (f.a.blade(&wa, f.sx), f.b.blade(&wb, f.sx));
+    }
+    draw(wa.as_ptr() as usize, wb.as_ptr() as usize)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -590,6 +848,12 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     let blur = std::panic::catch_unwind(|| blur_of(c)).ok().flatten();
     let phi = hinge_extra(c);
     if (blur.is_none() && phi == 0.0) || !readable(ma, 128) || !readable(mb, 128) {
+        // The blades go at the game's own azimuth: their read-back cyclic may feed the fit.
+        CYCLIC.with(|x| {
+            if x.get().0 == c {
+                x.set((c, x.get().1, true));
+            }
+        });
         return orig(c, q, ma, mb, a5, a6, a7, a8, a9, a10);
     }
     let (m_a, m_b) = ((ma as *const [f64; 16]).read_unaligned(), (mb as *const [f64; 16]).read_unaligned());
@@ -602,29 +866,39 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     // Hub in its own colours (or the caller's override), blades dropped.
     let colours = if a8 & 0xFF != 0 { [a10 as u32; 3] } else { [read_u32_at(c + 0x60), read_u32_at(c + 0x64), read_u32_at(c + 0x68)] };
     let def = read_usize_at(c + 0x58);
+    let base = read_usize_at(def);
     if let Some(shape) = crate::fx::draw::INSTALLED.load(Ordering::Relaxed).then(|| disc_shape(def)).flatten() {
-        // A see-through disc (`fxdraw`), fading in over the sharp blades, then alone.
+        // A see-through disc (`fx::draw`), fading in over the sharp blades, then alone.
         let blades = read_u32_at(c + OFF_PROP_BLADES).clamp(1, 8) as f64;
         let full = (0.9 * std::f64::consts::TAU / blades).min(DISC_FULL_SWEEP);
         let t = ((sweep - MIN_SWEEP) / (full - MIN_SWEEP)).clamp(0.0, 1.0);
         CAPTURE.with(|x| x.set((def, None)));
         let (ra, rb) = ka_kb(&m_a, &m_b, axis, phi);
         let r = if t >= 1.0 {
-            let keep = MAGIC | new_slot(Slot { blade, colours }) << 8;
+            let keep = MAGIC | new_slot(Slot { blade, base, colours }) << 8;
             orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, 1, a9, keep as usize)
         } else {
             orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, a8, a9, a10)
         };
         if let (_, Some((ba, bb))) = CAPTURE.with(|x| x.replace((0, None))) {
-            let up: [f64; 3] = std::array::from_fn(|j| m_a[4 + j]);
-            note_disc(c, &ba, &bb, v3(up[0], up[1], up[2]).norm(), &shape, blades as u32, colours, a8 & 0xFF != 0, t as f32, sweep);
+            // The disc lies where the blades ride: on the leaned shaft, or on the tip-path plane and coned.
+            let mut up: [f64; 3] = std::array::from_fn(|j| m_a[4 + j]);
+            if let Some((la, _)) = lean_of(def) {
+                up = la.dir(up);
+            }
+            let flex = FLEX.with(|x| x.get());
+            let (up, cone) = match flex.1.filter(|_| flex.0 == def) {
+                Some(f) => (f.a.disc, f.a.cone),
+                None => (up, 0.0),
+            };
+            note_disc(c, &ba, &bb, v3(up[0], up[1], up[2]).norm(), cone, &shape, blades as u32, colours, a8 & 0xFF != 0, t as f32, sweep);
         }
         return r;
     }
-    let keep = MAGIC | new_slot(Slot { blade, colours }) << 8;
+    let keep = MAGIC | new_slot(Slot { blade, base, colours }) << 8;
     let (ka, kb) = (crate::math::rotated4(&m_a, axis, phi), crate::math::rotated4(&m_b, axis, phi));
     let r = orig(c, q, ka.as_ptr() as usize, kb.as_ptr() as usize, a5, a6, a7, 1, a9, keep as usize);
-    let tag = MAGIC | COPY | new_slot(Slot { blade, colours }) << 8 | (opacity * 255.0).round().clamp(1.0, 255.0) as u32;
+    let tag = MAGIC | COPY | new_slot(Slot { blade, base, colours }) << 8 | (opacity * 255.0).round().clamp(1.0, 255.0) as u32;
     // The spin axis in the world: the part's axis through its matrix (rows: the part's x, y, z).
     let world_axis = |m: &[f64; 16]| {
         let v: [f64; 3] = std::array::from_fn(|j| (0..3).map(|k| axis[k] * m[4 * k + j]).sum());
@@ -668,7 +942,7 @@ pub(crate) unsafe extern "system" fn push232_detour(
         return orig(a1, a2, a3, a4, ma, mb, bounds, light, c1, c2, c3, a12, a13, a14, a15, a16);
     }
     let s = slot((tag >> 8) & 0x7FFF);
-    let is_blade = a2 == s.blade;
+    let is_blade = a2 == s.blade || crate::rotor::bentblades::holds(s.base, a2);
     if tag & COPY == 0 {
         if is_blade {
             return 0; // the sharp blade, replaced by the copies (its shadow stays)
@@ -718,3 +992,4 @@ pub(crate) unsafe extern "system" fn shadow_a_detour(a1: usize, a2: usize, a3: u
 pub(crate) unsafe extern "system" fn shadow_b_detour(a1: usize, a2: usize, a3: usize, a4: usize, ma: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     shadow(ORIGINAL_SHADOW_B.get(), a1, a2, a3, a4, ma, a6, a7, a8, a9)
 }
+
