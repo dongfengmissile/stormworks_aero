@@ -16,6 +16,15 @@ static POSE_TARGET: Mutex<Option<(Arc<Vec<JointLink>>, usize, Vec<f64>)>> = Mute
 static POSE_ANIM: std::sync::LazyLock<Mutex<crate::pose::PoseAnim>> = std::sync::LazyLock::new(Mutex::default);
 static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
 
+/// The aero plugin's Aero wings mode asks for the pose (its Workbench Pose button,
+/// `stormworks_mech_show_pose`): shown as in the Mechanisms mode.
+pub(crate) static AERO_POSE: AtomicBool = AtomicBool::new(false);
+
+/// The pose is wanted for the aero plugin, in the workbench.
+pub(crate) fn aero_pose() -> bool {
+    AERO_POSE.load(Ordering::Relaxed) && crate::editor::editor_active()
+}
+
 pub(crate) fn publish_pose_target(joints: &[JointLink], bodies: usize, settings: &[f64]) {
     POSE_SNAP.store(false, Ordering::Relaxed);
     *POSE_TARGET.lock().unwrap_or_else(|p| p.into_inner()) = Some((Arc::new(joints.to_vec()), bodies, settings.to_vec()));
@@ -50,7 +59,7 @@ unsafe fn pose_bodies(editor: usize) -> Vec<(usize, [u32; 16])> {
     if bodies.len() != n {
         return Vec::new(); // the vehicle changed since the pose was worked out
     }
-    let on = crate::toolbar::mech_active();
+    let on = crate::toolbar::mech_active() || aero_pose();
     let now = EPOCH.elapsed().as_secs_f64();
     let Some(poses) = POSE_ANIM.lock().unwrap_or_else(|p| p.into_inner()).poses(&links, n, &settings, on, POSE_SNAP.load(Ordering::Relaxed), now) else { return Vec::new() };
     let mut saved = Vec::new();

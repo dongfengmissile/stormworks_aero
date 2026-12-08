@@ -392,8 +392,9 @@ pub struct Model {
     pub wing_of: Vec<usize>,
     /// Panel's wing number (`Designations::splits`; 0 unmarked).
     pub separate: Vec<u32>,
-    /// Panel's wing counted among the unnumbered wings in panel order (0, 1, ...): a colour index.
-    pub wing_rank: Vec<usize>,
+    /// Per panel: its wing's colour index (`wing_hues`): wings that touch or nearly touch
+    /// never share one.
+    pub wing_hue: Vec<usize>,
     /// Per panel: the rocket fin it is, deflected live by the game (`flight::live_angle`).
     pub fin_live: Vec<Option<FinLive>>,
     /// Per panel: the component of a missile fin made from its mesh (default section
@@ -678,6 +679,87 @@ pub fn drawn_pitch(p: f64, airscrew: bool, back: bool) -> f64 {
 
 /// Cyclic blade angle per unit input, rad.
 pub const CYCLIC_RAD: f64 = 0.2;
+
+/// Bodies whose control role sits on one of their blocks (not on a vanilla control surface)
+/// while none of their blocks is marked as wing.
+fn bare_role_bodies(comps: &[Comp], des: &Designations, lib: &mut Library) -> HashSet<u32> {
+    let marked: HashSet<u32> = comps.iter().filter(|c| des.wings.contains(&c.pos)).map(|c| c.body).collect();
+    comps
+        .iter()
+        .filter(|c| des.roles.get(&c.pos).is_some_and(|r| *r != Role::None) && !marked.contains(&c.body))
+        .filter(|c| lib.get(&c.def).is_none_or(|d| !d.is_control_surface()))
+        .map(|c| c.body)
+        .collect()
+}
+
+/// Blocks a control role makes lift with no wing marks: those of a body whose role sits on one
+/// of its blocks while none of them is marked (`bare_role_bodies`), but its control surfaces and
+/// parts that lift as their own plates once marked. Vehicles from before the Wing tool gave a
+/// whole sub-grid a role this way. `Model::build` counts them as wing blocks; the workbench marks
+/// them on load (so they can be selected and erased), and `drop_bare_roles` after each edit.
+pub fn bare_role_blocks(comps: &[Comp], des: &Designations, lib: &mut Library) -> Vec<[i32; 3]> {
+    let bodies = bare_role_bodies(comps, des, lib);
+    comps
+        .iter()
+        .filter(|c| bodies.contains(&c.body))
+        .filter(|c| {
+            lib.get(&c.def).is_none_or(|d| {
+                let plates = !d.plates.is_empty() && !d.block && ![crate::defs::TYPE_RUDDER, crate::defs::TYPE_MULTIBODY].contains(&d.type_);
+                !d.is_control_surface() && !plates
+            })
+        })
+        .map(|c| c.pos)
+        .collect()
+}
+
+/// An edit left a body with a role but no wing blocks (the Eraser took the last): its role goes
+/// too, or `bare_role_blocks` would make the whole body lift again.
+pub fn drop_bare_roles(comps: &[Comp], des: &mut Designations, lib: &mut Library) {
+    let bodies = bare_role_bodies(comps, des, lib);
+    for c in comps.iter().filter(|c| bodies.contains(&c.body)) {
+        if lib.get(&c.def).is_none_or(|d| !d.is_control_surface()) {
+            des.roles.remove(&c.pos);
+        }
+    }
+}
+
+/// Colours for the plain wings (`separate` 0) and the numbered ones: palettes of this many.
+pub const PLAIN_HUES: usize = 6;
+pub const NUMBERED_HUES: usize = 8;
+
+/// Per panel, its wing's colour index: greedy in wing order, so that two wings of the same kind
+/// (plain or numbered) whose cells come within one cell of each other differ. A numbered wing
+/// starts at its number's colour, a plain one at the first; each takes the next one free.
+pub fn wing_hues(grid: &Grid, panels: &[Panel], panel_of: &[usize], wing_of: &[usize], separate: &[u32]) -> Vec<usize> {
+    let wings = wing_of.iter().copied().max().map_or(0, |w| w + 1);
+    let mut near: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); wings];
+    for (p, panel) in panels.iter().enumerate() {
+        for &c in &panel.cells {
+            let at = grid.cell(c);
+            for d in 0..27 {
+                let o = [d % 3, d / 3 % 3, d / 9].map(|k| k as i32 - 1);
+                let Some(q) = grid.index([at[0] + o[0], at[1] + o[1], at[2] + o[2]]).and_then(|j| panel_of.get(j)).copied().filter(|&q| q < wing_of.len()) else { continue };
+                if wing_of[q] != wing_of[p] && (separate[q] == 0) == (separate[p] == 0) {
+                    near[wing_of[p]].insert(wing_of[q]);
+                    near[wing_of[q]].insert(wing_of[p]);
+                }
+            }
+        }
+    }
+    // Each wing's kind and first wing number, in wing order.
+    let mut kind: Vec<Option<u32>> = vec![None; wings];
+    for (p, &w) in wing_of.iter().enumerate() {
+        kind[w].get_or_insert(separate[p]);
+    }
+    let mut hue: Vec<Option<usize>> = vec![None; wings];
+    for w in 0..wings {
+        let Some(n) = kind[w] else { continue };
+        let (len, start) = if n == 0 { (PLAIN_HUES, 0) } else { (NUMBERED_HUES, (n as usize - 1) % NUMBERED_HUES) };
+        let taken: Vec<usize> = near[w].iter().filter_map(|&v| hue[v]).collect();
+        hue[w] = Some((0..len).map(|k| (start + k) % len).find(|h| !taken.contains(h)).unwrap_or(start));
+    }
+    wing_of.iter().map(|&w| hue[w].unwrap_or(0)).collect()
+}
 
 impl Model {
     /// Guess what nobody marked yet (the Detect button): wing blocks, and the roles of vanilla
@@ -1060,6 +1142,7 @@ impl Model {
         // size): rocket fins always, other non-block parts once marked as wing. Vanilla wing
         // parts stay voxel panels, so they keep joining into whole wings.
         let mut plates: Vec<(usize, Arc<crate::defs::Def>)> = Vec::new();
+        let bare: HashSet<[i32; 3]> = bare_role_blocks(&comps, des, lib).into_iter().collect();
         for (i, c) in comps.iter().enumerate() {
             if let Some(d) = lib.get(&c.def) {
                 is_cs[i] = d.is_control_surface();
@@ -1074,7 +1157,7 @@ impl Model {
                     continue;
                 }
             }
-            is_wing[i] |= des.wings.contains(&c.pos);
+            is_wing[i] |= des.wings.contains(&c.pos) || bare.contains(&c.pos);
         }
         for (pos, role) in &des.roles {
             if let Some(&i) = index.get(pos) {
@@ -1090,11 +1173,12 @@ impl Model {
             if is_cs[o as usize] {
                 return Some((Key::Comp(o), comp_role.get(&o).copied().unwrap_or_default()));
             }
-            if let Some(r) = body_role.get(&c.body) {
-                return Some((Key::Body(c.body), *r));
-            }
+            // A role turns the body's wing blocks into one control surface; the rest do not lift.
             if !is_wing[o as usize] {
                 return None;
+            }
+            if let Some(r) = body_role.get(&c.body) {
+                return Some((Key::Body(c.body), *r));
             }
             Some((des.splits.get(&c.pos).map_or(Key::Wing(c.body), |&g| Key::Split(c.body, g)), Role::None))
         };
@@ -1298,20 +1382,11 @@ impl Model {
                 })
             })
             .collect();
-        let mut seen: Vec<usize> = Vec::new();
-        let wing_rank = (0..wing_of.len())
-            .map(|j| match separate[j] {
-                0 => seen.iter().position(|s| *s == wing_of[j]).unwrap_or_else(|| {
-                    seen.push(wing_of[j]);
-                    seen.len() - 1
-                }),
-                _ => 0,
-            })
-            .collect();
+        let wing_hue = wing_hues(&grid, &panels, &panel_of, &wing_of, &separate);
         let panel_body = |i: usize| panels[i].cells.iter().map(|&c| grid.owner[c]).find(|&o| (o as usize) < comps.len()).map_or(0, |o| comps[o as usize].body as usize);
         let tips = crate::fx::free_tips(&panels, &wing_of, &panel_body);
         let joints = joint_links(&comps, lib);
-        Model { comps, grid, body, panels, panel_of, wing_of, separate, wing_rank, fin_live, fin_comp, fin_of, mass, com, inertia, s_ref, mac_ref, b_ref, props, bluff, main_body, silhouette, tips, joints, poses: Vec::new(), settings: Vec::new() }
+        Model { comps, grid, body, panels, panel_of, wing_of, separate, wing_hue, fin_live, fin_comp, fin_of, mass, com, inertia, s_ref, mac_ref, b_ref, props, bluff, main_body, silhouette, tips, joints, poses: Vec::new(), settings: Vec::new() }
     }
 
     /// The workbench's vehicle with its joints at their workbench angles (`pose::vehicle_poses`),
@@ -2104,6 +2179,68 @@ mod tests {
         assert_eq!(one.len(), 2, "wing 1 split at the symmetry plane");
         assert!(one.iter().all(|&j| m.panels[j].foil == 3 && m.wing_of[j] == m.wing_of[one[0]]));
         assert!(!two.is_empty() && two.iter().all(|&j| m.wing_of[j] != m.wing_of[one[0]] && m.panels[j].foil == des.default_foil));
+    }
+
+    #[test]
+    fn role_only_sub_grid_lifts_whole_until_its_blocks_are_marked() {
+        // A slab on body 1 given a pitch role on one block and no wing marks (an old vehicle):
+        // all of it lifts. Once some of its blocks are marked, only those do; erasing them all
+        // drops the role, so nothing of it lifts.
+        let (mut lib, _) = crate::defs::test_library();
+        if lib.get("01_block").is_none() {
+            return;
+        }
+        let block = |x: i32, z: i32| Comp { def: "01_block".into(), pos: [x, 0, z], rot: crate::vehicle::IDENTITY, body: 1, mirror: 0, prop: None, size: None, wheel_size: None, power: None };
+        let comps: Vec<Comp> = (0..6).flat_map(|x| (0..4).map(move |z| block(x, z))).collect();
+        let mut des = Designations::default();
+        des.roles.insert([0, 0, 0], Role::Pitch);
+        let cells = |des: &Designations, lib: &mut Library| {
+            let m = Model::build(comps.clone(), lib, des);
+            assert!(m.panels.iter().all(|p| p.role == Role::Pitch));
+            m.panels.iter().map(|p| p.cells.len()).sum::<usize>()
+        };
+        let whole = cells(&des, &mut lib);
+        assert!(whole > 0, "a role-only sub-grid lifts");
+        assert_eq!(bare_role_blocks(&comps, &des, &mut lib).len(), comps.len());
+        des.wings.extend(comps.iter().filter(|c| c.pos[0] < 3).map(|c| c.pos));
+        let part = cells(&des, &mut lib);
+        assert!(part > 0 && part < whole, "only the marked half lifts: {part} of {whole}");
+        assert!(bare_role_blocks(&comps, &des, &mut lib).is_empty());
+        des.wings.clear();
+        drop_bare_roles(&comps, &mut des, &mut lib);
+        assert!(des.roles.is_empty());
+        assert_eq!(cells(&des, &mut lib), 0);
+    }
+
+    #[test]
+    fn touching_wings_get_different_colours() {
+        // Two plain slabs on two bodies touching edge to edge (separate wings, as plain wings on
+        // different bodies stay apart), then wings 1 and 9 touching (one colour by number alone).
+        let (mut lib, _) = crate::defs::test_library();
+        if lib.get("01_block").is_none() {
+            return;
+        }
+        let block = |x: i32, z: i32, body: u32| Comp { def: "01_block".into(), pos: [x, 0, z], rot: crate::vehicle::IDENTITY, body, mirror: 0, prop: None, size: None, wheel_size: None, power: None };
+        let comps: Vec<Comp> = (-12..=12).flat_map(|x| (0..8).map(move |z| block(x, z, (x >= 0) as u32))).collect();
+        let mut des = Designations::default();
+        des.wings.extend(comps.iter().map(|c| c.pos));
+        let hues = |m: &Model| {
+            let mut by_wing = std::collections::BTreeMap::new();
+            for j in 0..m.panels.len() {
+                by_wing.insert(m.wing_of[j], m.wing_hue[j]);
+            }
+            by_wing
+        };
+        let m = Model::build(comps.clone(), &mut lib, &des);
+        let h = hues(&m);
+        assert_eq!(h.len(), 2, "two plain wings, one per body: {h:?}");
+        assert_ne!(h.values().next(), h.values().nth(1), "touching plain wings share a colour");
+        for c in &comps {
+            des.splits.insert(c.pos, if c.pos[0] < 0 { 1 } else { 9 });
+        }
+        let h = hues(&Model::build(comps, &mut lib, &des));
+        assert_eq!(h.len(), 2);
+        assert_ne!(h.values().next(), h.values().nth(1), "touching wings 1 and 9 share a colour");
     }
 
     #[test]

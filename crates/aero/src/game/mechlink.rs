@@ -1,5 +1,6 @@
 //! The mechanisms plugin's workbench joint settings, read through its exports
-//! (`stormworks_mech_gen`, `stormworks_mech_joints`). Each plugin DLL has its own marks table, so
+//! (`stormworks_mech_gen`, `stormworks_mech_joints`), and its pose shown in the game's view on
+//! request (`stormworks_mech_show_pose`, newer builds only). Each plugin DLL has its own marks table, so
 //! the aero analysis poses swing wings and other jointed parts only through these. The DLL is found
 //! by its exports, not its file name, and pinned while called so the mod loader cannot free it
 //! mid-call (it may unload and reload a new build at any time).
@@ -14,9 +15,10 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 type GenFn = unsafe extern "C" fn() -> u64;
 type JointsFn = unsafe extern "C" fn(*const usize, usize, *mut f64);
+type ShowPoseFn = unsafe extern "C" fn(u8);
 
-/// A DLL with the exports: (module, gen, joints).
-type Exports = (usize, usize, usize);
+/// A DLL with the exports: (module, gen, joints, show pose if it has it).
+type Exports = (usize, usize, usize, Option<usize>);
 /// The DLL found last, and when the last search for it failed.
 static FOUND: Mutex<(Option<Exports>, Option<Instant>)> = Mutex::new((None, None));
 /// Time between searches while the plugin is not loaded.
@@ -34,13 +36,14 @@ fn search() -> Option<Exports> {
         mods.iter().find_map(|&m| {
             let g = GetProcAddress(m, c"stormworks_mech_gen".as_ptr().cast())? as usize;
             let j = GetProcAddress(m, c"stormworks_mech_joints".as_ptr().cast())? as usize;
-            Some((m as usize, g, j))
+            let p = GetProcAddress(m, c"stormworks_mech_show_pose".as_ptr().cast()).map(|p| p as usize);
+            Some((m as usize, g, j, p))
         })
     }
 }
 
 /// Runs `f` with the plugin's exports, its DLL pinned meanwhile. None: not loaded.
-fn with<R>(f: impl FnOnce(GenFn, JointsFn) -> R) -> Option<R> {
+fn with<R>(f: impl FnOnce(GenFn, JointsFn, Option<ShowPoseFn>) -> R) -> Option<R> {
     let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
     for _ in 0..2 {
         if found.0.is_none() {
@@ -53,12 +56,12 @@ fn with<R>(f: impl FnOnce(GenFn, JointsFn) -> R) -> Option<R> {
                 crate::logging::log_line("mechanisms plugin found: the analysis uses its workbench joint settings");
             }
         }
-        let (m, g, j) = found.0?;
+        let (m, g, j, p) = found.0?;
         let mut pinned: HMODULE = std::ptr::null_mut();
         // The export still in the module found (not freed, or another DLL in its place)?
         let ok = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, g as *const u16, &mut pinned) } != 0;
         if ok && pinned as usize == m {
-            let r = unsafe { f(std::mem::transmute::<usize, GenFn>(g), std::mem::transmute::<usize, JointsFn>(j)) };
+            let r = unsafe { f(std::mem::transmute::<usize, GenFn>(g), std::mem::transmute::<usize, JointsFn>(j), p.map(|p| std::mem::transmute::<usize, ShowPoseFn>(p))) };
             unsafe { FreeLibrary(pinned) };
             return Some(r);
         }
@@ -73,7 +76,13 @@ fn with<R>(f: impl FnOnce(GenFn, JointsFn) -> R) -> Option<R> {
 
 /// The mechanisms plugin's marks generation (None: not loaded).
 pub fn gen() -> Option<u64> {
-    with(|g, _| unsafe { g() })
+    with(|g, _, _| unsafe { g() })
+}
+
+/// Ask the mechanisms plugin to show (or stop showing) its workbench pose in the game's view.
+/// False: not loaded, or a build without the request.
+pub fn show_pose(on: bool) -> bool {
+    with(|_, _, p| p.map(|p| unsafe { p(on as u8) }).is_some()).unwrap_or(false)
 }
 
 /// The workbench joint settings and the sub-grids that stay put, for the components at `ptrs`
@@ -81,7 +90,7 @@ pub fn gen() -> Option<u64> {
 pub fn joints(comps: &[crate::vehicle::Comp], ptrs: &[usize]) -> Option<crate::physics::model::JointSettings> {
     let n = ptrs.len().min(comps.len());
     let mut out = vec![f64::NAN; 3 * n];
-    with(|_, j| unsafe { j(ptrs.as_ptr(), n, out.as_mut_ptr()) })?;
+    with(|_, j, _| unsafe { j(ptrs.as_ptr(), n, out.as_mut_ptr()) })?;
     let mut js = crate::physics::model::JointSettings::default();
     for (c, o) in comps.iter().zip(out.chunks_exact(3)) {
         if o[0].is_finite() {

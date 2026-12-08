@@ -176,6 +176,15 @@ pub extern "C" fn stormworks_mech_gen() -> u64 {
     crate::marks::GEN.load(Ordering::Relaxed)
 }
 
+/// Aero plugin: show the workbench pose (sub-grids at their joints' workbench settings) in the
+/// game's view while `on` is not 0, as the Mechanisms mode does (its Workbench Pose button).
+#[no_mangle]
+pub extern "C" fn stormworks_mech_show_pose(on: u8) {
+    if crate::posing::AERO_POSE.swap(on != 0, Ordering::Relaxed) != (on != 0) {
+        log_line(&format!("aero plugin: Workbench Pose {}", if on != 0 { "on" } else { "off" }));
+    }
+}
+
 /// Aero plugin: each component's workbench joint angle (degrees), sliding offset (metres), NaN
 /// when unset, and 1 if its sub-grid is chosen to stay put (else 0), into `out` as `n` triples.
 /// # Safety

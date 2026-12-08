@@ -93,6 +93,8 @@ pub(crate) struct Overlay {
     /// The mechanisms plugin's marks generation last seen (None: not loaded), and when polled.
     mech_gen: Option<u64>,
     mech_polled: Option<std::time::Instant>,
+    /// The model was built at the workbench pose (`toolbar::POSE_ON`).
+    mech_posed: bool,
     building: Arc<AtomicBool>,
     built: Arc<Mutex<Option<Built>>>,
 
@@ -137,10 +139,19 @@ pub(crate) struct Overlay {
     // Voxel view.
     cam: Camera,
     tool: Tool,
-    /// Wing number the block tools paint into (0: the plain wings).
+    /// Wing number the block tools paint into (0: the plain wings), lit lighter.
     target: u32,
-    /// A wing is selected (New wing, or Ctrl + click): Mark blocks paints only then.
+    /// A wing is selected (a click on it, or Ctrl + click for a new one): Mark blocks and Fill
+    /// body mark only then, so no wing is started by accident.
     selected: bool,
+    /// A block of the selected wing (the one Shift + clicked, or the first marked into a new one),
+    /// so a plain wing among others can be told apart: lit lighter, its colour in the preview.
+    sel_pos: Option<[i32; 3]>,
+    /// The selected wing's `Model::wing_of` in the model last painted (`publish_paint`).
+    sel_wing: Option<usize>,
+    /// What a press under the mouse would do in Mark blocks / Fill body (`press`), for the hover
+    /// preview and its hint.
+    hover_press: Option<Press>,
     /// Drag painting in progress: marking (or unmarking), and the last block it touched.
     stroke: Option<(bool, u32)>,
     /// The designations when the press that started the drag came (its undo step).
@@ -150,7 +161,7 @@ pub(crate) struct Overlay {
     /// The camera last seen, and since when it has not moved.
     pick_clip: Option<([f64; 16], std::time::Instant)>,
     /// Hover preview: what it was worked out for, and the faces to light up.
-    hover_key: Option<(usize, Tool, usize, bool, usize, usize)>,
+    hover_key: Option<(usize, Tool, usize, (bool, bool), usize, usize)>,
     hover_faces: Vec<usize>,
     role_pick: usize,
     foil_pick: usize,
@@ -169,7 +180,7 @@ pub(crate) struct Overlay {
     /// The game's "Aero wings" toolbar mode is on (picking on the real vehicle).
     bench: bool,
     /// What the published paint was computed from: (model, colouring, marked block count, wing being marked).
-    paint_key: Option<(usize, u8, usize, u32)>,
+    paint_key: Option<(usize, u8, usize, u32, bool, Option<[i32; 3]>)>,
     /// Merge wings: the blocks and body of the wing chosen by the first click.
     merge_from: Option<(std::collections::HashSet<[i32; 3]>, u32)>,
     /// Snapshot `faces` were built from.
@@ -201,6 +212,7 @@ impl Overlay {
             model_dirty: false,
             mech_gen: None,
             mech_polled: None,
+            mech_posed: false,
             building: Arc::new(AtomicBool::new(false)),
             built: Arc::new(Mutex::new(None)),
             sweep_mach: false,
@@ -234,6 +246,9 @@ impl Overlay {
             tool: Tool::Inspect,
             target: 0,
             selected: false,
+            sel_pos: None,
+            sel_wing: None,
+            hover_press: None,
             stroke: None,
             stroke_start: Designations::default(),
             pick: None,
@@ -408,11 +423,13 @@ impl Overlay {
             self.set_world(on);
             if on {
                 let _ = crate::gui::toolbar::take_click(); // a press from before the mode
+            } else {
+                // The model's poll (`pump_model`) stops with the mode: the pose goes now.
+                let _ = crate::game::mechlink::show_pose(false);
             }
         }
         if !on {
             crate::gui::toolbar::RESET_REQ.store(false, Ordering::Relaxed);
-            crate::gui::toolbar::NEW_WING_REQ.store(false, Ordering::Relaxed);
             crate::gui::toolbar::DETECT_REQ.store(false, Ordering::Relaxed);
             self.stroke = None;
             return;
@@ -444,17 +461,16 @@ impl Overlay {
             let _ = crate::gui::toolbar::take_click();
             return;
         };
-        // The New wing toggle: on starts a separate wing, off goes back to the plain wing.
-        if crate::gui::toolbar::NEW_WING_REQ.swap(false, Ordering::Relaxed) {
-            if self.target == 0 {
-                self.new_wing();
-            } else {
-                (self.target, self.selected, self.hover_key) = (0, false, None);
-                self.status = "no wing selected".into();
-                self.view_dirty = true;
+        // Workbench Pose (toolbar): sub-grids are shown moved, so nothing is marked meanwhile.
+        if crate::gui::toolbar::POSE_ON.load(Ordering::Relaxed) {
+            if crate::gui::toolbar::take_click().is_some() {
+                self.status = "Workbench Pose is on: turn it off to mark".into();
             }
+            crate::gui::toolbar::DETECT_REQ.store(false, Ordering::Relaxed);
+            (self.stroke, self.merge_from, self.hover_key) = (None, None, None);
+            self.hover_faces.clear();
+            return;
         }
-        crate::gui::toolbar::NEW_WING_ON.store(self.target != 0, Ordering::Relaxed);
         if self.tool != Tool::Wing || crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) != 2 {
             self.merge_from = None;
         }
@@ -475,7 +491,17 @@ impl Overlay {
                 self.tool
             ));
             match pick {
-                Some(face) => self.apply_tool(&m, face, crate::settings::WING_PICK_KEY.down(ui) && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) == 0),
+                Some(face) => {
+                    let mode = crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed);
+                    let shift = crate::settings::WING_SELECT_KEY.down(ui) && mode < 2;
+                    self.apply_tool(&m, face, crate::settings::WING_PICK_KEY.down(ui) && mode != 2, shift)
+                }
+                // Off the vehicle: the wing selection goes.
+                None if self.tool == Tool::Wing && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) < 2 => {
+                    (self.selected, self.target, self.sel_pos, self.hover_key) = (false, 0, None, None);
+                    self.status = "no wing selected".into();
+                    self.view_dirty = true;
+                }
                 None => self.status = "no block under the cursor".into(),
             }
         }
@@ -484,11 +510,12 @@ impl Overlay {
     /// Publish the workbench paint (voxel colours per body) when the model or colouring changed.
     fn publish_paint(&mut self) {
         let Some(m) = self.model.clone() else { return };
-        let key = (Arc::as_ptr(&m) as usize, self.tool.colours(), self.des.wings.len() + self.des.splits.len(), self.target);
+        let key = (Arc::as_ptr(&m) as usize, self.tool.colours(), self.des.wings.len() + self.des.splits.len(), self.target, self.selected, self.sel_pos);
         if self.paint_key == Some(key) {
             return;
         }
         self.paint_key = Some(key);
+        self.sel_wing = self.selected_wing(&m);
         let g = &m.grid;
         let mut per_body: Vec<crate::paint::VoxelColours> = Vec::new();
         for cell in 0..g.owner.len() {
@@ -547,18 +574,29 @@ impl Overlay {
         let Some(snap) = self.snapshot.clone() else {
             return;
         };
-        let d = crate::marks::designations(&snap.comps, &snap.ptrs).unwrap_or_default();
+        let mut d = crate::marks::designations(&snap.comps, &snap.ptrs).unwrap_or_default();
+        // An old vehicle's role-only sub-grids: their blocks marked, so the Wing tool reaches them
+        // (stored on the parts with the next edit).
+        if let Ok(mut lib) = self.lib.lock() {
+            d.wings.extend(crate::physics::model::bare_role_blocks(&snap.comps, &d, &mut lib));
+        }
         if d != self.des {
             self.des = d;
             self.model_dirty = true;
         }
-        // A wing number from another vehicle; one just started (the next free number) stays.
-        if self.target > self.des.splits.values().max().copied().unwrap_or(0) + 1 {
-            (self.target, self.selected) = (0, false);
+        // The selected wing is gone (unmarked, undone, another vehicle): nothing is selected.
+        if self.selected && !self.des.wings.iter().any(|p| self.des.splits.get(p).copied().unwrap_or(0) == self.target) {
+            (self.selected, self.target, self.sel_pos) = (false, 0, None);
+        }
+        if self.sel_pos.is_some_and(|p| !self.des.wings.contains(&p)) {
+            self.sel_pos = None;
         }
     }
 
     fn designations_changed(&mut self) {
+        if let (Some(snap), Ok(mut lib)) = (&self.snapshot, self.lib.lock()) {
+            crate::physics::model::drop_bare_roles(&snap.comps, &mut self.des, &mut lib);
+        }
         self.model_dirty = true;
         self.store_marks();
         self.status = if crate::markhooks::HOOKED.load(Ordering::Relaxed) {
@@ -605,8 +643,12 @@ impl Overlay {
         if self.mech_polled.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(250)) {
             self.mech_polled = Some(std::time::Instant::now());
             let g = crate::game::mechlink::gen();
-            if g != self.mech_gen {
-                self.mech_gen = g;
+            // Workbench Pose: the mechanisms plugin draws it while the Aero wings mode is on.
+            let posed = crate::gui::toolbar::POSE_ON.load(Ordering::Relaxed);
+            let can = crate::game::mechlink::show_pose(posed && crate::gui::toolbar::active());
+            crate::gui::toolbar::POSE_AVAILABLE.store(can, Ordering::Relaxed);
+            if g != self.mech_gen || posed != self.mech_posed {
+                (self.mech_gen, self.mech_posed) = (g, posed);
                 self.model_dirty = true;
             }
         }
@@ -619,6 +661,7 @@ impl Overlay {
         self.model_dirty = false;
         self.building.store(true, Ordering::Release);
         let (lib, des, building, built) = (self.lib.clone(), self.des.clone(), self.building.clone(), self.built.clone());
+        let posed = self.mech_posed;
         let gen = self.snapshot.as_ref().map_or(0, |s| s.gen as u64);
         let ptrs = self.snapshot.as_ref().map(|s| s.ptrs.clone()).unwrap_or_default();
         let _ = std::thread::Builder::new().name("aero-build".into()).spawn(move || {
@@ -626,8 +669,9 @@ impl Overlay {
                 let _fault = crate::fault::enter(crate::fault::stage::ANALYSIS);
                 let mut lib = lib.lock().unwrap_or_else(|p| p.into_inner());
                 let t = std::time::Instant::now();
-                // At the workbench joint settings the mechanisms plugin holds; as built without it.
-                let joints = crate::game::mechlink::joints(&comps, &ptrs);
+                // At the workbench joint settings the mechanisms plugin holds while Workbench Pose
+                // is on (the game's view shows them then); as built otherwise.
+                let joints = if posed { crate::game::mechlink::joints(&comps, &ptrs) } else { None };
                 let model = Model::build(comps, &mut lib, &des);
                 let model = match &joints {
                     Some(js) => model.posed(js, &mut lib),
@@ -649,7 +693,7 @@ impl Overlay {
                     faces.len(),
                     model.grid.missing,
                     match &joints {
-                        None => "as built (mechanisms plugin not loaded)".to_string(),
+                        None => "as built (Workbench Pose off or mechanisms plugin not loaded)".to_string(),
                         Some(_) => format!("{} of {} bodies posed", model.poses.iter().filter(|p| **p != crate::pose::Pose::IDENTITY).count(), model.poses.len()),
                     },
                     t.elapsed().as_millis()
@@ -1164,9 +1208,12 @@ impl Overlay {
         }
     }
 
-    /// A press on `face`. `pick`: Ctrl is held in Mark blocks, so it only chooses the wing to paint into.
-    fn apply_tool(&mut self, m: &Arc<Model>, face: usize, pick: bool) {
-        let Some(f) = self.faces.get(face) else {
+    /// A press on `face`. `ctrl`: Ctrl is held in Mark blocks or Fill body (the blocks go to a new
+    /// wing) or in the Eraser (the whole wing goes).
+    /// `shift`: Shift is held in Mark blocks or Fill body, so a click selects the wing under it.
+    fn apply_tool(&mut self, m: &Arc<Model>, face: usize, ctrl: bool, shift: bool) {
+        let faces = self.faces.clone();
+        let Some(f) = faces.get(face) else {
             return;
         };
         let comp = &m.comps[f.comp as usize];
@@ -1174,32 +1221,18 @@ impl Overlay {
         self.stroke = None;
         match self.tool {
             Tool::Inspect => return,
-            Tool::Wing if pick => {
-                if !self.des.wings.contains(&comp.pos) && face_panel(m, f).is_none() {
-                    self.status = "that block is not part of a wing".into();
-                    return;
-                }
-                self.target = self.des.splits.get(&comp.pos).copied().unwrap_or(0);
-                (self.selected, self.hover_key) = (true, None);
-                self.status = match self.target {
-                    0 => "marking plain wing blocks".into(),
-                    n => format!("marking blocks of wing {n}"),
-                };
-                self.view_dirty = true;
-                return;
-            }
             Tool::Wing => match crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) {
                 // Fill body: every block of the clicked body, however thick (a flying wing).
-                // Starting on a block of the wing being marked unmarks the body's blocks of it instead.
                 1 => {
                     let body: Vec<[i32; 3]> = m.comps.iter().filter(|c| c.body == comp.body).map(|c| c.pos).collect();
-                    if self.in_target(&comp.pos) {
-                        for p in body.iter().filter(|p| self.in_target(p)).copied().collect::<Vec<_>>() {
-                            self.des.wings.remove(&p);
-                            self.des.splits.remove(&p);
+                    match self.press(m, f, ctrl, shift) {
+                        Press::Mark(n) => {
+                            self.marking(n, comp.pos);
+                            self.paint_wing(m, &body);
                         }
-                    } else {
-                        self.paint_wing(m, &body);
+                        Press::Select(n) => return self.select(n, comp.pos),
+                        Press::Nothing => return self.status = NO_WING.into(),
+                        Press::NotWing => return self.status = "that block is not part of a wing".into(),
                     }
                 }
                 // Merge wings: the first click chooses a wing, the second wing clicked joins it.
@@ -1230,17 +1263,31 @@ impl Overlay {
                     self.paint_wing(m, &wing);
                     self.target = if target == 0 { 0 } else { n };
                 }
-                // Mark blocks: a press on a block of the target wing starts unmarking, any other
-                // starts marking into it; the drag goes on in `stroke_step`.
-                _ => {
-                    if !self.selected {
-                        self.status = "select a wing first: New wing, or Ctrl + click a wing".into();
-                        return;
+                // Eraser: the blocks dragged over leave their wing (Ctrl: the clicked wing goes).
+                3 => {
+                    if ctrl {
+                        let wing = erase_wing(m, f, &self.des);
+                        for p in &wing {
+                            self.des.wings.remove(p);
+                            self.des.splits.remove(p);
+                        }
+                    } else {
+                        self.stroke = Some((false, f.comp));
+                        self.stroke_block(m, comp.pos, false);
                     }
-                    let add = !self.in_target(&comp.pos);
-                    self.stroke = Some((add, f.comp));
-                    self.stroke_block(m, comp.pos, add);
                 }
+                // Mark blocks: marks into the selected wing (Ctrl: a new one); the drag goes on
+                // in `stroke_step`, into the same wing.
+                _ => match self.press(m, f, ctrl, shift) {
+                    Press::Mark(n) => {
+                        self.marking(n, comp.pos);
+                        self.stroke = Some((true, f.comp));
+                        self.stroke_block(m, comp.pos, true);
+                    }
+                    Press::Select(n) => return self.select(n, comp.pos),
+                    Press::Nothing => return self.status = NO_WING.into(),
+                    Press::NotWing => return self.status = "that block is not part of a wing".into(),
+                },
             },
             Tool::Foil => {
                 let Some(pi) = face_panel(m, f) else {
@@ -1280,6 +1327,13 @@ impl Overlay {
                 }
                 if role != Role::None {
                     self.des.roles.insert(comp.pos, role);
+                    // A sub-grid with no wing blocks yet: all of it becomes the surface (marked,
+                    // so the Wing tool can trim it).
+                    if !is_cs {
+                        if let (Some(snap), Ok(mut lib)) = (&self.snapshot, self.lib.lock()) {
+                            self.des.wings.extend(crate::physics::model::bare_role_blocks(&snap.comps, &self.des, &mut lib));
+                        }
+                    }
                 }
             }
         }
@@ -1294,15 +1348,12 @@ impl Overlay {
         }
     }
 
-    /// The block is a wing block of the wing being painted into.
-    fn in_target(&self, pos: &[i32; 3]) -> bool {
-        self.des.wings.contains(pos) && self.des.splits.get(pos).copied().unwrap_or(0) == self.target
-    }
 
+    /// One block of a drag: marked into the selected wing, or (Eraser) unmarked from any wing.
     fn stroke_block(&mut self, m: &Model, pos: [i32; 3], add: bool) {
         if add {
             self.paint_wing(m, &[pos]);
-        } else if self.in_target(&pos) {
+        } else {
             self.des.wings.remove(&pos);
             self.des.splits.remove(&pos);
         }
@@ -1332,12 +1383,50 @@ impl Overlay {
         }
     }
 
-    /// New wing: the next free wing number becomes the one being painted into.
-    fn new_wing(&mut self) {
-        self.target = self.des.splits.values().max().copied().unwrap_or(0) + 1;
-        (self.selected, self.hover_key) = (true, None);
-        self.status = format!("wing {}: mark its blocks", self.target);
+    /// What a press on `f` does in Mark blocks and Fill body. `new_wing` (Ctrl): mark into the
+    /// next free wing number. `select` (Shift): select the wing under it. Else mark into the
+    /// selected wing (over another wing's blocks too), if there is one.
+    fn press(&self, m: &Model, f: &Face, new_wing: bool, select: bool) -> Press {
+        let pos = m.comps[f.comp as usize].pos;
+        if new_wing {
+            Press::Mark(self.des.splits.values().max().copied().unwrap_or(0) + 1)
+        } else if select {
+            match self.des.wings.contains(&pos) {
+                true => Press::Select(self.des.splits.get(&pos).copied().unwrap_or(0)),
+                false => Press::NotWing,
+            }
+        } else if self.selected {
+            Press::Mark(self.target)
+        } else {
+            Press::Nothing
+        }
+    }
+
+    /// Wing `n` (with the block at `pos`) becomes the one marked into.
+    fn select(&mut self, n: u32, pos: [i32; 3]) {
+        (self.target, self.selected, self.sel_pos, self.hover_key) = (n, true, Some(pos), None);
+        self.status = if n == 0 { "wing selected".into() } else { format!("wing {n} selected") };
         self.view_dirty = true;
+    }
+
+    /// A press marks into wing `n` from `pos`: a new wing (Ctrl) becomes the selected one.
+    fn marking(&mut self, n: u32, pos: [i32; 3]) {
+        if !self.selected || n != self.target {
+            self.select(n, pos);
+        } else if self.sel_pos.is_none_or(|p| !self.des.wings.contains(&p)) {
+            self.sel_pos = Some(pos);
+        }
+    }
+
+    /// The selected wing's `Model::wing_of`: the wing of the panel holding `sel_pos`.
+    fn selected_wing(&self, m: &Model) -> Option<usize> {
+        let pos = self.sel_pos.filter(|_| self.selected)?;
+        (0..m.panels.len()).find(|&j| m.panels[j].cells.iter().any(|&c| m.comps.get(m.grid.owner[c] as usize).is_some_and(|o| o.pos == pos))).map(|j| m.wing_of[j])
+    }
+
+    /// The colour a wing takes: `n` and its `Model::wing_hue`.
+    fn hue_of_wing(m: &Model, wing: usize) -> Option<usize> {
+        (0..m.panels.len()).find(|&j| m.wing_of[j] == wing).map(|j| m.wing_hue[j])
     }
 
     /// Detect wings: `Model::detect`'s guesses added to the marks, as one undo step.
@@ -1353,19 +1442,20 @@ impl Overlay {
         self.status = format!("detected {wings} wing blocks and {roles} control surface roles");
     }
 
-    /// Blocks a press at `face` would change (or the wing it would pick), for the hover preview.
-    fn affected(&self, m: &Model, face: usize, pick: bool) -> std::collections::HashSet<[i32; 3]> {
+    /// Blocks a press at `face` would change, for the hover preview.
+    fn affected(&self, m: &Model, face: usize, ctrl: bool) -> std::collections::HashSet<[i32; 3]> {
         let Some(f) = self.faces.get(face) else { return Default::default() };
         let comp = &m.comps[f.comp as usize];
         let wing = || wing_blocks(m, f);
         let body = || m.comps.iter().filter(|c| c.body == comp.body).map(|c| c.pos).collect::<Vec<_>>();
         let out = match self.tool {
             Tool::Inspect => Vec::new(),
-            Tool::Wing if pick => wing(),
-            Tool::Wing => match crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) {
-                1 => body(),
-                2 => wing(),
-                _ if !self.selected => Vec::new(),
+            Tool::Wing => match (crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed), self.hover_press) {
+                (3, _) if ctrl => erase_wing(m, f, &self.des),
+                (3, _) => vec![comp.pos].into_iter().filter(|p| self.des.wings.contains(p)).collect(),
+                (_, Some(Press::Select(_))) | (2, _) => wing(),
+                (_, Some(Press::Nothing | Press::NotWing)) => Vec::new(),
+                (1, _) => body(),
                 _ => vec![comp.pos],
             },
             Tool::Foil => wing(),
@@ -1378,12 +1468,16 @@ impl Overlay {
     /// Hover preview: the faces a press here would change, lit up over the vehicle.
     fn hover_preview(&mut self, ui: &Ui, m: &Arc<Model>) {
         let io = ui.io();
-        let pick = crate::settings::WING_PICK_KEY.down(ui) && self.tool == Tool::Wing && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) == 0;
+        let mode = crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed);
+        let ctrl = crate::settings::WING_PICK_KEY.down(ui) && self.tool == Tool::Wing && mode != 2;
+        let new_wing = ctrl && mode < 2;
+        let select = crate::settings::WING_SELECT_KEY.down(ui) && self.tool == Tool::Wing && mode < 2;
         let face = if io.want_capture_mouse { None } else { crate::gui::toolbar::pointer().and_then(|at| self.pick_world(at, io.display_size, false)) };
-        let key = face.map(|f| (f, self.tool, crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed), pick, Arc::as_ptr(m) as usize, self.des.wings.len()));
+        let key = face.map(|f| (f, self.tool, mode, (ctrl, select), Arc::as_ptr(m) as usize, self.des.wings.len() + self.des.splits.len()));
         if key != self.hover_key {
             self.hover_key = key;
-            let blocks = face.map(|f| self.affected(m, f, pick)).unwrap_or_default();
+            self.hover_press = face.and_then(|f| self.faces.get(f)).filter(|_| self.tool == Tool::Wing && mode < 2).map(|f| self.press(m, f, new_wing, select));
+            let blocks = face.map(|f| self.affected(m, f, ctrl)).unwrap_or_default();
             let seen = &self.pick.as_ref().map(|p| &p.visible);
             self.hover_faces = (0..self.faces.len())
                 .filter(|&i| seen.is_some_and(|v| v[i]) && blocks.contains(&m.comps[self.faces[i].comp as usize].pos))
@@ -1394,14 +1488,34 @@ impl Overlay {
         let pr = view::Projection::from_clip(clip, io.display_size[0] as usize, io.display_size[1] as usize);
         let dl = ui.get_background_draw_list();
         // Marking shows in the colour of the wing the blocks will join, unmarking dark.
-        let marking = self.tool == Tool::Wing && !pick && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) != 2;
-        let wing = wing_color(self.target, 0).map(|v| v as f32 / 255.0);
-        let unmark = marking && crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) < 2 && face.and_then(|f| self.faces.get(f)).is_some_and(|f| self.in_target(&m.comps[f.comp as usize].pos));
-        let tint = match (marking, unmark) {
-            (true, false) => [wing[0], wing[1], wing[2], 0.6],
-            (true, true) => [0.0, 0.0, 0.0, 0.5],
+        let press = match self.stroke {
+            Some((true, _)) => Some(Press::Mark(self.target)),
+            _ => self.hover_press,
+        };
+        let erasing = self.tool == Tool::Wing && mode == 3;
+        let tint = match press {
+            _ if erasing => [0.0, 0.0, 0.0, 0.5],
+            Some(Press::Mark(n)) => {
+                // The selected wing's own colour; a new wing's first one.
+                let hue = self.sel_wing.filter(|_| self.selected && n == self.target).and_then(|w| Self::hue_of_wing(m, w));
+                let wing = wing_color(n, hue.unwrap_or(if n == 0 { 0 } else { n as usize - 1 })).map(|v| v as f32 / 255.0);
+                [wing[0], wing[1], wing[2], 0.6]
+            }
             _ => [1.0, 1.0, 1.0, 0.38],
         };
+        // Beside the cursor, what a click does when it is not marking into the selected wing.
+        let hint = match press.filter(|_| face.is_some() && self.stroke.is_none()) {
+            Some(Press::Nothing) => Some("Shift + click a wing to select it, or Ctrl + click to start a new wing"),
+            Some(Press::Select(_)) => Some("Select this wing"),
+            Some(Press::NotWing) => Some("Not a wing block"),
+            Some(Press::Mark(_)) if new_wing => Some("New wing"),
+            _ => None,
+        };
+        if let Some(text) = hint {
+            let at = [io.mouse_pos[0] + 18.0, io.mouse_pos[1] + 14.0];
+            dl.add_text([at[0] + 1.0, at[1] + 1.0], [0.0, 0.0, 0.0, 0.9], text);
+            dl.add_text(at, [1.0, 1.0, 1.0, 0.95], text);
+        }
         // Merge wings: the wing chosen by the first click stays lit until the second.
         let seen = self.pick.as_ref().map(|p| &p.visible);
         let faces = &self.faces;
@@ -1422,7 +1536,7 @@ impl Overlay {
         let before = self.des.clone();
         let d = &mut self.des;
         (d.wings.clear(), d.splits.clear(), d.roles.clear(), d.foils.clear());
-        (d.default_foil, d.default_fin, self.target, self.selected) = (0, None, 0, false);
+        (d.default_foil, d.default_fin, self.target, self.selected, self.sel_pos) = (0, None, 0, false, None);
         if self.des != before {
             self.redo.clear();
             self.undo.push(before);
@@ -1709,8 +1823,8 @@ impl Overlay {
             // Wing block tools: one colour per whole wing; the wing being painted into lighter.
             2 => {
                 let n = m.separate.get(p).copied().unwrap_or(0);
-                let c = wing_color(n, m.wing_rank.get(p).copied().unwrap_or(0));
-                if n != 0 && n == self.target { c.map(|v| 255 - (255 - v) / 2) } else { c }
+                let c = wing_color(n, m.wing_hue.get(p).copied().unwrap_or(0));
+                if self.sel_wing.is_some_and(|w| m.wing_of.get(p) == Some(&w)) { lighter(c) } else { c }
             }
             _ => view::role_color(m.panels[p].role),
         }
@@ -1742,6 +1856,35 @@ impl Overlay {
 }
 
 /// Blocks of the whole wing a face belongs to: its panels and the surfaces on it.
+/// What a press does in Mark blocks and Fill body (`Overlay::press`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    /// Mark into this wing (and select it).
+    Mark(u32),
+    /// Select this wing.
+    Select(u32),
+    /// Nothing: no wing is selected.
+    Nothing,
+    /// Nothing: Shift + click on a block of no wing.
+    NotWing,
+}
+
+const NO_WING: &str = "select a wing first: Shift + click a wing, or Ctrl + click to start a new one";
+
+/// Eraser with Ctrl: the marked blocks of the wing under `f` (its panels' blocks, or the block
+/// alone if it makes no panel), or nothing on an unmarked block.
+fn erase_wing(m: &Model, f: &Face, des: &Designations) -> Vec<[i32; 3]> {
+    let pos = m.comps[f.comp as usize].pos;
+    if !des.wings.contains(&pos) {
+        return Vec::new();
+    }
+    let mut wing: Vec<[i32; 3]> = wing_blocks(m, f).into_iter().filter(|p| des.wings.contains(p)).collect();
+    if !wing.contains(&pos) {
+        wing.push(pos);
+    }
+    wing
+}
+
 fn wing_blocks(m: &Model, f: &Face) -> Vec<[i32; 3]> {
     let Some(pi) = face_panel(m, f) else { return Vec::new() };
     let owners = |j: usize| m.panels[j].cells.iter().filter_map(|&c| m.comps.get(m.grid.owner[c] as usize)).map(|o| o.pos);
@@ -2057,18 +2200,28 @@ fn face_panel(m: &Model, f: &view::Face) -> Option<usize> {
 
 /// Colour of a wing: a wing the player started (number `n` > 0) keeps one of the warm colours;
 /// the plain ones (wings by not touching another) take blue shades in the model's order (`rank`).
-fn wing_color(n: u32, rank: usize) -> [u8; 3] {
-    const MADE: [[u8; 3]; 8] = [[240, 140, 40], [220, 70, 220], [230, 220, 60], [240, 80, 90], [120, 210, 70], [170, 120, 70], [250, 150, 190], [200, 200, 200]];
-    const PLAIN: [[u8; 3]; 6] = [[90, 150, 230], [70, 200, 200], [130, 120, 235], [60, 110, 170], [140, 190, 240], [90, 170, 140]];
+/// Every colour is well away from white and grey (channels at least 50 apart, one at most 170,
+/// also when lit as the selected wing, `lighter`): vehicles are
+/// white or light grey by default, and a pale wing colour vanished on them.
+const MADE: [[u8; 3]; crate::physics::model::NUMBERED_HUES] = [[240, 140, 40], [220, 70, 220], [230, 220, 60], [240, 80, 90], [120, 210, 70], [170, 120, 70], [240, 110, 170], [140, 50, 210]];
+const PLAIN: [[u8; 3]; crate::physics::model::PLAIN_HUES] = [[90, 150, 230], [70, 200, 200], [130, 120, 235], [60, 110, 170], [60, 180, 250], [90, 170, 140]];
+
+/// A wing's colour: wing number `n` (0 plain) and its colour index (`Model::wing_hue`).
+fn wing_color(n: u32, hue: usize) -> [u8; 3] {
     match n {
-        0 => PLAIN[rank % PLAIN.len()],
-        n => MADE[(n as usize - 1) % MADE.len()],
+        0 => PLAIN[hue % PLAIN.len()],
+        _ => MADE[hue % MADE.len()],
     }
 }
 
 /// Panel colour per aerofoil (index into `AEROFOILS`) in the aerofoil tool.
 const FOIL_COLORS: [[u8; 3]; 9] =
-    [[90, 150, 230], [230, 120, 40], [80, 200, 90], [200, 80, 200], [230, 220, 60], [60, 210, 210], [255, 255, 255], [240, 90, 110], [170, 170, 255]];
+    [[90, 150, 230], [230, 120, 40], [80, 200, 90], [200, 80, 200], [230, 220, 60], [60, 210, 210], [150, 90, 40], [240, 90, 110], [120, 120, 255]];
+
+/// The selected wing's colour: a little lighter, still clear of white.
+fn lighter(c: [u8; 3]) -> [u8; 3] {
+    c.map(|v| v + (255 - v) * 3 / 10)
+}
 
 /// FAR-style lift (green, cyan on the fuselage) and drag (red) arrows, one per surface, totals at the CoM.
 fn draw_force_arrows(ui: &Ui) {
@@ -2298,4 +2451,5 @@ fn publish_track(data: &[crate::game::flight::VehicleDebug]) {
     }
     *crate::game::drawcap::TRACK.lock().unwrap_or_else(|p| p.into_inner()) = track;
 }
+
 

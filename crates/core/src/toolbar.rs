@@ -292,6 +292,7 @@ pub unsafe fn set_shown(shelf: usize, show: bool, instant: bool) {
 
 /// One vertical slide shelf at the left edge (`x` from it), like the game's selection shelf:
 /// exclusive toggles (left orange bar) with ids `id0..`, `selected` picked. Starts hidden.
+/// Returns the shelf, the item buttons and the action buttons (0 where one could not be made).
 pub unsafe fn build_shelf(
     f: &Fns,
     iface: usize,
@@ -301,12 +302,13 @@ pub unsafe fn build_shelf(
     id0: i32,
     selected: usize,
     actions: &[(&str, &str, &str, i32, bool)],
-) -> (usize, Vec<usize>) {
+) -> (usize, Vec<usize>, Vec<usize>) {
     let s = (f.op_new)(0xF0);
     if s < PTR_MIN {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
     let mut action_btns = vec![0; actions.len()];
+    let mut item_btns = vec![0; items.len()];
     let n = (items.len() + actions.len()) as f32;
     let h = 0.14 * n;
     (f.slide_shelf_ctor)(s, x, 0.0, 0.14, 0.0, 3, 0, 0);
@@ -336,6 +338,7 @@ pub unsafe fn build_shelf(
         }
         (f.add_child)(s, ctx, btn);
         tooltip(f, btn, ctx, title, desc, true);
+        item_btns[i] = btn;
         if i == selected || chosen == 0 {
             chosen = btn;
         }
@@ -358,7 +361,7 @@ pub unsafe fn build_shelf(
     if chosen != 0 {
         (f.group_select)(s + 0x90, 0, chosen + 0x100);
     }
-    (s, action_btns)
+    (s, item_btns, action_btns)
 }
 
 pub fn selected(btn: usize) -> bool {

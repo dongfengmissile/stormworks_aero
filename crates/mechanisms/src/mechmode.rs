@@ -82,6 +82,9 @@ static MODE: LazyLock<Mutex<Mode>> = LazyLock::new(Mutex::default);
 
 /// Editor tick (game thread). `on`: the mode's button is selected and the editor idle.
 pub(crate) fn on_tick(on: bool) {
+    // Out of the mode with the aero plugin asking for the pose: the analysis is kept up to date
+    // for it (`posing`), without the mode's paint and labels.
+    let pose_only = !on && crate::posing::aero_pose();
     let mut m = MODE.lock().unwrap_or_else(|p| p.into_inner());
     if !on {
         if m.on {
@@ -92,17 +95,22 @@ pub(crate) fn on_tick(on: bool) {
                 *crate::editor::PAINT.lock().unwrap_or_else(|p| p.into_inner()) = None;
             }
             *SHOWN.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            // A sequence frame may be showing: back to the workbench settings.
+            if let Some(b) = m.built.clone().filter(|_| pose_only) {
+                publish_pose(&b);
+            }
             SEQ_POSED.store(false, Ordering::Relaxed);
         }
-        return;
-    }
-    if !m.on {
+        if !pose_only {
+            return;
+        }
+    } else if !m.on {
         m.on = true;
         if let Some(b) = m.built.clone() {
             publish_pose(&b);
         }
     }
-    if CHECK_REQ.swap(false, Ordering::Relaxed) {
+    if on && CHECK_REQ.swap(false, Ordering::Relaxed) {
         m.checked = true;
     }
     let snap = crate::editor::LATEST.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -119,6 +127,9 @@ pub(crate) fn on_tick(on: bool) {
             publish_pose(&b);
         }
         m.built = Some(b);
+    }
+    if pose_only {
+        return;
     }
     let Some(b) = m.built.clone() else { return };
     // Leaving Aero wings clears the paint after us (overlay frame): paint again then.

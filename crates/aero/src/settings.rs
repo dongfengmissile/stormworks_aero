@@ -30,9 +30,10 @@ mod file {
     pub(crate) static FLIGHT_DATA_KEY: Bind = Bind::new("F9");
     pub(crate) static UNDO_KEY: Bind = Bind::new("Ctrl+Z");
     pub(crate) static WING_PICK_KEY: Bind = Bind::new("Ctrl");
+    pub(crate) static WING_SELECT_KEY: Bind = Bind::new("Shift");
 
     /// What the mod manager shows: the "All vehicles" settings and every key.
-    fn list() -> [Setting; 16] {
+    fn list() -> [Setting; 17] {
         let labels = [
             ("Plugin flight model", "Use custom aerodynamics instead of stock air physics. Water physics are unchanged."),
             ("Propeller and rotor model", "Simulate propellers and rotors with blade-element theory and propwash."),
@@ -81,9 +82,15 @@ mod file {
             Setting { id: "undo_designation", label: "Undo (analysis window)", tip: "Undo the last designation change.", value: Value::Key(&UNDO_KEY) },
             Setting {
                 id: "wing_pick",
-                label: "Select wing (workbench click)",
-                tip: "Hold and click a block to select its wing group.",
+                label: "New wing (Mark Blocks / Fill Body)",
+                tip: "Hold while clicking or dragging over blocks to start a new wing with them.",
                 value: Value::Hold(&WING_PICK_KEY),
+            },
+            Setting {
+                id: "wing_select",
+                label: "Select wing (Mark Blocks / Fill Body)",
+                tip: "Hold and click a wing to mark into it. A plain click or drag marks over any wing.",
+                value: Value::Hold(&WING_SELECT_KEY),
             },
         ]
     }
@@ -172,7 +179,7 @@ mod file {
     }
 }
 #[cfg(windows)]
-pub(crate) use file::{load, save, ANALYSIS_KEY, FLIGHT_DATA_KEY, UNDO_KEY, VEHICLES_KEY, WING_PICK_KEY};
+pub(crate) use file::{load, save, ANALYSIS_KEY, FLIGHT_DATA_KEY, UNDO_KEY, VEHICLES_KEY, WING_PICK_KEY, WING_SELECT_KEY};
 
 #[cfg(test)]
 mod tests {

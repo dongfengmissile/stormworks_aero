@@ -75,7 +75,7 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
             ("padlock", "Fixed", "Set which sub-grids remain stationary during joint movement.", ID_FIXED, true),
             ("playlist", "Sequence", "Sequence timeline to animate multiple joints in order.", ID_SEQ, true),
         ];
-        let (shelf, btns) = build_shelf(f, iface, ctx, 0.0, &[], 0, 0, &actions);
+        let (shelf, _, btns) = build_shelf(f, iface, ctx, 0.0, &[], 0, 0, &actions);
         LABELS_BTN.store(btns.get(1).copied().unwrap_or(0), Ordering::SeqCst);
         FIXED_BTN.store(btns.get(2).copied().unwrap_or(0), Ordering::SeqCst);
         SEQ_BTN.store(btns.get(3).copied().unwrap_or(0), Ordering::SeqCst);

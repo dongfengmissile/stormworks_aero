@@ -37,7 +37,7 @@ fn foil_range(cat: usize) -> std::ops::Range<usize> {
     let first = AEROFOILS.iter().position(|a| a.kind == kind).unwrap_or(0);
     first..first + AEROFOILS[first..].iter().take_while(|a| a.kind == kind).count()
 }
-/// Wing blocks tool: 0 mark blocks, 1 fill body, 2 merge wings.
+/// Wing blocks tool: 0 mark blocks, 1 fill body, 2 merge wings, 3 eraser.
 pub(crate) static WING_MODE: AtomicUsize = AtomicUsize::new(0);
 const ID_WING: i32 = 231;
 const ID_UNDO: i32 = 241;
@@ -45,14 +45,19 @@ const ID_REDO: i32 = 242;
 const ID_RESET: i32 = 243;
 const ID_RESET_YES: i32 = 244;
 const ID_RESET_NO: i32 = 245;
-const ID_NEW_WING: i32 = 246;
 const ID_DETECT: i32 = 247;
-/// Clicks on New wing / Detect wings the overlay has not applied yet.
-pub(crate) static NEW_WING_REQ: AtomicBool = AtomicBool::new(false);
-/// New wing is a standalone toggle (no group): lit while the marks go to a separate wing.
-pub(crate) static NEW_WING_ON: AtomicBool = AtomicBool::new(false);
-static NEW_BTN: AtomicUsize = AtomicUsize::new(0);
+const ID_POSE: i32 = 248;
+/// A click on Detect wings the overlay has not applied yet.
 pub(crate) static DETECT_REQ: AtomicBool = AtomicBool::new(false);
+/// Workbench Pose (a standalone toggle, off at start): sub-grids shown and analysed at the
+/// mechanisms plugin's workbench joint settings. Every other button of the mode is greyed out
+/// while it is on, so nothing is marked on a moved sub-grid.
+pub(crate) static POSE_ON: AtomicBool = AtomicBool::new(false);
+/// The mechanisms plugin is loaded and can show the pose (the overlay's poll).
+pub(crate) static POSE_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static POSE_BTN: AtomicUsize = AtomicUsize::new(0);
+/// Every other button of the mode's shelves, greyed out while the pose shows.
+static LOCKED_BTNS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Mouse over the 3D view (no UI element under it) while the mode is on: normalised view
 /// position as `CLICK`. For the hover preview and drag painting.
 static POINTER: Mutex<Option<[f32; 2]>> = Mutex::new(None);
@@ -102,7 +107,7 @@ pub(crate) fn take_click() -> Option<[f32; 2]> {
 
 /// Our icons (tools/icons.py): DXT5 mips 64..4 px, written into the free lower half of the game's
 /// icon atlas (1024², DXT5, 11 mips) on a 64-aligned grid so every mip stays block aligned.
-const ICONS: [(&str, &[u8]); 24] = [
+const ICONS: [(&str, &[u8]); 23] = [
     ("aero_foil", include_bytes!("../../assets/icons/aero_foil.bc3")),
     ("aero_x1", include_bytes!("../../assets/icons/aero_x1.bc3")),
     ("aero_twinotter", include_bytes!("../../assets/icons/aero_twinotter.bc3")),
@@ -119,7 +124,6 @@ const ICONS: [(&str, &[u8]); 24] = [
     ("aero_yaw", include_bytes!("../../assets/icons/aero_yaw.bc3")),
     ("aero_flap", include_bytes!("../../assets/icons/aero_flap.bc3")),
     ("aero_wingblocks", include_bytes!("../../assets/icons/aero_wingblocks.bc3")),
-    ("aero_split", include_bytes!("../../assets/icons/aero_split.bc3")),
     ("aero_detect", include_bytes!("../../assets/icons/aero_detect.bc3")),
     ("aero_missile", include_bytes!("../../assets/icons/aero_missile.bc3")),
     ("aero_m_sparrow", include_bytes!("../../assets/icons/aero_m_sparrow.bc3")),
@@ -236,7 +240,8 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
     // Old buttons die with the old interface: never call into them if this build fails.
     UNDO_BTN.store(0, Ordering::SeqCst);
     REDO_BTN.store(0, Ordering::SeqCst);
-    NEW_BTN.store(0, Ordering::SeqCst);
+    POSE_BTN.store(0, Ordering::SeqCst);
+    LOCKED_BTNS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     let own = register_icons(f, ctx);
     let tools = [
         (if own { "aero_wingblocks" } else { "blocks" }, "Wing Blocks", "Mark blocks as wing surfaces."),
@@ -248,12 +253,12 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
         ),
     ];
     let wing_items = [
-        ("paint_mode", "Mark Blocks", "Click or drag over blocks to add them to the selected wing, or start on a marked block to unmark. Use New Wing or Ctrl+Click a wing to select one first."),
-        ("paint_fill", "Fill Body", "Click a block to mark its entire sub-grid as a wing. Click a marked block to unmark the sub-grid."),
+        ("paint_mode", "Mark Blocks", "Shift+Click a wing to select it, then click or drag over blocks to add them to it, over other wings too. Ctrl+Click or drag starts a new wing. Click off the vehicle to deselect."),
+        ("paint_fill", "Fill Body", "Click a block to add its entire sub-grid to the selected wing (Shift+Click: select a wing, Ctrl+Click: a new wing)."),
         ("component", "Merge Wings", "Click a wing, then click another wing to merge them."),
+        ("erase", "Eraser", "Click or drag over wing blocks to unmark them. Ctrl+Click unmarks a whole wing."),
     ];
     let wing_actions = [
-        (if own { "aero_split" } else { "new" }, "New Wing", "Create and select a separate wing group for Mark Blocks.", ID_NEW_WING, true),
         (if own { "aero_detect" } else { "mechanics" }, "Detect Wings", "Automatically detect thin wing structures and assign control surface roles.", ID_DETECT, false),
     ];
     let icons =
@@ -290,20 +295,38 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
         ("undo", "Undo", "Undo the last wing, role, or aerofoil change.", ID_UNDO, false),
         ("redo", "Redo", "Redo the last undone change.", ID_REDO, false),
         ("action_cross", "Reset", "Clear all wing marks, control roles, and aerofoils on this vehicle.", ID_RESET, false),
+        (
+            "mechanics",
+            "Workbench Pose",
+            "Show and analyse sub-grids at their Workbench Angle and Offset settings (needs the Mechanisms plugin). Marking is off while the pose shows.",
+            ID_POSE,
+            true,
+        ),
     ];
-    let (tools_shelf, b) = build_shelf(f, iface, ctx, 0.0, &tools, ID_TOOL, TOOL.load(Ordering::Relaxed), &tool_actions);
+    let mut locked = Vec::new();
+    let mut shelf = |x: f32, items: &[(&str, &str, &str)], id0: i32, sel: usize, actions: &[(&str, &str, &str, i32, bool)]| {
+        let (s, items, actions) = build_shelf(f, iface, ctx, x, items, id0, sel, actions);
+        locked.extend(items.iter().chain(&actions).copied().filter(|&b| b != 0));
+        (s, actions)
+    };
+    let (tools_shelf, b) = shelf(0.0, &tools, ID_TOOL, TOOL.load(Ordering::Relaxed), &tool_actions);
     UNDO_BTN.store(b.first().copied().unwrap_or(0), Ordering::SeqCst);
     REDO_BTN.store(b.get(1).copied().unwrap_or(0), Ordering::SeqCst);
-    let (wing_shelf, b) = build_shelf(f, iface, ctx, 0.17, &wing_items, ID_WING, WING_MODE.load(Ordering::Relaxed).min(2), &wing_actions);
-    NEW_BTN.store(b.first().copied().unwrap_or(0), Ordering::SeqCst);
-    [
+    let pose = b.get(3).copied().unwrap_or(0);
+    let shelves = [
         tools_shelf,
-        wing_shelf,
-        build_shelf(f, iface, ctx, 0.17, &role_items, ID_ROLE, ROLE.load(Ordering::Relaxed), &[]).0,
-        build_shelf(f, iface, ctx, 0.17, &cats, ID_FOIL_CAT, FOIL_CAT.load(Ordering::Relaxed), &[]).0,
-        build_shelf(f, iface, ctx, 0.34, &foil_items(0), ID_FOIL + foil_range(0).start as i32, pick(0), &[]).0,
-        build_shelf(f, iface, ctx, 0.34, &foil_items(1), ID_FOIL + foil_range(1).start as i32, pick(1), &[]).0,
-    ]
+        shelf(0.17, &wing_items, ID_WING, WING_MODE.load(Ordering::Relaxed).min(3), &wing_actions).0,
+        shelf(0.17, &role_items, ID_ROLE, ROLE.load(Ordering::Relaxed), &[]).0,
+        shelf(0.17, &cats, ID_FOIL_CAT, FOIL_CAT.load(Ordering::Relaxed), &[]).0,
+        shelf(0.34, &foil_items(0), ID_FOIL + foil_range(0).start as i32, pick(0), &[]).0,
+        shelf(0.34, &foil_items(1), ID_FOIL + foil_range(1).start as i32, pick(1), &[]).0,
+    ];
+    // Undo and Redo follow the history on their own (`tick`).
+    let (undo, redo) = (UNDO_BTN.load(Ordering::SeqCst), REDO_BTN.load(Ordering::SeqCst));
+    locked.retain(|&b| b != pose && b != undo && b != redo);
+    *LOCKED_BTNS.lock().unwrap_or_else(|p| p.into_inner()) = locked;
+    POSE_BTN.store(pose, Ordering::SeqCst);
+    shelves
 }
 
 unsafe fn append(f: &Fns, toolbar: usize, shelf: usize, ctx: usize) {
@@ -311,6 +334,14 @@ unsafe fn append(f: &Fns, toolbar: usize, shelf: usize, ctx: usize) {
 }
 
 unsafe fn event(editor: usize, i: i32) {
+    if i == ID_POSE {
+        POSE_ON.store(!POSE_ON.load(Ordering::Relaxed) && POSE_AVAILABLE.load(Ordering::Relaxed), Ordering::Relaxed);
+        return;
+    }
+    // The pose shows: the mode's other buttons are greyed out (a click that still comes is dropped).
+    if POSE_ON.load(Ordering::Relaxed) && i != MY_ID && i != ID_RESET_NO {
+        return;
+    }
     if (ID_TOOL..ID_TOOL + 3).contains(&i) {
         TOOL.store((i - ID_TOOL) as usize, Ordering::Relaxed);
     } else if (ID_ROLE..ID_ROLE + 5).contains(&i) {
@@ -328,11 +359,9 @@ unsafe fn event(editor: usize, i: i32) {
     } else if i == ID_RESET_YES || i == ID_RESET_NO {
         set_shown(RESET_DIALOG.load(Ordering::SeqCst), false, false);
         RESET_REQ.store(i == ID_RESET_YES, Ordering::Relaxed);
-    } else if i == ID_NEW_WING {
-        NEW_WING_REQ.store(true, Ordering::Relaxed);
     } else if i == ID_DETECT {
         DETECT_REQ.store(true, Ordering::Relaxed);
-    } else if (ID_WING..ID_WING + 3).contains(&i) {
+    } else if (ID_WING..ID_WING + 4).contains(&i) {
         WING_MODE.store((i - ID_WING) as usize, Ordering::Relaxed);
     } else if (ID_FOIL_CAT..ID_FOIL_CAT + 2).contains(&i) {
         FOIL_CAT.store((i - ID_FOIL_CAT) as usize, Ordering::Relaxed);
@@ -404,10 +433,20 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
     }
     drop(sh);
     *POINTER.lock().unwrap_or_else(|p| p.into_inner()) = if on && !asking { pointer_over_view(editor) } else { None };
-    set_enabled(UNDO_BTN.load(Ordering::SeqCst), editor + OFF_UI_CTX, CAN_UNDO.load(Ordering::Relaxed));
-    set_enabled(REDO_BTN.load(Ordering::SeqCst), editor + OFF_UI_CTX, CAN_REDO.load(Ordering::Relaxed));
-    // The lit state follows the overlay.
-    set_lit(NEW_BTN.load(Ordering::SeqCst), NEW_WING_ON.load(Ordering::Relaxed));
+    // Workbench Pose: only with the mechanisms plugin; while on, the rest of the mode is greyed out.
+    let ctx = editor + OFF_UI_CTX;
+    if !POSE_AVAILABLE.load(Ordering::Relaxed) {
+        POSE_ON.store(false, Ordering::Relaxed);
+    }
+    let posed = POSE_ON.load(Ordering::Relaxed);
+    let pose_btn = POSE_BTN.load(Ordering::SeqCst);
+    set_enabled(pose_btn, ctx, POSE_AVAILABLE.load(Ordering::Relaxed));
+    set_lit(pose_btn, posed);
+    for &b in LOCKED_BTNS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        set_enabled(b, ctx, !posed);
+    }
+    set_enabled(UNDO_BTN.load(Ordering::SeqCst), ctx, CAN_UNDO.load(Ordering::Relaxed) && !posed);
+    set_enabled(REDO_BTN.load(Ordering::SeqCst), ctx, CAN_REDO.load(Ordering::Relaxed) && !posed);
     if ACTIVE.swap(on, Ordering::Relaxed) != on {
         log_line(&format!("toolbar: Aero wings mode {}", if on { "on" } else { "off" }));
     }

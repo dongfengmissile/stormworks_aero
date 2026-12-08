@@ -48,7 +48,8 @@ impl ImguiRenderLoop for Overlay {
             // which panics under debug assertions (and is UB anyway): always emit one invisible quad.
             ui.get_foreground_draw_list().add_rect([-4.0, -4.0], [-3.0, -3.0], [0.0, 0.0, 0.0, 0.01]).filled(true).build();
             let on = crate::toolbar::mech_active();
-            crate::editor::WANTED.store(on, Ordering::Relaxed);
+            // The aero plugin's Workbench Pose needs the analysis too, so the vehicle's snapshots.
+            crate::editor::WANTED.store(on || crate::posing::aero_pose(), Ordering::Relaxed);
             crate::editor::PICK_WANTED.store(on, Ordering::Relaxed);
             crate::mechmode::SHIFT.store(crate::plugin::MECH_KEY.down(ui), Ordering::Relaxed);
             if on {
