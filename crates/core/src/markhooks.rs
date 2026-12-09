@@ -312,7 +312,7 @@ unsafe extern "system" fn create_by_class_detour(body: usize, class: usize) -> u
         if mark.is_some() {
             note("read from XML");
         }
-        marks::set(comp, mark, true);
+        marks::with_origin("read from XML", || marks::set(comp, mark, true));
     }
     comp
 }
@@ -349,7 +349,7 @@ unsafe extern "system" fn body_ser_bin_detour(body: usize, ctx: usize, ser: usiz
         let Some(sig) = signature(new) else { return r };
         let bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, m)) = bin.iter().rev().find(|(s, m)| *s == sig && m.len() == new.len()) {
-            new.iter().zip(m).for_each(|(&c, m)| marks::set(c, Some(m.clone()), true));
+            marks::with_origin("binary copy cache", || new.iter().zip(m).for_each(|(&c, m)| marks::set(c, Some(m.clone()), true)));
             note("restored on a binary copy");
         }
     }
@@ -390,7 +390,7 @@ unsafe extern "system" fn vehicle_ser_detour(vehicle: usize, ctx: usize, ser: us
 fn tag_player(read: &[Option<Vec<usize>>], tag: fn(&str) -> String) {
     let firsts: Vec<usize> = read.iter().flatten().filter_map(|p| p.first().copied()).collect();
     for &c in &firsts {
-        marks::set(c, Some(tag(&marks::get(c).unwrap_or_default())), true);
+        marks::with_origin("player spawn tag", || marks::set(c, Some(tag(&marks::get(c).unwrap_or_default())), true));
     }
     note("player spawn tagged");
     detail(true, || format!("marks: a player spawned a vehicle; {} bodies tagged", firsts.len()));
@@ -471,7 +471,7 @@ unsafe fn apply(ser: usize, attr: &str, read: &[Option<Vec<usize>>]) {
     for (i, parts) in read.iter().enumerate() {
         if let (Some(p), Some(m)) = (parts, bodies.get(i)) {
             if p.len() == m.len() {
-                p.iter().zip(m).for_each(|(&c, t)| marks::set(c, Some(t.clone()), true));
+                marks::with_origin("after the vehicle data", || p.iter().zip(m).for_each(|(&c, t)| marks::set(c, Some(t.clone()), true)));
                 matched += 1;
                 marked += m.iter().filter(|t| !t.is_empty()).count();
             }
@@ -500,7 +500,7 @@ unsafe extern "system" fn clone_state_detour(dst: usize, src: usize, ser: usize,
         return 0;
     };
     let r = o(dst, src, ser, ctx);
-    marks::copy(dst, src);
+    marks::with_origin("clone", || marks::copy(dst, src));
     r
 }
 
@@ -540,7 +540,7 @@ unsafe extern "system" fn undo_apply_detour(a1: usize, a2: usize, a3: usize, a4:
     let made = UNDO.with(|u| u.replace(outer)).map(|(_, m)| m).unwrap_or_default();
     let mark = records().get(&rec).cloned();
     if mark.is_some() {
-        made.iter().for_each(|&c| marks::set(c, mark.clone(), true));
+        marks::with_origin("undo", || made.iter().for_each(|&c| marks::set(c, mark.clone(), true)));
     }
     r
 }

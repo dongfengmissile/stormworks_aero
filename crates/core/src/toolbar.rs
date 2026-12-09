@@ -413,6 +413,7 @@ pub unsafe fn add_tool_toggle(f: &Fns, toolbar: usize, shelf: usize, ctx: usize,
     set(shelf + 0x14, f32_at(shelf + 0x14).max(f32_at(btn + 0x14)));
     tooltip(f, btn, ctx, title, desc, false);
     log_line(&format!("toolbar: {title} button added ({btn:#x}, toolbar {toolbar:#x})"));
+    crate::marks::new_world();
     btn
 }
 

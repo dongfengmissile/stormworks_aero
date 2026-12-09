@@ -726,8 +726,9 @@ pub fn drop_bare_roles(comps: &[Comp], des: &mut Designations, kind: &mut PartKi
 }
 
 /// Colours for the plain wings (`separate` 0) and the numbered ones: palettes of this many.
-pub const PLAIN_HUES: usize = 6;
-pub const NUMBERED_HUES: usize = 8;
+/// Few, because no wing colour may be one the role view uses (overlay `MADE` / `PLAIN`).
+pub const PLAIN_HUES: usize = 4;
+pub const NUMBERED_HUES: usize = 5;
 
 /// Per panel, its wing's colour index: greedy in wing order, so that two wings of the same kind
 /// (plain or numbered) whose cells come within one cell of each other differ. A numbered wing

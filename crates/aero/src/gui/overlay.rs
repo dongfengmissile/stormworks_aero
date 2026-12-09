@@ -583,6 +583,17 @@ impl Overlay {
             return;
         };
         let mut d = crate::marks::designations(&snap.comps, &snap.ptrs).unwrap_or_default();
+        // Diagnostics (issue #10): how this vehicle's parts got their marks, when that changes.
+        {
+            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+            static LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let o = stormworks_core::marks::origins(&snap.ptrs);
+            let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+            if *last != o && LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
+                log_line(&format!("workbench marks: {o}"));
+            }
+            *last = o;
+        }
         // An old vehicle's role-only sub-grids: their blocks marked, so the Wing tool reaches them
         // (stored on the parts with the next edit).
         if let Ok(mut lib) = self.lib.lock() {
@@ -2262,13 +2273,15 @@ fn face_panel(m: &Model, f: &view::Face) -> Option<usize> {
     m.panel_of.get(f.cell).copied().filter(|&p| p != usize::MAX)
 }
 
-/// Colour of a wing: a wing the player started (number `n` > 0) keeps one of the warm colours;
-/// the plain ones (wings by not touching another) take blue shades in the model's order (`rank`).
-/// Every colour is well away from white and grey (channels at least 50 apart, one at most 170,
-/// also when lit as the selected wing, `lighter`): vehicles are
-/// white or light grey by default, and a pale wing colour vanished on them.
-const MADE: [[u8; 3]; crate::physics::model::NUMBERED_HUES] = [[240, 140, 40], [220, 70, 220], [230, 220, 60], [240, 80, 90], [120, 210, 70], [170, 120, 70], [240, 110, 170], [140, 50, 210]];
-const PLAIN: [[u8; 3]; crate::physics::model::PLAIN_HUES] = [[90, 150, 230], [70, 200, 200], [130, 120, 235], [60, 110, 170], [60, 180, 250], [90, 170, 140]];
+/// Colour of a wing: a wing the player started (number `n` > 0) takes a red, pink or brown;
+/// the plain ones (wings by not touching another) take teal and green shades. Neither palette
+/// has a colour of the role view (`view::role_color`: blue, orange, magenta, green, yellow) or the
+/// dark blue of marked blocks outside a panel, so a wing never reads as a control role; every
+/// pair is at least about 16 apart in CIEDE2000. Every colour is well away from white and grey
+/// (channels at least 50 apart, one at most 170, also when lit as the selected wing, `lighter`):
+/// vehicles are white or light grey by default, and a pale wing colour vanished on them.
+const MADE: [[u8; 3]; crate::physics::model::NUMBERED_HUES] = [[200, 30, 30], [250, 120, 150], [150, 90, 40], [190, 30, 110], [120, 30, 50]];
+const PLAIN: [[u8; 3]; crate::physics::model::PLAIN_HUES] = [[20, 170, 170], [20, 110, 120], [120, 230, 230], [30, 140, 100]];
 
 /// A wing's colour: wing number `n` (0 plain) and its colour index (`Model::wing_hue`).
 fn wing_color(n: u32, hue: usize) -> [u8; 3] {
@@ -2284,7 +2297,8 @@ const FOIL_COLORS: [[u8; 3]; 9] =
 
 /// The selected wing's colour: a little lighter, still clear of white.
 fn lighter(c: [u8; 3]) -> [u8; 3] {
-    c.map(|v| v + (255 - v) * 3 / 10)
+    // In u16: (255 - v) * 3 overflows a u8 below v = 170.
+    c.map(|v| v + ((255 - v) as u16 * 3 / 10) as u8)
 }
 
 /// FAR-style lift (green, cyan on the fuselage) and drag (red) arrows, one per surface, totals at the CoM.

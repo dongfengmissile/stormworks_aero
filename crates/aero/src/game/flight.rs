@@ -1522,6 +1522,10 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.key = key;
                 craft.bodies = bodies.clone();
                 let marked = crate::marks::designations(&comps, &ptrs);
+                static ORIGIN_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if ORIGIN_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
+                    log_line(&format!("flight: vehicle {id}: marks {}", stormworks_core::marks::origins(&ptrs)));
+                }
                 craft.comp_ptrs = ptrs;
                 craft.built = Arc::default();
                 craft.stall.clear();
