@@ -252,6 +252,7 @@ float chord_depth(float x, float c) {
 
 ",
 noise_glsl!(),
+scene_w_glsl!(),
 "
 // Streaks wound round the thread (six round it, a turn per six radii along), long along the helix.
 float wisps(float around) {
@@ -260,10 +261,9 @@ float wisps(float around) {
 }
 
 void main() {
-    float d = texture(gdepth, gl_FragCoord.xy / target_size).r;
-    float scene_w = (exp2(d * log2(202.0)) - 1.0) / 0.01;
+    float sw = scene_w();
     // Behind geometry: hidden; close in front of it: fades, so no hard line where it cuts in.
-    float soft = clamp((scene_w - v_w) / 0.5, 0.0, 1.0);
+    float soft = clamp((sw - v_w) / 0.5, 0.0, 1.0);
     // Thicker and thinner along its length; seen from the side the coil puts it off the middle.
     float lump = 0.6 + 0.8 * noise(vec2(v_coil.y * 0.4, 1.7));
     float r = max(v_thread.y * lump, 1e-3);

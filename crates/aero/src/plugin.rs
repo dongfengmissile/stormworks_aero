@@ -1,26 +1,20 @@
 //! DLL entry, bootstrap (log, fault handler, kill switches), editor hook and overlay start.
 
 use std::ffi::c_void;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::thread;
 
+use stormworks_core::plugin::{appdata, disabled, exe_dir};
 use windows_sys::Win32::Foundation::HINSTANCE;
-use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 
-use crate::logging::{log_line, set_log_path};
-use crate::memory::self_module_path;
+use crate::logging::log_line;
 use crate::offsets::GAME_BUILD_LABEL;
+use crate::state::SELF_MODULE;
 
 /// Compile-time stamp of THIS binary, logged at bootstrap: tells which DLL the game loaded.
 const PLUGIN_BUILD_LABEL: &str = env!("AERO_BUILD_STAMP");
-use crate::state::{MODULE_BASE, SELF_MODULE};
-
-/// Kill switch: `<game>/<marker>` file or `<env>=1`, so a crash can be bisected without a rebuild.
-fn disabled(dir: &Path, marker: &str, env: &str) -> bool {
-    std::env::var(env).as_deref() == Ok("1") || dir.join(marker).exists()
-}
 
 static TOOLBAR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn toolbar_disabled() -> bool {
@@ -32,48 +26,11 @@ pub(crate) fn paint_disabled() -> bool {
     PAINT_OFF.load(Ordering::SeqCst)
 }
 
-fn exe_dir() -> Option<PathBuf> {
-    let mut buf = vec![0u16; 1024];
-    let len = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    (len > 0 && len < buf.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])).parent().map(Path::to_path_buf))?
-}
-
-#[cfg(feature = "logging")]
-fn install_panic_hook() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let message =
-            info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
-        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        log_line(&format!("PANIC: {} at {at} stage={}", message.replace('\n', " "), crate::fault::stage_name(crate::fault::STAGE.load(Ordering::Relaxed))));
-        previous(info);
-    }));
-}
-
 fn bootstrap() {
     let booted = stormworks_core::unload::Booted;
-    let Some(dll_path) = self_module_path() else {
+    let Some(plugin_dir) = stormworks_core::plugin::start("aero", GAME_BUILD_LABEL, PLUGIN_BUILD_LABEL) else {
         return;
     };
-    let plugin_dir = dll_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-    let log_dir = exe_dir().unwrap_or_else(|| plugin_dir.clone()).join("UserData").join("logs");
-    let _ = fs::create_dir_all(&log_dir);
-    let log_path = log_dir.join("aero.log");
-    if log_path.exists() {
-        let _ = fs::rename(&log_path, log_dir.join("aero.prev.log"));
-    }
-    set_log_path(log_path.clone());
-    #[cfg(feature = "logging")]
-    install_panic_hook();
-    crate::fault::install(&log_path);
-    log_line(&format!("aero bootstrap start build={GAME_BUILD_LABEL} plugin={PLUGIN_BUILD_LABEL} dll={}", dll_path.display()));
-
-    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-    if base == 0 {
-        log_line("could not resolve the main module base");
-        return;
-    }
-    MODULE_BASE.store(base, Ordering::SeqCst);
 
     // The other plugins wait until our hooks are in (crate::hook).
     let installing = crate::hook::Exclusive::take();
@@ -93,8 +50,7 @@ fn bootstrap() {
 
     {
         let game = exe_dir().unwrap_or_else(|| plugin_dir.clone());
-        let appdata = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Stormworks")).unwrap_or_default();
-        let _ = crate::game::flight::PATHS.set((game, appdata));
+        let _ = crate::game::flight::PATHS.set((game, appdata()));
         crate::settings::load();
     }
     if disabled(&plugin_dir, "aero_disable_flight", "AERO_NO_FLIGHT") {
@@ -115,7 +71,7 @@ fn bootstrap() {
         stormworks_core::unload::OVERLAY_UP.store(true, Ordering::SeqCst);
     } else {
         let game = exe_dir().unwrap_or_else(|| plugin_dir.clone());
-        let appdata = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Stormworks")).unwrap_or_default();
+        let appdata = appdata();
         log_line(&format!("game dir {} appdata {}", game.display(), appdata.display()));
         start_overlay(game, appdata);
     }

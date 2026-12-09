@@ -175,7 +175,6 @@ mod tests {
         orig.b(&[0x83, 0x7E, 0x38, 0x00]).jcc_abs(4, 0x1111).jmp_abs(0x2222);
         let s = Site { name: "t", at: 0, expect: &[0; 10], pre: &[], args: &[0x4C, 0x89, 0xF9, 0x48, 0x89, 0xF2], orig, skip: 0x3333, pred: never };
         let c = cave_code(&s);
-        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/cave_test.bin"), &c).unwrap();
         // The jnz lands on the skip path's popfq, followed by the jump to skip.
         let jnz = c.windows(2).position(|w| w == [0x0F, 0x85]).unwrap();
         let rel = i32::from_le_bytes(c[jnz + 2..jnz + 6].try_into().unwrap()) as usize;

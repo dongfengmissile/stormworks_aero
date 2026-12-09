@@ -234,9 +234,11 @@ pub fn base_fit(mesh_name: &str) -> Option<BaseFit> {
     Some(BaseFit { strip: 0.066, mounts: Mounts { r, y: -0.067, n: 4, phase: 0.0 } })
 }
 
-/// What `strip_base` cuts from the base: the triangles reaching above `top`.
-pub fn strip_rest(m: &bladebend::Mesh, top: f64) -> Option<bladebend::Mesh> {
-    let indices: Vec<u32> = m.indices.chunks_exact(3).filter(|t| t.iter().any(|&i| m.verts[i as usize].pos[1] as f64 > top)).flatten().copied().collect();
+fn strip_triangles(m: &bladebend::Mesh, keep: impl Fn(&[u32]) -> bool) -> Option<bladebend::Mesh> {
+    let indices: Vec<u32> = m.indices.chunks_exact(3).filter(|t| keep(t)).flatten().copied().collect();
+    if indices.is_empty() {
+        return None;
+    }
     let sub0 = m.subs.first()?;
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for &i in &indices {
@@ -247,75 +249,22 @@ pub fn strip_rest(m: &bladebend::Mesh, top: f64) -> Option<bladebend::Mesh> {
         }
     }
     let aabb = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
-    (!indices.is_empty()).then(|| bladebend::Mesh { verts: m.verts.clone(), subs: vec![bladebend::Sub { first: 0, count: indices.len() as u32, flags: sub0.flags, aabb, tail: sub0.tail.clone() }], indices })
+    Some(bladebend::Mesh {
+        verts: m.verts.clone(),
+        subs: vec![bladebend::Sub { first: 0, count: indices.len() as u32, flags: sub0.flags, aabb, tail: sub0.tail.clone() }],
+        indices,
+    })
+}
+
+/// What `strip_base` cuts from the base: the triangles reaching above `top`.
+pub fn strip_rest(m: &bladebend::Mesh, top: f64) -> Option<bladebend::Mesh> {
+    strip_triangles(m, |t| t.iter().any(|&i| m.verts[i as usize].pos[1] as f64 > top))
 }
 
 /// The base without what lies above `top`: whole triangles only (the dummy parts stand clear of
 /// the gearbox's top face).
 pub fn strip_base(m: &bladebend::Mesh, top: f64) -> Option<bladebend::Mesh> {
-    let indices: Vec<u32> = m.indices.chunks_exact(3).filter(|t| t.iter().all(|&i| m.verts[i as usize].pos[1] as f64 <= top)).flatten().copied().collect();
-    let sub0 = m.subs.first()?;
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for &i in &indices {
-        let p = m.verts[i as usize].pos;
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
-    }
-    let aabb = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
-    (!indices.is_empty()).then(|| bladebend::Mesh { verts: m.verts.clone(), subs: vec![bladebend::Sub { first: 0, count: indices.len() as u32, flags: sub0.flags, aabb, tail: sub0.tail.clone() }], indices })
-}
-
-/// The game's blade with its grip cut off at `cut` (scale 1, mesh −x): what the plugin's grips
-/// hold. Triangles across the cut are clipped to it.
-pub fn cut_blade(m: &bladebend::Mesh, cut: f64) -> Option<bladebend::Mesh> {
-    let keep = |v: &bladebend::Vert| -(v.pos[0] as f64) >= cut;
-    let mut verts: Vec<bladebend::Vert> = Vec::new();
-    let mut indices = Vec::new();
-    let mix = |a: &bladebend::Vert, b: &bladebend::Vert| {
-        let (xa, xb) = (-(a.pos[0] as f64), -(b.pos[0] as f64));
-        let s = ((cut - xa) / (xb - xa)) as f32;
-        let l = |p: [f32; 3], q: [f32; 3]| [p[0] + (q[0] - p[0]) * s, p[1] + (q[1] - p[1]) * s, p[2] + (q[2] - p[2]) * s];
-        bladebend::Vert { pos: l(a.pos, b.pos), rgba: a.rgba, normal: l(a.normal, b.normal) }
-    };
-    for t in m.indices.chunks_exact(3) {
-        let v: [bladebend::Vert; 3] = std::array::from_fn(|k| m.verts[t[k] as usize]);
-        let mut poly = Vec::with_capacity(4);
-        for k in 0..3 {
-            let (a, b) = (&v[k], &v[(k + 1) % 3]);
-            if keep(a) {
-                poly.push(*a);
-            }
-            if keep(a) != keep(b) {
-                poly.push(mix(a, b));
-            }
-        }
-        for k in 1..poly.len().saturating_sub(1) {
-            for p in [poly[0], poly[k], poly[k + 1]] {
-                indices.push(verts.len() as u32);
-                verts.push(p);
-            }
-        }
-    }
-    if indices.is_empty() || verts.len() > 65535 {
-        return None;
-    }
-    let sub0 = m.subs.first()?;
-    let mut out = bladebend::Mesh {
-        verts,
-        indices: indices.clone(),
-        subs: vec![bladebend::Sub { first: 0, count: indices.len() as u32, flags: sub0.flags, aabb: sub0.aabb, tail: sub0.tail.clone() }],
-    };
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for v in &out.verts {
-        for i in 0..3 {
-            lo[i] = lo[i].min(v.pos[i]);
-            hi[i] = hi[i].max(v.pos[i]);
-        }
-    }
-    out.subs[0].aabb = [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
-    Some(out)
+    strip_triangles(m, |t| t.iter().all(|&i| m.verts[i as usize].pos[1] as f64 <= top))
 }
 
 /// A rotor's state for the draw, part frame.

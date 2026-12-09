@@ -214,14 +214,7 @@ impl CyclicFit {
     /// seen along (a stopped two-blade rotor) gets no cyclic from the fit, which is all its blades
     /// need: they lie along the seen one.
     pub(crate) fn predict(&self, r: [f64; 2]) -> Option<f64> {
-        let tr = self.a[0] + self.a[2];
-        if !(tr > 2.0) {
-            return None;
-        }
-        let l = 1e-3 * tr;
-        let (xx, xy, yy) = (self.a[0] + l, self.a[1], self.a[2] + l);
-        let det = xx * yy - xy * xy;
-        let w = [(yy * self.b[0] - xy * self.b[1]) / det, (xx * self.b[1] - xy * self.b[0]) / det];
+        let w = self.weights()?;
         Some(w[0] * r[0] + w[1] * r[1]).filter(|k| k.is_finite())
     }
 }

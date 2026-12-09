@@ -903,7 +903,6 @@ impl DropdownRow {
 // Rebuilding the part panel (knowledge/editor-ui.md "Component configuration panel"): what the
 // editor does when it picks a part, without changing the selection.
 const OFF_EDITOR_PANEL: usize = 0x8F0;
-const OFF_EDITOR_UI_CTX: usize = 0x448;
 const RVA_PANEL_RESET: usize = 0x008C_9FE0;
 const PANEL_RESET_PROLOGUE: [u8; 28] =
     [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x33, 0xFF, 0x48, 0x89, 0x39, 0x48, 0x8B, 0x49, 0x30, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x08];
@@ -927,7 +926,7 @@ pub unsafe fn rebuild_panel(editor: usize, comp: usize) -> bool {
     if vt < PTR_MIN || !readable(vt + OFF_VFN_BUILD_PANEL, 8) {
         return false;
     }
-    let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_EDITOR_UI_CTX);
+    let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_UI_CTX);
     let reset: unsafe extern "system" fn(usize, usize) = std::mem::transmute(base + RVA_PANEL_RESET);
     let show: unsafe extern "system" fn(usize, u8) = std::mem::transmute(base + RVA_PANEL_SHOW);
     let build: unsafe extern "system" fn(usize, usize, usize) = std::mem::transmute(read_usize_at(vt + OFF_VFN_BUILD_PANEL));
@@ -945,7 +944,7 @@ unsafe fn clear_part_panel(editor: usize) {
     if !bytes_match(base + RVA_PANEL_RESET, &PANEL_RESET_PROLOGUE) || !bytes_match(base + RVA_PANEL_SHOW, &PANEL_SHOW_PROLOGUE) {
         return;
     }
-    let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_EDITOR_UI_CTX);
+    let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_UI_CTX);
     if !readable(panel, 0x38) || !readable(ctx, 8) {
         return;
     }

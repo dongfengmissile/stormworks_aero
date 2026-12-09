@@ -10,7 +10,7 @@ use stormworks_core::toolbar::*;
 use crate::logging::log_line;
 use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
 
-/// Mode button and its shelf's ids (the game's run to ~62; the aero plugin's are 200..=245, 291..).
+/// Mode button and its shelf's ids (the game's run to ~62; the aero plugin's are 200..=248, 291..).
 const MECH_ID: i32 = 260;
 const ID_CHECK: i32 = 261;
 const ID_LABELS: i32 = 263;
