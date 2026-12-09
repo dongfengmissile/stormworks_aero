@@ -33,7 +33,7 @@ mod file {
     pub(crate) static WING_SELECT_KEY: Bind = Bind::new("Shift");
 
     /// What the mod manager shows: the "All vehicles" settings and every key.
-    fn list() -> [Setting; 17] {
+    fn list() -> [Setting; 19] {
         let labels = [
             ("Plugin flight model", "Use custom aerodynamics instead of stock air physics. Water physics are unchanged."),
             ("Propeller and rotor model", "Simulate propellers and rotors with blade-element theory and propwash."),
@@ -46,6 +46,8 @@ mod file {
             ("Condensation in any weather", "Show condensation effects regardless of humidity."),
             ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
             ("G-force effects", "Seated players grey out, black out and pass out under high g, with red-out under negative g, and take damage at extreme g."),
+            ("Wing flexibility & flutter", "Visually bend and twist wings under lift, G-loads, and aeroelastic flutter."),
+            ("Aeroelastic force feedback", "Feed wing elastic twist, sweep washout, aileron reversal, and flutter back into aerodynamic forces."),
         ];
         let f = flags();
         let flag = |i: usize| Setting { id: f[i].0, label: labels[i].0, tip: labels[i].1, value: Value::Flag(f[i].1) };
@@ -61,6 +63,8 @@ mod file {
             flag(5),
             flag(7),
             flag(8),
+            flag(11),
+            flag(12),
             Setting {
                 id: "analysis_window",
                 label: "Analysis window",
@@ -128,7 +132,7 @@ mod file {
         swml::get(&list(), id)
     }
 
-    fn flags() -> [(&'static str, &'static AtomicBool); 11] {
+    fn flags() -> [(&'static str, &'static AtomicBool); 13] {
         [
             ("flight_model", &crate::game::flight::ENABLED),
             ("propeller_model", &crate::game::flight::PROPS),
@@ -141,6 +145,8 @@ mod file {
             ("aero_effects_any_weather", &crate::fx::ANY_WEATHER),
             ("addon_vehicles", &crate::game::flight::ADDON_VEHICLES),
             ("g_force", &crate::game::flight::G_FORCE),
+            ("wing_flex", &crate::game::flight::WING_FLEX),
+            ("wing_flex_aero", &crate::game::flight::WING_FLEX_AERO),
         ]
     }
 

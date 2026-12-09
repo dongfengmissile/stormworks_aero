@@ -358,6 +358,8 @@ pub const OFF_SETTINGS_AIR_DENSITY: usize = 0xC4; // f32 sea-level air density (
 /// `opaque_chunk_draw_item(bindset, mesh, first, count, mat_world, prev, next, light, c1, c2, c3,
 /// is_preview, is_force_color, is_disable_color_replace, _, wire)`: every vehicle chunk draw.
 pub const RVA_CHUNK_DRAW: usize = 0x0068_0c00;
+/// `depth_chunk_draw_item(bindset, mesh, first, count, mat_world)`: shadow-map depth pass for 232-byte items.
+pub const RVA_DEPTH_DRAW: usize = 0x0092_b1f0;
 /// Class draws of moving component meshes (vtable +0x470, game thread; `[fin-paint RE]`):
 /// `(comp, queue, matA, matB, a5, a6, a7, a8 override flag, a9, a10 colour)`. With a8 != 0 the
 /// mesh's three paint colours are a10 instead of `comp+0x60..0x68`; the items reach
@@ -371,6 +373,9 @@ pub const RUDDER_DRAW_PROLOGUE: [u8; 24] =
 pub const CHUNK_DRAW_PROLOGUE: [u8; 32] = [
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8b, 0x41, 0x40, 0x41, 0x8b,
     0xf9, 0x4c, 0x8b, 0x4c, 0x24, 0x70,
+];
+pub const DEPTH_DRAW_PROLOGUE: [u8; 16] = [
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
 ];
 
 // Net role (knowledge/multiplayer.md, c38c03ff756b): u8 globals. Net client = multiplayer != 0 && authoritative == 0.

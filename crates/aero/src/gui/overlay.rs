@@ -1822,6 +1822,15 @@ impl Overlay {
             saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::game::hooks::JET_SMOKE, (true, false), None);
             saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails and wing condensation in humid air during high-G pulls or transonic flight.", &crate::fx::ENABLED, (true, false), None);
             saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
+            saved |= setting_row(ui, 0, "Wing flexibility & flutter", "Visually bend and twist wings under lift, G-loads, touchdown bounce, and aeroelastic flutter.", &crate::game::flight::WING_FLEX, (true, false), None);
+            saved |= setting_row(ui, 1, "Aeroelastic force feedback", "Feed wing elastic twist, sweep washout, aileron reversal, and flutter back into aerodynamic forces.", &crate::game::flight::WING_FLEX_AERO, (crate::game::flight::WING_FLEX.load(Ordering::Relaxed), false), None);
+        }
+        if crate::game::flight::WING_FLEX.load(Ordering::Relaxed) {
+            let mut k = crate::game::flight::wing_flex_stiffness() as f32;
+            let _w = ui.push_item_width(140.0);
+            if ui.slider_config("Wing stiffness##flex_k", 0.1f32, 10.0f32).display_format("%.2fx").build(&mut k) {
+                crate::game::flight::WING_FLEX_STIFFNESS.store(k.clamp(0.1, 10.0).to_bits(), Ordering::Relaxed);
+            }
         }
 
         if saved {
@@ -2025,8 +2034,18 @@ fn flight_vehicle(ui: &Ui, n: usize, v: &crate::game::flight::VehicleDebug) {
     if let Some((h, phi)) = v.ground.filter(|g| g.1 < 0.99) {
         vehicle.push([("Ground effect", format!("{h:.1} m"), None), ("Induced drag", format!("×{phi:.2}"), None)]);
     }
+    if crate::game::flight::WING_FLEX.load(Ordering::Relaxed) {
+        let fl_col = if v.flex_flutter >= 1.0 { Some(BAD) } else if v.flex_strain >= 0.75 { Some(WARN) } else { None };
+        vehicle.push([
+            ("Wing flex", format!("{:+.3} m / {:+.1}°", v.flex_tip_m, v.flex_twist_deg), fl_col),
+            ("Strain", format!("{:.0}%", v.flex_strain * 100.0), fl_col),
+        ]);
+    }
     rows("##veh", &vehicle);
     ui.text_colored(DIM, format!("Thrust from {}", if v.thrust_source.is_empty() { "nothing" } else { &v.thrust_source }));
+    if v.flex_flutter >= 1.0 {
+        swatch(ui, BAD, &format!("Wing flutter (index {:.1})", v.flex_flutter));
+    }
     if v.stalled > 0 {
         swatch(ui, BAD, &format!("Stall: {} of {} panels", v.stalled, v.panels));
     }

@@ -439,6 +439,10 @@ pub(crate) struct VehicleDebug {
     pub arrows: Vec<Arrow>,
     pub stalled: usize,
     pub panels: usize,
+    pub flex_tip_m: f64,
+    pub flex_twist_deg: f64,
+    pub flex_flutter: f64,
+    pub flex_strain: f64,
     pub props: Vec<PropDebug>,
 }
 
@@ -622,6 +626,9 @@ struct Craft {
     built: Built,
     designations: String,
     stall: Vec<f64>,
+    flex: Vec<crate::physics::flex::WingFlexState>,
+    /// Low-pass filtered world acceleration for wing-flex inertial G-load (removes 60 Hz solver jitter).
+    flex_accel: V3,
     /// Thrust estimate: vehicle CoM velocity and our applied air force last tick, filtered thrust.
     prev_vel: Option<V3>,
     prev_aero: V3,
@@ -703,6 +710,16 @@ pub(crate) static JET_RAM: AtomicBool = AtomicBool::new(true);
 pub(crate) static ADDON_VEHICLES: AtomicBool = AtomicBool::new(true);
 /// G-force effects on seated players: vision, G-LOC, g damage (`gload`).
 pub(crate) static G_FORCE: AtomicBool = AtomicBool::new(true);
+/// Visual wing flexibility and aeroelastic flutter (shadow VBO bending + twist + sub-grid riding).
+pub(crate) static WING_FLEX: AtomicBool = AtomicBool::new(true);
+/// Feed wing elastic twist, plunge damping, sweep washout, and flutter back into aerodynamics.
+pub(crate) static WING_FLEX_AERO: AtomicBool = AtomicBool::new(true);
+/// Global wing stiffness multiplier stored as f32 bits (default 1.0, range 0.2..4.0).
+pub(crate) static WING_FLEX_STIFFNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+pub(crate) fn wing_flex_stiffness() -> f64 {
+    f32::from_bits(WING_FLEX_STIFFNESS.load(Ordering::Relaxed)).clamp(0.1, 10.0) as f64
+}
 
 /// Flight settings a host sends its clients: flight model, addon vehicles, propellers, vortex ring
 /// state, ground effect, jet tweaks, g-force effects (indices below).
@@ -1330,6 +1347,36 @@ fn spawn_build(lib: Arc<Mutex<Library>>, comps: Vec<Comp>, marked: Option<Design
                     m.mass,
                     if name.is_empty() { "none (vanilla wings only)".into() } else { name.clone() }
                 ));
+                #[cfg(feature = "logging")]
+                {
+                    let flex_info: Vec<String> = m
+                        .panels
+                        .iter()
+                        .zip(&m.flex_specs)
+                        .enumerate()
+                        .filter(|(_, (_, s))| s.active)
+                        .map(|(i, (p, s))| {
+                            format!(
+                                "P{i}(b={},span={:.1}/{:.1}m,ar={:.1},k_h={:.0},k_a={:.0})",
+                                m.panel_body(p),
+                                s.span,
+                                s.visual_span,
+                                p.ar,
+                                s.k_hh,
+                                s.k_aa
+                            )
+                        })
+                        .collect();
+                    if !flex_info.is_empty() {
+                        log_line(&format!(
+                            "flight: vehicle {id}: flex {} active, {} followers, {} rides: {}",
+                            flex_info.len(),
+                            m.flex_followers.len(),
+                            m.flex_rides.len(),
+                            flex_info.join(" ")
+                        ));
+                    }
+                }
                 MODELS.fetch_add(1, Ordering::Relaxed);
                 *out.lock().unwrap_or_else(|p| p.into_inner()) = Some((key, Arc::new(m), main, name));
             }
@@ -1419,6 +1466,11 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let mut stalled: HashMap<usize, HashSet<[i32; 3]>> = HashMap::new();
     // Stalled moving meshes (missile fins, vanilla control surfaces): component pointer -> red.
     let mut stalled_parts: HashMap<usize, u32> = HashMap::new();
+    // Live wing-flex descriptors per body pointer (shadow VBO wings + child sub-grid ride matrices).
+    let mut flex_visual: HashMap<usize, stormworks_core::paint::FlexBody> = HashMap::new();
+    let flex_on = WING_FLEX.load(Ordering::Relaxed);
+    let flex_aero_on = flex_on && WING_FLEX_AERO.load(Ordering::Relaxed);
+    let flex_stiff = wing_flex_stiffness();
     let mut stepped = false;
     for rec in records {
         if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
@@ -1446,6 +1498,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             built: Arc::default(),
             designations: String::new(),
             stall: Vec::new(),
+            flex: Vec::new(),
+            flex_accel: V3::ZERO,
             prev_vel: None,
             prev_aero: V3::ZERO,
             thrust: 0.0,
@@ -1529,6 +1583,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.comp_ptrs = ptrs;
                 craft.built = Arc::default();
                 craft.stall.clear();
+                craft.flex.clear();
                 craft.warned = false;
                 spawn_build(lib.clone(), comps, marked, key, craft.built.clone(), id);
             }
@@ -1650,6 +1705,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         if craft.stall.len() != model.panels.len() {
             craft.stall = model.fresh_stall();
         }
+        if craft.flex.len() != model.panels.len() {
+            craft.flex = model.fresh_flex();
+        }
         let filler = mb;
         let lbs: Vec<LiveBody> = live.iter().map(|l| l.map_or(filler, |x| x.0)).collect();
         let total_mass: f64 = live.iter().flatten().map(|l| l.2).sum();
@@ -1664,8 +1722,37 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         } else {
             (Vec::new(), None)
         };
-        let deflect: Vec<f64> =
+        let mut deflect: Vec<f64> =
             model.fin_live.iter().map(|f| f.and_then(|f| Some(f.sign * live_angle(*craft.comp_ptrs.get(f.comp)?, f.src)?)).unwrap_or(0.0)).collect();
+        if flex_on {
+            let dt_flex = craft.dt.clamp(1.0 / 240.0, 0.05);
+            let raw_acc = craft.prev_vel.map_or(V3::ZERO, |pv| (mb.vel - pv) * (1.0 / dt_flex));
+            let acc_len = raw_acc.len();
+            let clamped_acc = if acc_len.is_finite() && acc_len > 150.0 {
+                raw_acc * (150.0 / acc_len)
+            } else if acc_len.is_finite() {
+                raw_acc
+            } else {
+                V3::ZERO
+            };
+            // Low-pass filter (tau = 0.06 s) so 60 Hz rigid-body solver jitter never drives high-Hz buzz.
+            let acc_alpha = (dt_flex / 0.06).clamp(0.05, 1.0);
+            craft.flex_accel = craft.flex_accel + (clamped_acc - craft.flex_accel) * acc_alpha;
+            let accel_world = craft.flex_accel;
+            let flex_defl = model.step_flex(&lbs, main, dt_flex, accel_world, &craft.stall, &deflect, &mut craft.flex, flex_stiff);
+            if flex_aero_on {
+                for (d, fd) in deflect.iter_mut().zip(flex_defl) {
+                    *d += fd;
+                }
+            }
+            for (b_idx, fb) in model.flex_visual_bodies(&lbs, &craft.flex, craft.key) {
+                if let Some(&b_ptr) = bodies.get(b_idx) {
+                    flex_visual.insert(b_ptr, fb);
+                }
+            }
+        } else if craft.flex.iter().any(|f| f.q[0].abs() > 1e-6 || f.q[1].abs() > 1e-6) {
+            craft.flex.iter_mut().for_each(|f| f.reset());
+        }
         // Propeller slipstreams, from each one's inflow as of the last tick.
         craft.prop_v.resize(model.props.len(), 0.0);
         craft.prop_ring.resize(model.props.len(), 0.0);
@@ -1964,6 +2051,19 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 stalled.entry(body).or_default().extend(p.cells.iter().map(|&c| model.grid.cell(c)));
             }
             let mut d = flight_data(id, &craft.designations, &model, &lbs, &bodies, main, &forces[..n_aero], &craft.stall, weight_mass);
+            for (spec, st) in model.flex_specs.iter().zip(&craft.flex) {
+                if spec.active {
+                    if st.q[0].abs() > d.flex_tip_m.abs() {
+                        d.flex_tip_m = st.q[0];
+                    }
+                    let tw = st.q[1].to_degrees();
+                    if tw.abs() > d.flex_twist_deg.abs() {
+                        d.flex_twist_deg = tw;
+                    }
+                    d.flex_flutter = d.flex_flutter.max(st.flutter);
+                    d.flex_strain = d.flex_strain.max(st.strain);
+                }
+            }
             let nose = mb.dir_to_world(v3(1.0, 0.0, 0.0));
             let (mut ef, mut ecalls, mut bits, mut wp, mut w) = live
                 .iter()
@@ -2083,6 +2183,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     if stepped || !want_debug || st.crafts.is_empty() {
         crate::paint::publish(stalled);
         crate::paint::publish_flight_tint(std::mem::take(&mut stalled_parts));
+    }
+    if stepped || !flex_on || st.crafts.is_empty() {
+        crate::paint::publish_flex(flex_visual);
     }
     spawned_rows(scene);
     crate::game::watch::publish_rows();
@@ -2271,6 +2374,10 @@ fn flight_data(
         arrows,
         stalled: stall.iter().filter(|&&s| s > 0.5).count(),
         panels: m.panels.len(),
+        flex_tip_m: 0.0,
+        flex_twist_deg: 0.0,
+        flex_flutter: 0.0,
+        flex_strain: 0.0,
         props: Vec::new(),
     }
 }

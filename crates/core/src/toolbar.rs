@@ -530,18 +530,22 @@ unsafe fn remove_child(parent: usize, child: usize) -> bool {
     true
 }
 
-/// Editor tick, unloading: the plugin's buttons and shelves out of the toolbar it built them in.
+/// Editor tick (or direct unload when workbench is closed): removes the plugin's buttons and
+/// shelves from the toolbar it built them in. `editor == 0` when called outside the workbench.
 unsafe fn take_out_now(editor: usize, toolbar: Option<usize>) {
     let items = std::mem::take(&mut *ADDED.lock().unwrap_or_else(|e| e.into_inner()));
-    if toolbar.is_none() || toolbar != Some(APPENDED_TOOLBAR.load(Ordering::SeqCst)) {
+    let expected = APPENDED_TOOLBAR.swap(0, Ordering::SeqCst);
+    if toolbar.is_none() || toolbar != Some(expected) {
         return; // not this toolbar's: they went with their interface
     }
     for &(parent, child, what) in items.iter().rev() {
         match what {
             Added::Toggle if selected(child) => {
                 *((child + BTN_SELECTED) as *mut u8) = 0;
-                if let (true, Some(f)) = (idle(editor), fns()) {
-                    (f.set_tool_mode)(editor, 0, 0);
+                if editor >= PTR_MIN {
+                    if let (true, Some(f)) = (idle(editor), fns()) {
+                        (f.set_tool_mode)(editor, 0, 0);
+                    }
                 }
             }
             Added::Shelf => set_shown(child, false, true),
@@ -560,17 +564,31 @@ unsafe fn take_out_now(editor: usize, toolbar: Option<usize>) {
     log_line(&format!("toolbar: {} UI elements taken out", items.len()));
 }
 
-/// Unload (any thread): has the editor tick take the plugin's UI out, if the workbench is open.
+/// Unload (any thread): has the editor tick take the plugin's UI out if the workbench is open,
+/// or removes it directly from the kept-alive hidden toolbar when unloading outside the workbench.
 pub fn take_out() {
-    if APPENDED_TOOLBAR.load(Ordering::SeqCst) == 0 {
+    let toolbar = APPENDED_TOOLBAR.load(Ordering::SeqCst);
+    if toolbar == 0 {
         return;
     }
     TAKE_OUT.store(1, Ordering::SeqCst);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
     while TAKE_OUT.load(Ordering::SeqCst) != 2 {
         if std::time::Instant::now() >= until {
-            // Not in the workbench: the buttons go with its interface.
-            log_line("toolbar: workbench not running; UI left to its interface");
+            // Workbench is not ticking (e.g. unloading in flight), but Stormworks keeps the
+            // toolbar alive in memory while hidden: claim cleanup via CAS and remove directly.
+            if TAKE_OUT.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                unsafe {
+                    let vt = MODULE_BASE.load(Ordering::Relaxed) + RVA_TOOLBAR_VTABLE;
+                    if toolbar >= PTR_MIN && readable(toolbar, 0x138) && read_usize_at(toolbar) == vt {
+                        take_out_now(0, Some(toolbar));
+                    } else {
+                        ADDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        APPENDED_TOOLBAR.store(0, Ordering::SeqCst);
+                        log_line("toolbar: workbench closed and toolbar gone; nothing to remove");
+                    }
+                }
+            }
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -641,9 +659,8 @@ pub unsafe fn on_tick(editor: usize) {
         (toolbar >= PTR_MIN && readable(toolbar, 0x138) && read_usize_at(toolbar) == vt).then_some((toolbar, iface))
     })();
     if crate::unload::STOP.load(Ordering::SeqCst) {
-        if TAKE_OUT.load(Ordering::SeqCst) == 1 {
+        if TAKE_OUT.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             take_out_now(editor, bar.map(|b| b.0));
-            TAKE_OUT.store(2, Ordering::SeqCst);
         }
         return;
     }
