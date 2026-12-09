@@ -11,6 +11,7 @@ CXXSTDLIB = ""
 
 [target.x86_64-pc-windows-gnu]
 rustflags = [
+    "-C", "link-arg=-Wl,--gc-sections",
     "-C", "link-arg=-l:libstdc++.a",
     # The static libstdc++ archive adds new undefined refs (sprintf, pthread
     # mutexes, etc.); the CRT archives above were already scanned, so list
