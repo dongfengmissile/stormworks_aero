@@ -1970,7 +1970,7 @@ impl Overlay {
         let host = !crate::game::flight::net_client();
         let on = |f: &AtomicBool| f.load(Ordering::Relaxed);
         // On a multiplayer client the rows show the host's settings (they arrive with its vehicles).
-        use crate::game::flight::{setting, S_ADDONS, S_FLY, S_GROUND, S_JET, S_PROPS, S_VRS};
+        use crate::game::flight::{setting, S_ADDONS, S_FLEX_AERO, S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS};
         // What is in force for all vehicles, and for this one: a setting under one that is off does nothing.
         let fly = (hooked && on(setting(S_FLY)), hooked && self.des.sw.fly.unwrap_or(on(setting(S_FLY))));
         let props = (props_hooked && fly.0 && on(setting(S_PROPS)), props_hooked && fly.1 && self.des.sw.props.unwrap_or(on(setting(S_PROPS))));
@@ -1989,10 +1989,10 @@ impl Overlay {
             saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
             saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
             const G_TIP: &str = "Simulate G-force vision effects, blackout, and damage on seated players.";
-            saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(crate::game::flight::S_GFORCE), (fly.0 && host, false), None);
+            saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(S_GFORCE), (fly.0 && host, false), None);
         }
-        if let Some(_t) = table(ui, "##flight_sliders", &SETTING_SLIDER_COLS) {
-            let g_en = fly.0 && host && on(setting(crate::game::flight::S_GFORCE));
+        if let Some(_t) = table(ui, "##flight_g_slider", &SETTING_SLIDER_COLS) {
+            let g_en = fly.0 && host && on(setting(S_GFORCE));
             let mut g_int = crate::game::flight::g_force_intensity();
             let gp = crate::pilot::gforce::Params::default().scaled(g_int);
             let g_tip = format!(
@@ -2018,10 +2018,10 @@ impl Overlay {
                 "%.2f",
                 true,
             );
-            if chg {
+            if chg && host {
                 crate::game::flight::G_FORCE_INTENSITY.store(g_int.clamp(0.25, 3.0).to_bits(), Ordering::Relaxed);
             }
-            if commit {
+            if commit && host {
                 saved = true;
             }
         }
@@ -2032,11 +2032,27 @@ impl Overlay {
             saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::game::hooks::JET_SMOKE, (true, false), None);
             saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails and wing condensation in humid air during high-G pulls or transonic flight.", &crate::fx::ENABLED, (true, false), None);
             saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
-            saved |= setting_row(ui, 0, "Wing flexibility & flutter", "Visually bend and twist wings under lift, G-loads, touchdown bounce, and aeroelastic flutter.", &crate::game::flight::WING_FLEX, (true, false), None);
-            saved |= setting_row(ui, 1, "Aeroelastic force feedback", "Feed wing elastic twist, sweep washout, aileron reversal, and flutter back into aerodynamic forces.", &crate::game::flight::WING_FLEX_AERO, (crate::game::flight::WING_FLEX.load(Ordering::Relaxed), false), None);
+            saved |= setting_row(
+                ui,
+                0,
+                "Wing flexibility & flutter",
+                "Visually bend and twist wings under lift, G-loads, touchdown bounce, and aeroelastic flutter. Visual only; does not change physics.",
+                &crate::game::flight::WING_FLEX,
+                (true, false),
+                None,
+            );
+            saved |= setting_row(
+                ui,
+                1,
+                "Aeroelastic force feedback",
+                "Feed wing elastic twist, sweep washout, aileron reversal and flutter into flight physics.",
+                setting(S_FLEX_AERO),
+                (fly.0 && host, false),
+                None,
+            );
         }
         if let Some(_t) = table(ui, "##display_sliders", &SETTING_SLIDER_COLS) {
-            let flex_en = crate::game::flight::WING_FLEX.load(Ordering::Relaxed);
+            let flex_en = fly.0 && host;
             let mut k = crate::game::flight::wing_flex_stiffness() as f32;
             let mut flex_tip = format!(
                 "Global wing structural stiffness multiplier (Alt+Click to type).\n\
@@ -2070,11 +2086,11 @@ impl Overlay {
                 "%.2f",
                 true,
             );
-            if chg {
+            if chg && host {
                 crate::game::flight::WING_FLEX_STIFFNESS.store(k.clamp(0.1, 10.0).to_bits(), Ordering::Relaxed);
                 self.view_dirty = true;
             }
-            if commit {
+            if commit && host {
                 saved = true;
             }
         }
@@ -2339,7 +2355,9 @@ fn flight_vehicle(ui: &Ui, n: usize, v: &crate::game::flight::VehicleDebug) {
     if let Some((h, phi)) = v.ground.filter(|g| g.1 < 0.99) {
         vehicle.push([("Ground effect", format!("{h:.1} m"), None), ("Induced drag", format!("×{phi:.2}"), None)]);
     }
-    if crate::game::flight::WING_FLEX.load(Ordering::Relaxed) {
+    if crate::game::flight::WING_FLEX.load(Ordering::Relaxed)
+        || crate::game::flight::setting(crate::game::flight::S_FLEX_AERO).load(Ordering::Relaxed)
+    {
         let fl_col = if v.flex_flutter >= 1.0 { Some(BAD) } else if v.flex_strain >= 0.75 { Some(WARN) } else { None };
         vehicle.push([
             ("Wing flex", format!("{:+.3} m / {:+.1}°", v.flex_tip_m, v.flex_twist_deg), fl_col),

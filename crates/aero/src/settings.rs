@@ -61,8 +61,8 @@ mod file {
             ("Condensation in any weather", "Show condensation effects regardless of humidity."),
             ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
             ("G-force effects", "Seated players grey out, black out and pass out under high g, with red-out under negative g, and take damage at extreme g."),
-            ("Wing flexibility & flutter", "Visually bend and twist wings under lift, G-loads, and aeroelastic flutter."),
-            ("Aeroelastic force feedback", "Feed wing elastic twist, sweep washout, aileron reversal, and flutter back into aerodynamic forces."),
+            ("Wing flexibility & flutter", "Visually bend and twist wings under lift, G-loads, and aeroelastic flutter. Visual only; does not change physics."),
+            ("Aeroelastic force feedback", "Feed wing elastic twist, sweep washout, aileron reversal, flutter, and dynamic wheel flex into flight physics."),
         ];
         let f = flags();
         let flag = |i: usize| Setting { id: f[i].0, label: labels[i].0, tip: labels[i].1, value: Value::Flag(f[i].1) };
@@ -124,6 +124,11 @@ mod file {
                 for (name, flag) in flags() {
                     if let Some(v) = super::decode(&text, name) {
                         flag.store(v, Ordering::Relaxed);
+                    }
+                }
+                for (name, slot, lo, hi) in floats() {
+                    if let Some(v) = super::decode_f32(&text, name) {
+                        slot.store(v.clamp(lo, hi).to_bits(), Ordering::Relaxed);
                     }
                 }
             }

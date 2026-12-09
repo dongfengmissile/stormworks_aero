@@ -2287,6 +2287,7 @@ impl Model {
                 prev_tip_alpha: st.prev_q[1] as f32,
                 tip_h: (spec.prebend_h + st.q[0]) as f32,
                 tip_alpha: st.q[1] as f32,
+                static_h: spec.prebend_h as f32,
             });
         }
 
@@ -2338,12 +2339,13 @@ impl Model {
                 prev_tip_alpha: st.prev_q[1] as f32,
                 tip_h: (spec.prebend_h + st.q[0]) as f32,
                 tip_alpha: st.q[1] as f32,
+                static_h: spec.prebend_h as f32,
             });
         }
 
         // Compute rigid ride transforms (previous + current tick for smooth sub-frame interpolation)
         // for child sub-grids attached to flexing parent wings.
-        let mut rides_by_body: HashMap<usize, ([f32; 16], [f32; 16])> = HashMap::new();
+        let mut rides_by_body: HashMap<usize, (Option<[f32; 16]>, Option<[f32; 16]>, Option<[f32; 16]>)> = HashMap::new();
         for r in &self.flex_rides {
             let (Some(lb_p), Some(lb_c), Some(spec), Some(st)) = (
                 bodies.get(r.parent_body),
@@ -2355,9 +2357,9 @@ impl Model {
             };
             let prev_h = spec.prebend_h + st.prev_q[0];
             let cur_h = spec.prebend_h + st.q[0];
-            if !spec.active
-                || (cur_h.abs() < 1e-5 && st.q[1].abs() < 1e-5 && prev_h.abs() < 1e-5 && st.prev_q[1].abs() < 1e-5)
-            {
+            let has_dyn = cur_h.abs() >= 1e-5 || st.q[1].abs() >= 1e-5 || prev_h.abs() >= 1e-5 || st.prev_q[1].abs() >= 1e-5;
+            let has_static = spec.prebend_h.abs() >= 1e-5;
+            if !spec.active || (!has_dyn && !has_static) {
                 continue;
             }
             let vspan = spec.visual_span.max(spec.span).max(0.25);
@@ -2401,7 +2403,9 @@ impl Model {
                     o.x as f32, o.y as f32, o.z as f32, 1.0,
                 ]
             };
-            rides_by_body.insert(r.child_body, (build_ride(prev_h, st.prev_q[1]), build_ride(cur_h, st.q[1])));
+            let (prev_r, cur_r) = if has_dyn { (Some(build_ride(prev_h, st.prev_q[1])), Some(build_ride(cur_h, st.q[1]))) } else { (None, None) };
+            let static_r = has_static.then(|| build_ride(spec.prebend_h, 0.0));
+            rides_by_body.insert(r.child_body, (prev_r, cur_r, static_r));
         }
 
         let mut all_bodies: HashSet<usize> = wings_by_body.keys().copied().collect();
@@ -2411,11 +2415,8 @@ impl Model {
             .into_iter()
             .map(|b| {
                 let wings = wings_by_body.remove(&b).map(std::sync::Arc::new).unwrap_or_else(|| empty_wings.clone());
-                let (prev_ride, ride) = match rides_by_body.remove(&b) {
-                    Some((pr, cr)) => (Some(pr), Some(cr)),
-                    None => (None, None),
-                };
-                (b, stormworks_core::paint::FlexBody { geom_key, prev_ride, ride, wings })
+                let (prev_ride, ride, static_ride) = rides_by_body.remove(&b).unwrap_or((None, None, None));
+                (b, stormworks_core::paint::FlexBody { geom_key, prev_ride, ride, static_ride, wings })
             })
             .collect()
     }

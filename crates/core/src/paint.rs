@@ -575,8 +575,10 @@ pub unsafe extern "system" fn depth_draw_detour(a1: usize, mesh: usize, first: u
     let (mut mesh_arg, mut first_arg, mut count_arg, mut m_arg) = (mesh, first, count, m);
     let in_editor = crate::editor::editor_active();
     let flex_slot = usize::from(in_editor);
-    if !crate::unload::STOP.load(Ordering::Relaxed) && mesh >= PTR_MIN && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed) {
-        if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| prepare_flex(flex_slot, mesh, first, count)) {
+    let flex_vis_dyn = flex_slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
+    let flex_vis_any = flex_vis_dyn || FLEX_STATIC_ACTIVE.load(Ordering::Relaxed);
+    if !crate::unload::STOP.load(Ordering::Relaxed) && mesh >= PTR_MIN && flex_vis_any && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed) {
+        if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| prepare_flex(flex_slot, mesh, first, count, flex_vis_dyn)) {
             if let Some(sh) = shadow {
                 for (k, slot) in mesh_copy.iter_mut().enumerate() {
                     *slot = read_u32_at(mesh + k * 4);
@@ -633,11 +635,13 @@ pub unsafe extern "system" fn chunk_draw_detour(
     let (mut mesh_arg, mut first_arg, mut count_arg, mut m_arg, mut mp_arg, mut mn_arg) = (mesh, first, count, m, mp, mn);
     let in_editor = crate::editor::editor_active();
     let flex_slot = usize::from(in_editor);
-    let flex_enabled = !crate::unload::STOP.load(Ordering::Relaxed) && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed);
+    let flex_vis_dyn = flex_slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
+    let flex_vis_any = flex_vis_dyn || FLEX_STATIC_ACTIVE.load(Ordering::Relaxed);
+    let flex_enabled = !crate::unload::STOP.load(Ordering::Relaxed) && flex_vis_any && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed);
     if !flex_enabled {
         clear_flex_cache();
     } else if mesh >= PTR_MIN {
-        if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| prepare_flex(flex_slot, mesh, first, count)) {
+        if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| prepare_flex(flex_slot, mesh, first, count, flex_vis_dyn)) {
             if let Some(sh) = shadow {
                 for (k, slot) in mesh_copy.iter_mut().enumerate() {
                     *slot = read_u32_at(mesh + k * 4);
@@ -867,11 +871,13 @@ pub struct FlexWing {
     /// outboard wingtip sub-grids so lights/rails/tips stay seamlessly attached to the wingtip).
     pub whole_body: bool,
     /// Live tip bending displacement (m along `e_n`) and tip twist (rad, nose-up: `+e_u -> +e_n`),
-    /// plus previous physics tick values for smooth sub-frame render interpolation.
+    /// plus previous physics tick values for smooth sub-frame render interpolation, and static 0G
+    /// pre-bend `static_h` (used when dynamic flex is disabled so pre-bent collision/wheels stay matched).
     pub prev_tip_h: f32,
     pub prev_tip_alpha: f32,
     pub tip_h: f32,
     pub tip_alpha: f32,
+    pub static_h: f32,
 }
 
 /// Published per-body wing-flex data: optional rigid ride matrix for sub-grids + body's own wings.
@@ -881,6 +887,8 @@ pub struct FlexBody {
     /// Previous and current column-major 4×4 local delta matrices for smooth sub-frame sub-grid riding.
     pub prev_ride: Option<[f32; 16]>,
     pub ride: Option<[f32; 16]>,
+    /// Static 0G pre-bend ride matrix (used when dynamic flex is disabled).
+    pub static_ride: Option<[f32; 16]>,
     pub wings: Arc<Vec<FlexWing>>,
 }
 
@@ -899,8 +907,24 @@ static FLEX_STATE: [Mutex<FlexSource>; 2] = [
     Mutex::new(FlexSource { version: 0, tick_time: None, tick_dt: 1.0 / 60.0, map: None, by_body: None, by_phys: None }),
 ];
 static FLEX_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// True when any flight vehicle in slot 0 has non-zero static pre-bend (`fp:`).
+static FLEX_STATIC_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Local Display toggle: whether dynamic flight wing bending/flutter visuals are drawn (slot 0).
+static FLEX_VISUAL: AtomicBool = AtomicBool::new(true);
+/// Host-authoritative physics toggle: whether wheel raycasts follow dynamic wing flex (else static pre-bend only).
+static FLEX_WHEEL_DYNAMIC: AtomicBool = AtomicBool::new(true);
 static FLEX_VERSION: AtomicU64 = AtomicU64::new(0);
 static FLEX_IBO_BITS: [[AtomicU64; 64]; 2] = [[const { AtomicU64::new(0) }; 64], [const { AtomicU64::new(0) }; 64]];
+
+/// Set whether dynamic flight wing-flex visuals are rendered (Display setting; never changes physics).
+pub fn set_flex_visual(on: bool) {
+    FLEX_VISUAL.store(on, Ordering::Relaxed);
+}
+
+/// Set whether wheel suspension raycasts follow dynamic wing flex (host-authoritative physics setting).
+pub fn set_flex_wheel_dynamic(on: bool) {
+    FLEX_WHEEL_DYNAMIC.store(on, Ordering::Relaxed);
+}
 
 /// Game thread: publish live flight wing-flex states per body pointer (empty map disables flex).
 pub fn publish_flex(body_flex: HashMap<usize, FlexBody>) {
@@ -917,9 +941,13 @@ fn publish_flex_slot(slot: usize, body_flex: HashMap<usize, FlexBody>) {
     let mut by_body: HashMap<usize, FlexBody> = HashMap::new();
     let mut by_phys: HashMap<usize, FlexBody> = HashMap::new();
     let mut words = [0u64; 64];
+    let mut static_any = false;
     for (body, fb) in body_flex {
-        if body < PTR_MIN || (fb.wings.is_empty() && fb.ride.is_none()) {
+        if body < PTR_MIN || (fb.wings.is_empty() && fb.ride.is_none() && fb.static_ride.is_none()) {
             continue;
+        }
+        if slot == 0 && (fb.static_ride.is_some() || fb.wings.iter().any(|w| w.static_h.abs() > 1e-4)) {
+            static_any = true;
         }
         for ibo in unsafe { body_ibos(body) } {
             words[(ibo as usize >> 6) & 63] |= 1u64 << (ibo & 63);
@@ -950,6 +978,9 @@ fn publish_flex_slot(slot: usize, body_flex: HashMap<usize, FlexBody>) {
     st.map = (!map.is_empty()).then_some(map);
     st.by_body = (!by_body.is_empty()).then_some(by_body);
     st.by_phys = (!by_phys.is_empty()).then_some(by_phys);
+    if slot == 0 {
+        FLEX_STATIC_ACTIVE.store(static_any, Ordering::Relaxed);
+    }
     FLEX_ACTIVE[slot].store(active, Ordering::Relaxed);
 }
 
@@ -972,6 +1003,7 @@ struct ShadowMesh {
     geom_key: u64,
     last_version: u64,
     last_alpha_q: u16,
+    last_dynamic: bool,
     shadow_vbo: u32,
     shadow_ibo: u32,
     sub_icount: u32,
@@ -1167,7 +1199,8 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
         return orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10);
     }
     let slot = usize::from(crate::editor::editor_active());
-    if !FLEX_ACTIVE[slot].load(Ordering::Relaxed) {
+    let vis_dyn = slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
+    if !FLEX_ACTIVE[slot].load(Ordering::Relaxed) || (!vis_dyn && !FLEX_STATIC_ACTIVE.load(Ordering::Relaxed)) {
         return orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10);
     }
     let fb = FLEX_STATE[slot]
@@ -1180,17 +1213,26 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
 
     let m_cur = mat_cur.read_unaligned();
     let m_prev = mat_prev.read_unaligned();
-    let cur_base = AlignedMat4(match fb.ride {
+    let ride_cur = if vis_dyn { fb.ride } else { fb.static_ride };
+    let ride_prev = if vis_dyn { fb.prev_ride.or(fb.ride) } else { fb.static_ride };
+    let cur_base = AlignedMat4(match ride_cur {
         Some(r) => mul_row4(&r.map(|v| v as f64), &m_cur),
         None => m_cur,
     });
-    let prev_base = AlignedMat4(match fb.prev_ride.or(fb.ride) {
+    let prev_base = AlignedMat4(match ride_prev {
         Some(r) => mul_row4(&r.map(|v| v as f64), &m_prev),
         None => m_prev,
     });
 
     // Fast path: ridden sub-grid without its own flexing wing panels (e.g. landing gear leg, pylon, pod).
-    if fb.wings.is_empty() {
+    let has_wing_bend = fb.wings.iter().any(|w| {
+        if vis_dyn {
+            w.tip_h.abs() > 1e-5 || w.tip_alpha.abs() > 1e-5 || w.prev_tip_h.abs() > 1e-5 || w.prev_tip_alpha.abs() > 1e-5
+        } else {
+            w.static_h.abs() > 1e-5
+        }
+    });
+    if !has_wing_bend {
         return orig(body, queue, &cur_base.0, &prev_base.0, a5, a6, a7, a8, a9, a10);
     }
 
@@ -1235,15 +1277,20 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
                 p[0] as f64, p[1] as f64, p[2] as f64, 1.0,
             ];
             let (cur, prev) = match wing {
-                Some(w) if w.tip_h.abs() > 1e-5 || w.tip_alpha.abs() > 1e-5 || w.prev_tip_h.abs() > 1e-5 || w.prev_tip_alpha.abs() > 1e-5 => {
-                    let f_cur = wing_local_flex_mat(w, p, w.tip_h, w.tip_alpha);
-                    let f_prev = wing_local_flex_mat(w, p, w.prev_tip_h, w.prev_tip_alpha);
-                    (
-                        AlignedMat4(mul_row4(&mul_row4(&local, &f_cur), &cur_base.0)),
-                        AlignedMat4(mul_row4(&mul_row4(&local, &f_prev), &prev_base.0)),
-                    )
+                Some(w) => {
+                    let (th, ta, pth, pta) = if vis_dyn { (w.tip_h, w.tip_alpha, w.prev_tip_h, w.prev_tip_alpha) } else { (w.static_h, 0.0, w.static_h, 0.0) };
+                    if th.abs() > 1e-5 || ta.abs() > 1e-5 || pth.abs() > 1e-5 || pta.abs() > 1e-5 {
+                        let f_cur = wing_local_flex_mat(w, p, th, ta);
+                        let f_prev = wing_local_flex_mat(w, p, pth, pta);
+                        (
+                            AlignedMat4(mul_row4(&mul_row4(&local, &f_cur), &cur_base.0)),
+                            AlignedMat4(mul_row4(&mul_row4(&local, &f_prev), &prev_base.0)),
+                        )
+                    } else {
+                        (AlignedMat4(mul_row4(&local, &cur_base.0)), AlignedMat4(mul_row4(&local, &prev_base.0)))
+                    }
                 }
-                _ => (AlignedMat4(mul_row4(&local, &cur_base.0)), AlignedMat4(mul_row4(&local, &prev_base.0))),
+                None => (AlignedMat4(mul_row4(&local, &cur_base.0)), AlignedMat4(mul_row4(&local, &prev_base.0))),
             };
             let comp_draw: ClassDraw = std::mem::transmute(read_usize_at(vtbl + 0x470));
             comp_draw(
@@ -1262,10 +1309,15 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
         if (a6 as u8) != 0 {
             let extra_draw: unsafe extern "system" fn(usize, usize, *const [f64; 16]) = std::mem::transmute(read_usize_at(vtbl + 0x478));
             let extra_m = AlignedMat4(match wing {
-                Some(w) if w.tip_h.abs() > 1e-5 || w.tip_alpha.abs() > 1e-5 => {
-                    mul_row4(&wing_local_flex_mat(w, p, w.tip_h, w.tip_alpha), &cur_base.0)
+                Some(w) => {
+                    let (th, ta) = if vis_dyn { (w.tip_h, w.tip_alpha) } else { (w.static_h, 0.0) };
+                    if th.abs() > 1e-5 || ta.abs() > 1e-5 {
+                        mul_row4(&wing_local_flex_mat(w, p, th, ta), &cur_base.0)
+                    } else {
+                        cur_base.0
+                    }
                 }
-                _ => cur_base.0,
+                None => cur_base.0,
             });
             extra_draw(comp, queue + 8, &extra_m.0);
         }
@@ -1366,6 +1418,7 @@ pub unsafe extern "system" fn wheel_tick_detour(
         return orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
     };
 
+    let dyn_wheel = FLEX_WHEEL_DYNAMIC.load(Ordering::Relaxed);
     let pos = [
         read_u32_at(comp + crate::offsets::OFF_COMP_POS) as i32,
         read_u32_at(comp + crate::offsets::OFF_COMP_POS + 4) as i32,
@@ -1374,9 +1427,10 @@ pub unsafe extern "system" fn wheel_tick_detour(
     let p = [pos[0] as f32 * 0.25, pos[1] as f32 * 0.25, pos[2] as f32 * 0.25];
     let wing_m = find_component_wing(pos, p, &fb.wings).and_then(|wi| {
         let w = &fb.wings[wi];
-        (w.tip_h.abs() > 1e-4 || w.tip_alpha.abs() > 1e-4).then(|| wing_local_flex_mat(w, p, w.tip_h, w.tip_alpha))
+        let (th, ta) = if dyn_wheel { (w.tip_h, w.tip_alpha) } else { (w.static_h, 0.0) };
+        (th.abs() > 1e-4 || ta.abs() > 1e-4).then(|| wing_local_flex_mat(w, p, th, ta))
     });
-    let ride_m = fb.ride.map(|r| r.map(|v| v as f64));
+    let ride_m = (if dyn_wheel { fb.ride } else { fb.static_ride }).map(|r| r.map(|v| v as f64));
     let flex_grid = match (wing_m, ride_m) {
         (Some(wm), Some(rm)) => Some(mul_row4(&wm, &rm)),
         (Some(wm), None) => Some(wm),
@@ -1699,15 +1753,18 @@ fn build_bindings(base_verts: &[u8], vcount: usize, wings: &[FlexWing]) -> (Vec<
     (bindings, min_v, max_v)
 }
 
-fn deform_verts(base: &[u8], work: &mut [u8], bindings: &[VertBind], wings: &[FlexWing], alpha: f32) {
+fn deform_verts(base: &[u8], work: &mut [u8], bindings: &[VertBind], wings: &[FlexWing], alpha: f32, dynamic: bool) {
     for b in bindings {
         let Some(w) = wings.get(b.wing_idx as usize) else { continue };
         let off = b.vert_idx as usize * 28;
         let p = read_f3(base, off);
         let nrm = read_f3(base, off + 16);
 
-        let tip_h = w.prev_tip_h + (w.tip_h - w.prev_tip_h) * alpha;
-        let tip_alpha = w.prev_tip_alpha + (w.tip_alpha - w.prev_tip_alpha) * alpha;
+        let (tip_h, tip_alpha) = if dynamic {
+            (w.prev_tip_h + (w.tip_h - w.prev_tip_h) * alpha, w.prev_tip_alpha + (w.tip_alpha - w.prev_tip_alpha) * alpha)
+        } else {
+            (w.static_h, 0.0)
+        };
         let s_rel = (dot3(p, w.e_s) - w.s_root).max(0.0);
         let eta_raw = s_rel / w.span.max(0.25);
         // Swept elastic axis: rotate each spanwise station around its OWN local 40%-chord spar
@@ -1815,7 +1872,7 @@ unsafe fn rebuild_shadow(gl: &Gl, sm: &mut ShadowMesh, wings: &[FlexWing], geom_
 
 /// Returns `Some((optional_shadow_draw, optional_ride_mat4))` when this chunk has active wing flex.
 /// Never modifies Stormworks' own VBO, IBO, or mesh struct.
-unsafe fn prepare_flex(slot: usize, mesh: usize, first: u32, count: u32) -> Option<(Option<ShadowDraw>, Option<[f32; 16]>)> {
+unsafe fn prepare_flex(slot: usize, mesh: usize, first: u32, count: u32, dynamic: bool) -> Option<(Option<ShadowDraw>, Option<[f32; 16]>)> {
     let ibo = read_u32_at(mesh + MESH_IBO);
     let orig_vbo = read_u32_at(mesh + MESH_VBO);
     if orig_vbo == 0 || ibo == 0 {
@@ -1827,19 +1884,28 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, first: u32, count: u32) -> Opti
     }
     let (version, alpha, fb) = FLEX_STATE[slot].lock().ok().and_then(|s| {
         let fb = s.map.as_ref()?.get(&ibo)?.clone();
-        let alpha = if slot == 1 {
+        let alpha = if slot == 1 || !dynamic {
             1.0
         } else {
             s.tick_time.map_or(1.0, |t| (t.elapsed().as_secs_f32() / s.tick_dt.max(0.004)).clamp(0.0, 1.0))
         };
         Some((s.version, alpha, fb))
     })?;
-    let interp_ride = match (fb.prev_ride, fb.ride) {
-        (Some(pr), Some(cr)) => Some(std::array::from_fn(|k| pr[k] + (cr[k] - pr[k]) * alpha)),
-        (_, r) => r,
+    let interp_ride = if dynamic {
+        match (fb.prev_ride, fb.ride) {
+            (Some(pr), Some(cr)) => Some(std::array::from_fn(|k| pr[k] + (cr[k] - pr[k]) * alpha)),
+            (_, r) => r,
+        }
+    } else {
+        fb.static_ride
     };
     let alpha_q = (alpha * 255.0).round() as u16;
-    if fb.wings.is_empty() {
+    let has_wings = if dynamic {
+        !fb.wings.is_empty()
+    } else {
+        fb.wings.iter().any(|w| w.static_h.abs() > 1e-4)
+    };
+    if !has_wings {
         return interp_ride.map(|r| (None, Some(r)));
     }
     let (vcount, stride, icount) = (read_u32_at(mesh + MESH_VCOUNT), read_u32_at(mesh + MESH_STRIDE), read_u32_at(mesh + MESH_ICOUNT));
@@ -1878,6 +1944,7 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, first: u32, count: u32) -> Opti
                 geom_key: 0,
                 last_version: 0,
                 last_alpha_q: u16::MAX,
+                last_dynamic: true,
                 shadow_vbo: 0,
                 shadow_ibo: 0,
                 sub_icount: 0,
@@ -1900,8 +1967,8 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, first: u32, count: u32) -> Opti
         if sm.shadow_vbo == 0 || sm.bindings.is_empty() {
             return None;
         }
-        if sm.last_version != version || sm.last_alpha_q != alpha_q {
-            deform_verts(&sm.base_verts, &mut sm.work_verts, &sm.bindings, &fb.wings, alpha);
+        if sm.last_version != version || sm.last_alpha_q != alpha_q || sm.last_dynamic != dynamic {
+            deform_verts(&sm.base_verts, &mut sm.work_verts, &sm.bindings, &fb.wings, alpha, dynamic);
             let start = sm.min_v * 28;
             let len = (sm.max_v - sm.min_v + 1) * 28;
             (gl.bind_buffer)(GL_COPY_WRITE_BUFFER, sm.shadow_vbo);
@@ -1909,6 +1976,7 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, first: u32, count: u32) -> Opti
             (gl.bind_buffer)(GL_COPY_WRITE_BUFFER, 0);
             sm.last_version = version;
             sm.last_alpha_q = alpha_q;
+            sm.last_dynamic = dynamic;
         }
         let ibo_info = if sm.shadow_ibo != 0 && !sm.tri_start.is_empty() {
             let eff_count = if count == 0 { sm.icount } else { count };
@@ -1969,6 +2037,7 @@ mod flex_tests {
             prev_tip_alpha: 0.05,
             tip_h: 0.2,
             tip_alpha: 0.05,
+            static_h: 0.0,
         };
         // One greedy-meshed 8-voxel-long quad (2 triangles) from x=0.125 to x=2.125.
         let mut verts = Vec::new();
@@ -1992,7 +2061,7 @@ mod flex_tests {
 
         let mut work = sub_v.clone();
         let (sb, _, _) = build_bindings(&sub_v, sub_v.len() / 28, &[wing.clone()]);
-        deform_verts(&sub_v, &mut work, &sb, &[wing], 1.0);
+        deform_verts(&sub_v, &mut work, &sb, &[wing], 1.0, true);
         // Mid-span vertices (x ≈ 1.125, eta = 0.5) follow true cantilever φ(0.5) = 0.354 * 0.2 ≈ 0.0708 m.
         let mid_y = (0..work.len() / 28)
             .map(|vi| read_f3(&work, vi * 28))
@@ -2024,6 +2093,7 @@ mod flex_tests {
             prev_tip_alpha: 0.05,
             tip_h: 0.2,
             tip_alpha: 0.05,
+            static_h: 0.0,
         };
         // Surface-mounted wheel 1 voxel below mid-wing ([5, -1, 0]) must match; fuselage root ([0, -1, 0]) must not.
         assert_eq!(find_component_wing([5, -1, 0], [1.25, -0.25, 0.0], &[wing.clone()]), Some(0));
