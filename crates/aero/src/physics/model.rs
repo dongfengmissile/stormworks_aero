@@ -1952,7 +1952,7 @@ impl Model {
             .enumerate()
             .map(|(i, (p, &b))| {
                 let lb = &bodies[b];
-                let mut w = p.clone();
+                let mut w = Panel { cells: Vec::new(), fwd: p.fwd.clone(), aft: p.aft.clone(), ..*p };
                 if let Some(&phi) = ground.get(i) {
                     w.ar = (p.ar / phi.clamp(0.25, 1.0)).min(30.0); // induced drag ×φ, lift slope up (Helmbold)
                 }

@@ -105,18 +105,26 @@ unsafe extern "system" fn sim_render_detour(g: usize, a2: usize, a3: usize, a4: 
     r
 }
 
-/// Main-camera hook for the in-flight force arrows, then the hooks that draw with it (watch camera,
-/// cursor, jet smoke, paint, rotor blur), each of which may fail on its own. `Err`: no camera hook,
-/// so none of those either.
+/// Main-camera hook for the in-flight force arrows, plus the independent render/editor/visual hooks
+/// (watch camera, cursor, jet smoke, paint, rotor blur, coaxport, fx), each failing on its own.
 pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
-    let at = MODULE_BASE.load(Ordering::SeqCst) + RVA_SIM_RENDER_SLOT7;
+    let base = MODULE_BASE.load(Ordering::SeqCst);
+    let at = base + RVA_SIM_RENDER_SLOT7;
     if !crate::hook::verify(at, &SIM_RENDER_SLOT7_PROLOGUE) {
-        return Err(format!("sim render slot 7 prologue mismatch at {at:#x}; in-flight force arrows disabled"));
+        log_line(&format!("sim render slot 7 prologue mismatch at {at:#x}; in-flight force arrows disabled"));
+    } else {
+        match MinHook::create_hook(at as *mut c_void, sim_render_detour as *mut c_void) {
+            Ok(o) => {
+                let _ = ORIGINAL_SIM_RENDER.set(std::mem::transmute::<*mut c_void, SimRender>(o));
+                match MinHook::enable_hook(at as *mut c_void) {
+                    Ok(()) => log_line(&format!("camera hook installed ({at:#x})")),
+                    Err(e) => log_line(&format!("enable camera hook: {e:?}; in-flight force arrows disabled")),
+                }
+            }
+            Err(e) => log_line(&format!("create camera hook: {e:?}; in-flight force arrows disabled")),
+        }
     }
-    let o = MinHook::create_hook(at as *mut c_void, sim_render_detour as *mut c_void).map_err(|e| format!("create camera hook: {e:?}"))?;
-    let _ = ORIGINAL_SIM_RENDER.set(std::mem::transmute::<*mut c_void, SimRender>(o));
-    MinHook::enable_hook(at as *mut c_void).map_err(|e| format!("enable camera hook: {e:?}"))?;
-    let interp = MODULE_BASE.load(Ordering::SeqCst) + RVA_MATRIX_INTERP;
+    let interp = base + RVA_MATRIX_INTERP;
     if crate::hook::verify(interp, &MATRIX_INTERP_PROLOGUE) {
         // Detour it to capture the exact per-body draw matrices; our own calls go to the trampoline.
         match MinHook::create_hook(interp as *mut c_void, crate::game::drawcap::interp_detour as *mut c_void) {
@@ -143,11 +151,10 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
     install_paint_hook();
     install_tint_hooks();
     install_blur_hooks();
-    crate::rotor::coaxport::install(stormworks_core::state::MODULE_BASE.load(Ordering::Relaxed));
-    if let Err(e) = crate::fx::draw::install(MODULE_BASE.load(Ordering::SeqCst)) {
+    crate::rotor::coaxport::install(base);
+    if let Err(e) = crate::fx::draw::install(base) {
         log_line(&e);
     }
-    log_line(&format!("camera hook installed ({at:#x})"));
     Ok(())
 }
 
@@ -307,6 +314,43 @@ unsafe fn install_blur_hooks() {
         MinHook::enable_hook(at).map_err(|e| log_line(&format!("rotor blur: enable hook {rva:#x}: {e:?}"))).ok()?;
         Some(o)
     };
+    // Core blur hooks (3 pushes + force_emitter_draw): create all 4 before enabling any, rolling back
+    // if one fails so tagged colours never reach an unhooked push.
+    let core_targets: [(usize, *mut c_void); 4] = [
+        (RVA_PUSH_232, crate::rotor::blur::push232_detour as *mut c_void),
+        (RVA_PUSH_SHADOW_A, crate::rotor::blur::shadow_a_detour as *mut c_void),
+        (RVA_PUSH_SHADOW_B, crate::rotor::blur::shadow_b_detour as *mut c_void),
+        (RVA_FORCE_EMITTER_DRAW, crate::rotor::blur::draw_detour as *mut c_void),
+    ];
+    let mut core_origs = [std::ptr::null_mut(); 4];
+    for (i, &(rva, detour)) in core_targets.iter().enumerate() {
+        match MinHook::create_hook((base + rva) as *mut c_void, detour) {
+            Ok(o) => core_origs[i] = o,
+            Err(e) => {
+                log_line(&format!("rotor blur: create hook {rva:#x}: {e:?}"));
+                for &(prev_rva, _) in &core_targets[..i] {
+                    let _ = MinHook::remove_hook((base + prev_rva) as *mut c_void);
+                }
+                return;
+            }
+        }
+    }
+    let _ = crate::rotor::blur::ORIGINAL_232.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Push232>(core_origs[0]));
+    let _ = crate::rotor::blur::ORIGINAL_SHADOW_A.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::PushShadow>(core_origs[1]));
+    let _ = crate::rotor::blur::ORIGINAL_SHADOW_B.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::PushShadow>(core_origs[2]));
+    let _ = crate::rotor::blur::ORIGINAL_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::ClassDraw>(core_origs[3]));
+    for (i, &(rva, _)) in core_targets.iter().enumerate() {
+        if let Err(e) = MinHook::enable_hook((base + rva) as *mut c_void) {
+            log_line(&format!("rotor blur: enable hook {rva:#x}: {e:?}"));
+            for &(prev_rva, _) in &core_targets[..i] {
+                let _ = MinHook::disable_hook((base + prev_rva) as *mut c_void);
+            }
+            for &(all_rva, _) in &core_targets {
+                let _ = MinHook::remove_hook((base + all_rva) as *mut c_void);
+            }
+            return;
+        }
+    }
     // Blurred blades drawn where the vehicle is drawn, not a tick ahead (`blur::dither_draw_detour`).
     if crate::hook::verify(base + RVA_DITHER_DRAW, &DITHER_DRAW_PROLOGUE) && crate::hook::verify(base + RVA_RENDER_SCENE, &RENDER_SCENE_PROLOGUE) {
         let at = (base + RVA_RENDER_SCENE) as *mut c_void;
@@ -325,15 +369,6 @@ unsafe fn install_blur_hooks() {
     } else {
         log_line("rotor blur: dither draw prologue mismatch; blurred blades lead the vehicle by up to a tick");
     }
-    let Some(o) = hook(RVA_PUSH_232, crate::rotor::blur::push232_detour as *mut c_void) else { return };
-    let _ = crate::rotor::blur::ORIGINAL_232.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Push232>(o));
-    for (rva, detour, slot) in [
-        (RVA_PUSH_SHADOW_A, crate::rotor::blur::shadow_a_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_SHADOW_A),
-        (RVA_PUSH_SHADOW_B, crate::rotor::blur::shadow_b_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_SHADOW_B),
-    ] {
-        let Some(o) = hook(rva, detour) else { return };
-        let _ = slot.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::PushShadow>(o));
-    }
     // Blade width row in the propeller's configuration panel (the width is drawn by the hooks below).
     if crate::hook::verify(base + crate::gui::toolbar::RVA_PROP_PANEL, &crate::gui::toolbar::PROP_PANEL_PROLOGUE) {
         if let Some(o) = hook(crate::gui::toolbar::RVA_PROP_PANEL, crate::gui::toolbar::prop_panel_detour as *mut c_void) {
@@ -342,8 +377,6 @@ unsafe fn install_blur_hooks() {
     } else {
         log_line("force emitter config panel prologue mismatch: no Blade Width row");
     }
-    let Some(o) = hook(RVA_FORCE_EMITTER_DRAW, crate::rotor::blur::draw_detour as *mut c_void) else { return };
-    let _ = crate::rotor::blur::ORIGINAL_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::ClassDraw>(o));
     // Blade width: only the blades, so the hub keeps its size.
     if crate::hook::verify(base + RVA_DRAW_DEF_MESH1, &DRAW_DEF_MESH1_PROLOGUE) {
         if let Some(o) = hook(RVA_DRAW_DEF_MESH1, crate::rotor::blur::mesh1_detour as *mut c_void) {

@@ -108,7 +108,13 @@ impl Head {
         }
         let mut h: Vec<usize> = self.pieces.iter().zip(&self.rides).filter(|(_, r)| **r).filter_map(|(o, _)| o.as_ref().map(|o| o.holder())).collect();
         h.extend(self.levels.iter().map(|l| l.1.holder()));
-        BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).entry(self.base).or_default().extend(h);
+        let mut holders = BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner());
+        let list = holders.entry(self.base).or_default();
+        for x in h {
+            if !list.contains(&x) {
+                list.push(x);
+            }
+        }
         self.ready.store(true, Ordering::Relaxed);
         true
     }
@@ -170,6 +176,35 @@ static BLADE_HOLDERS: LazyLock<Mutex<HashMap<usize, Vec<usize>>>> = LazyLock::ne
 /// Coaxial bases cut at load, by base definition.
 static STRIPPED: LazyLock<Mutex<HashMap<usize, Arc<Stripped>>>> = LazyLock::new(Default::default);
 static PARTS: LazyLock<Mutex<HashMap<usize, Option<Arc<Part>>>>> = LazyLock::new(Default::default);
+
+/// Cap on distinct head variants built per world (`evq`), preventing unbounded GPU/C++ mesh leaks.
+const MAX_HEADS_PER_WORLD: usize = 64;
+/// Debounce for slider-driven workbench head rebuilds (ms) so dragging a slider builds one head.
+const WORKBENCH_DEBOUNCE_MS: u64 = 250;
+
+static WORLD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// World reload / scene swap: drop lazily-built per-world heads, parts, and thread-local state.
+/// (`STRIPPED` is managed per `def` in `strip_base`, which runs before the first scene tick.)
+pub(crate) fn on_world_reset() {
+    WORLD_GEN.fetch_add(1, Ordering::Relaxed);
+    heads().clear();
+    PARTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+fn sync_tls_world() {
+    let g = WORLD_GEN.load(Ordering::Relaxed);
+    TLS_WORLD_GEN.with(|cur| {
+        if cur.get() != g {
+            cur.set(g);
+            BARS.with(|m| m.borrow_mut().clear());
+            WHY.with(|m| m.borrow_mut().clear());
+            AZIMUTHS.with(|m| m.borrow_mut().clear());
+            PENDING.with(|m| m.borrow_mut().clear());
+        }
+    });
+}
 
 fn heads() -> MutexGuard<'static, HashMap<Key, Option<Arc<Head>>>> {
     HEADS.lock().unwrap_or_else(|p| p.into_inner())
@@ -341,6 +376,23 @@ thread_local! {
     static REST: RefCell<Option<Rest>> = const { RefCell::new(None) };
     /// Each part's hub azimuth as its own draw last posed it, for the highlight copy (`still`).
     static AZIMUTHS: RefCell<HashMap<usize, f64>> = RefCell::new(HashMap::new());
+    static TLS_WORLD_GEN: Cell<u64> = const { Cell::new(0) };
+    /// Workbench slider debounce: (pending key, when it was last changed) per component.
+    static PENDING: RefCell<HashMap<usize, (Key, Instant)>> = RefCell::new(HashMap::new());
+}
+
+struct ClearDrawing;
+impl Drop for ClearDrawing {
+    fn drop(&mut self) {
+        DRAWING.with(|x| *x.borrow_mut() = None);
+    }
+}
+
+struct ClearRest;
+impl Drop for ClearRest {
+    fn drop(&mut self) {
+        REST.with(|x| *x.borrow_mut() = None);
+    }
 }
 
 fn row(m: &[f64; 16], i: usize) -> [f64; 3] {
@@ -385,6 +437,7 @@ fn world(xf: &Xf, part: &[f64; 16]) -> [f64; 16] {
 /// Run a part's draw with its head, if it has one and the plugin flies it. `still`: the Select
 /// tool's highlight copy (`force_emitter_editor_draw`), drawn without the hub's turn.
 pub(crate) unsafe fn headed(c: usize, ma: usize, mb: usize, flown: bool, still: bool, draw: impl FnOnce() -> usize) -> usize {
+    sync_tls_world();
     let d = if flown { std::panic::catch_unwind(|| drawing(c, ma, mb).map(|d| Drawing { still, ..d })).unwrap_or(Err(Why::Log("panicked"))) } else if is_rotor(c) { Err(Why::Log("the plugin does not fly this part")) } else { Err(Why::Quiet) };
     if !still {
         why(c, d.as_ref().map(|_| ()).map_err(|w| *w));
@@ -395,14 +448,12 @@ pub(crate) unsafe fn headed(c: usize, ma: usize, mb: usize, flown: bool, still: 
             return draw();
         }
         REST.with(|x| *x.borrow_mut() = rest);
-        let r = draw();
-        REST.with(|x| *x.borrow_mut() = None);
-        return r;
+        let _clear = ClearRest;
+        return draw();
     };
     DRAWING.with(|x| *x.borrow_mut() = Some(d));
-    let r = draw();
-    DRAWING.with(|x| *x.borrow_mut() = None);
-    r
+    let _clear = ClearDrawing;
+    draw()
 }
 
 /// A cut coaxial part's remainder and matrices, for a draw without a head.
@@ -530,6 +581,35 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
         Some(Some(h)) if h.evq == evq => h,
         Some(None) => return Err(Log("its head could not be built")),
         _ => {
+            // In the workbench, debounce new head keys so dragging a slider does not leak 35-40
+            // C++/GPU meshes per intermediate notch.
+            if crate::game::editor::editor_active() {
+                let settled = PENDING.with(|p| {
+                    let mut p = p.borrow_mut();
+                    if p.len() > 256 {
+                        p.clear();
+                    }
+                    let entry = p.entry(c).or_insert_with(|| (key, Instant::now()));
+                    if entry.0 != key {
+                        *entry = (key, Instant::now());
+                        false
+                    } else {
+                        entry.1.elapsed().as_millis() as u64 >= WORKBENCH_DEBOUNCE_MS
+                    }
+                });
+                if !settled {
+                    return Err(Quiet);
+                }
+            }
+            // Cap distinct built heads per world so VRAM/C++ mesh_obj allocations stay bounded.
+            let built_now = heads().values().filter(|h| h.as_ref().is_some_and(|h| h.evq == evq)).count();
+            if built_now >= MAX_HEADS_PER_WORLD {
+                static CAPPED: AtomicBool = AtomicBool::new(false);
+                if !CAPPED.swap(true, Ordering::Relaxed) {
+                    log_line(&format!("rotor head: built {MAX_HEADS_PER_WORLD} head variants in this world; new variants drawn as the game's"));
+                }
+                return Err(Quiet);
+            }
             // Built here, on the thread that pushes the world's resource events.
             if evq < PTR_MIN {
                 return Err(Log("no resource queue"));

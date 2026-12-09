@@ -150,6 +150,7 @@ const FOIL_ICONS: [&str; 15] = [
     "aero_m_rocket",
     "mechanics",
 ];
+const _: () = assert!(FOIL_ICONS.len() >= crate::physics::wing::AEROFOILS.len());
 
 /// Atlas pixel origin of icon `i` (8 per row, 128 px apart, from (64, 576)).
 fn icon_origin(i: usize) -> (u32, u32) {
@@ -197,8 +198,8 @@ pub(crate) fn upload_icons() {
     if tex == 0 || ICONS_UPLOADED.load(Ordering::Relaxed) == tex {
         return;
     }
-    ICONS_UPLOADED.store(tex, Ordering::Relaxed);
     let Some(gl) = crate::paint::gl() else { return };
+    ICONS_UPLOADED.store(tex, Ordering::Relaxed);
     unsafe {
         let (mut prev, mut pbo) = (0i32, 0i32);
         (gl.get_integerv)(0x8069, &mut prev); // GL_TEXTURE_BINDING_2D
@@ -399,6 +400,7 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
         if dlg >= PTR_MIN {
             (f.dialog_ctor)(dlg, &mut title, &mut body, 1, 1, ID_RESET_YES, ID_RESET_NO);
             (f.add_child)(iface, editor + OFF_UI_CTX, dlg);
+            stormworks_core::toolbar::track_added(iface, dlg);
         }
         RESET_DIALOG.store(dlg, Ordering::SeqCst);
         log_line(&format!("toolbar: side shelves built {:x?}", sh.1));

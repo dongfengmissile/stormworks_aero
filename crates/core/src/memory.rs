@@ -18,6 +18,9 @@ pub const PTR_MAX: usize = 0x7fff_ffff_ffff;
 use crate::state::SELF_MODULE;
 
 pub fn bytes_match(address: usize, expected: &[u8]) -> bool {
+    if address < PTR_MIN || !readable(address, expected.len()) {
+        return false;
+    }
     unsafe {
         let actual = std::slice::from_raw_parts(address as *const u8, expected.len());
         actual == expected

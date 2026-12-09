@@ -413,7 +413,6 @@ pub unsafe fn add_tool_toggle(f: &Fns, toolbar: usize, shelf: usize, ctx: usize,
     set(shelf + 0x14, f32_at(shelf + 0x14).max(f32_at(btn + 0x14)));
     tooltip(f, btn, ctx, title, desc, false);
     log_line(&format!("toolbar: {title} button added ({btn:#x}, toolbar {toolbar:#x})"));
-    crate::marks::new_world();
     btn
 }
 
@@ -473,6 +472,7 @@ unsafe fn append(toolbar: usize, ctx: usize) {
     }
     // Entries of an earlier toolbar went with its interface.
     ADDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::markhooks::clear_editor_caches();
     let cursor = |a: usize| (a as *const f32).read_unaligned();
     let (x0, w0) = (cursor(shelf + 0x58), cursor(shelf + 0x10));
     (f.separator)(shelf, ctx, 0.05);
@@ -492,17 +492,26 @@ enum Added {
     Shelf,
     Toggle,
     Separator,
+    Other,
 }
 
 /// What the plugin added to the current toolbar's UI: (parent, child, what).
 static ADDED: Mutex<Vec<(usize, usize, Added)>> = Mutex::new(Vec::new());
 /// The tool shelf, its cursor and width before our separator, and the cursor after our toggles.
 static TOOL_SHELF: Mutex<(usize, f32, f32, f32)> = Mutex::new((0, 0.0, 0.0, 0.0));
-/// 1: the unload asks the editor tick to take the UI out; 2: done.
+/// 1: the unload asks the editor tick to take the UI out; 3: claimed / running; 2: done.
 static TAKE_OUT: AtomicU8 = AtomicU8::new(0);
+/// Whether any `SliderRow`/`DropdownRow` was added to the part configuration panel (its target
+/// pointers live in this DLL, so unload must reset the panel before the DLL unmaps).
+static PANEL_ROWS_ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn added(parent: usize, child: usize, what: Added) {
     ADDED.lock().unwrap_or_else(|e| e.into_inner()).push((parent, child, what));
+}
+
+/// Registers an extra UI child (e.g. a confirm dialog) for removal on plugin unload.
+pub fn track_added(parent: usize, child: usize) {
+    added(parent, child, Added::Other);
 }
 
 unsafe fn child_slot(parent: usize, i: u32) -> Option<*mut usize> {
@@ -531,8 +540,12 @@ unsafe fn remove_child(parent: usize, child: usize) -> bool {
 }
 
 /// Editor tick (or direct unload when workbench is closed): removes the plugin's buttons and
-/// shelves from the toolbar it built them in. `editor == 0` when called outside the workbench.
+/// shelves from the toolbar it built them in, and resets the part configuration panel if any
+/// plugin slider/dropdown pointed into this DLL. `editor == 0` when called outside the workbench.
 unsafe fn take_out_now(editor: usize, toolbar: Option<usize>) {
+    if editor >= PTR_MIN && PANEL_ROWS_ADDED.swap(false, Ordering::SeqCst) {
+        clear_part_panel(editor);
+    }
     let items = std::mem::take(&mut *ADDED.lock().unwrap_or_else(|e| e.into_inner()));
     let expected = APPENDED_TOOLBAR.swap(0, Ordering::SeqCst);
     if toolbar.is_none() || toolbar != Some(expected) {
@@ -568,16 +581,36 @@ unsafe fn take_out_now(editor: usize, toolbar: Option<usize>) {
 /// or removes it directly from the kept-alive hidden toolbar when unloading outside the workbench.
 pub fn take_out() {
     let toolbar = APPENDED_TOOLBAR.load(Ordering::SeqCst);
-    if toolbar == 0 {
+    if toolbar == 0 && !PANEL_ROWS_ADDED.load(Ordering::SeqCst) {
         return;
     }
     TAKE_OUT.store(1, Ordering::SeqCst);
     let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
-    while TAKE_OUT.load(Ordering::SeqCst) != 2 {
+    let wait_done_until = until + std::time::Duration::from_secs(2);
+    loop {
+        match TAKE_OUT.load(Ordering::SeqCst) {
+            2 => return,
+            3 => {
+                // Editor tick claimed cleanup; wait until take_out_now finishes before unloading.
+                if std::time::Instant::now() >= wait_done_until {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            _ => {}
+        }
         if std::time::Instant::now() >= until {
             // Workbench is not ticking (e.g. unloading in flight), but Stormworks keeps the
             // toolbar alive in memory while hidden: claim cleanup via CAS and remove directly.
-            if TAKE_OUT.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if TAKE_OUT.compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                struct MarkDone;
+                impl Drop for MarkDone {
+                    fn drop(&mut self) {
+                        TAKE_OUT.store(2, Ordering::SeqCst);
+                    }
+                }
+                let _done = MarkDone;
                 unsafe {
                     let vt = MODULE_BASE.load(Ordering::Relaxed) + RVA_TOOLBAR_VTABLE;
                     if toolbar >= PTR_MIN && readable(toolbar, 0x138) && read_usize_at(toolbar) == vt {
@@ -587,9 +620,10 @@ pub fn take_out() {
                         APPENDED_TOOLBAR.store(0, Ordering::SeqCst);
                         log_line("toolbar: workbench closed and toolbar gone; nothing to remove");
                     }
+                    PANEL_ROWS_ADDED.store(false, Ordering::SeqCst);
                 }
+                return;
             }
-            return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -659,7 +693,14 @@ pub unsafe fn on_tick(editor: usize) {
         (toolbar >= PTR_MIN && readable(toolbar, 0x138) && read_usize_at(toolbar) == vt).then_some((toolbar, iface))
     })();
     if crate::unload::STOP.load(Ordering::SeqCst) {
-        if TAKE_OUT.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        if TAKE_OUT.compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            struct MarkDone;
+            impl Drop for MarkDone {
+                fn drop(&mut self) {
+                    TAKE_OUT.store(2, Ordering::SeqCst);
+                }
+            }
+            let _done = MarkDone;
             take_out_now(editor, bar.map(|b| b.0));
         }
         return;
@@ -688,7 +729,15 @@ pub unsafe fn install(plugin: Plugin) -> Result<(), String> {
     }
     let mut origs = [std::ptr::null_mut(); 3];
     for (i, (name, rva, _, detour)) in targets.iter().enumerate() {
-        origs[i] = minhook::MinHook::create_hook((base + rva) as *mut std::ffi::c_void, *detour).map_err(|e| format!("create {name} hook: {e:?}; no toolbar buttons"))?;
+        match minhook::MinHook::create_hook((base + rva) as *mut std::ffi::c_void, *detour) {
+            Ok(o) => origs[i] = o,
+            Err(e) => {
+                for (_, prev_rva, _, _) in &targets[..i] {
+                    let _ = minhook::MinHook::remove_hook((base + prev_rva) as *mut std::ffi::c_void);
+                }
+                return Err(format!("create {name} hook: {e:?}; no toolbar buttons"));
+            }
+        }
     }
     let _ = ORIGINAL_INIT.set(std::mem::transmute::<*mut std::ffi::c_void, ToolbarInit>(origs[0]));
     let _ = ORIGINAL_EVENT.set(std::mem::transmute::<*mut std::ffi::c_void, EditorEvent>(origs[1]));
@@ -756,6 +805,7 @@ impl SliderRow {
         let add: AddSliderRow = std::mem::transmute(base + RVA_ADD_SLIDER_ROW);
         let (lo, hi, step) = range;
         add(panel, ctx, &mut label, &mut fmt, lo.to_bits(), hi.to_bits(), step.to_bits(), self.cell.as_ptr() as *mut f32, 1.0f32.to_bits());
+        PANEL_ROWS_ADDED.store(true, Ordering::SeqCst);
     }
 
     /// The part and its new value when the slider moved while that part is still selected.
@@ -835,6 +885,7 @@ impl DropdownRow {
         }
         let select: DropdownSelect = std::mem::transmute(base + RVA_DROPDOWN_SELECT);
         select(dd, value);
+        PANEL_ROWS_ADDED.store(true, Ordering::SeqCst);
     }
 
     /// The part and its new value when the choice changed while that part is still selected.
@@ -885,4 +936,21 @@ pub unsafe fn rebuild_panel(editor: usize, comp: usize) -> bool {
     build(comp, ctx, panel);
     show(panel, 1);
     true
+}
+
+/// Resets and hides the part configuration panel so its rows release pointers into this DLL
+/// before unload.
+unsafe fn clear_part_panel(editor: usize) {
+    let base = MODULE_BASE.load(Ordering::Relaxed);
+    if !bytes_match(base + RVA_PANEL_RESET, &PANEL_RESET_PROLOGUE) || !bytes_match(base + RVA_PANEL_SHOW, &PANEL_SHOW_PROLOGUE) {
+        return;
+    }
+    let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_EDITOR_UI_CTX);
+    if !readable(panel, 0x38) || !readable(ctx, 8) {
+        return;
+    }
+    let reset: unsafe extern "system" fn(usize, usize) = std::mem::transmute(base + RVA_PANEL_RESET);
+    let show: unsafe extern "system" fn(usize, u8) = std::mem::transmute(base + RVA_PANEL_SHOW);
+    reset(panel, ctx);
+    show(panel, 0);
 }

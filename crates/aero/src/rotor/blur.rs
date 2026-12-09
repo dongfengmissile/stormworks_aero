@@ -80,19 +80,25 @@ pub(crate) unsafe extern "system" fn dither_draw_detour(
     a16: usize,
 ) -> usize {
     let Some(orig) = ORIGINAL_DITHER_DRAW.get() else { return 0 };
-    let view = RENDER_VIEW.load(Ordering::Relaxed);
-    // Checked once per view (the pointer is stable), not per item.
-    let ok = view != 0 && CHECKED_VIEW.with(|c| c.get() == view || (readable(view + OFF_FRAME_ALPHA, 4) && { c.set(view); true }));
-    if ok && a5 != 0 && a6 != 0 {
-        let alpha = f32::from_bits(read_u32_at(view + OFF_FRAME_ALPHA));
-        if (0.0..1.0).contains(&alpha) {
-            let (prev, mut out) = ((a6 as *const [f32; 16]).read_unaligned(), (a5 as *const [f32; 16]).read_unaligned());
-            for i in 12..15 {
-                out[i] = prev[i] + (out[i] - prev[i]) * alpha;
+    if let Ok(Some(out)) = std::panic::catch_unwind(|| {
+        sync_tls_world();
+        let view = RENDER_VIEW.load(Ordering::Relaxed);
+        // Checked once per view (the pointer is stable), not per item.
+        let ok = view != 0 && CHECKED_VIEW.with(|c| c.get() == view || (readable(view + OFF_FRAME_ALPHA, 4) && { c.set(view); true }));
+        if ok && a5 != 0 && a6 != 0 {
+            let alpha = f32::from_bits(read_u32_at(view + OFF_FRAME_ALPHA));
+            if (0.0..1.0).contains(&alpha) {
+                let (prev, mut out) = ((a6 as *const [f32; 16]).read_unaligned(), (a5 as *const [f32; 16]).read_unaligned());
+                for i in 12..15 {
+                    out[i] = prev[i] + (out[i] - prev[i]) * alpha;
+                }
+                return Some(out);
             }
-            let p = out.as_ptr() as usize;
-            return orig(a1, a2, a3, a4, p, a6, p, a8, a9, a10, a11, a12, a13, a14, a15, a16);
         }
+        None
+    }) {
+        let p = out.as_ptr() as usize;
+        return orig(a1, a2, a3, a4, p, a6, p, a8, a9, a10, a11, a12, a13, a14, a15, a16);
     }
     orig(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16)
 }
@@ -314,6 +320,36 @@ pub(crate) fn forget_def(def: usize) {
     PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner()).remove(&def);
 }
 
+/// World reload / scene swap: drop cached per-part and per-def state so reused component or
+/// definition pointers in the new world never inherit stale spin flips or disc shapes.
+static WORLD_GEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn on_world_reset() {
+    WORLD_GEN.fetch_add(1, Ordering::Relaxed);
+    HINGE_EXTRA.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    DISCS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+fn sync_tls_world() {
+    let g = WORLD_GEN.load(Ordering::Relaxed);
+    TLS_WORLD_GEN.with(|cur| {
+        if cur.get() != g {
+            cur.set(g);
+            CYCLIC_FITS.with(|f| f.borrow_mut().clear());
+            CHECKED_VIEW.with(|c| c.set(0));
+        }
+    });
+}
+
+struct Reset<F: FnOnce()>(Option<F>);
+impl<F: FnOnce()> Drop for Reset<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 /// A propeller definition's draw data, read from its files on a worker thread the first time:
 /// None until then, or if it is not a propeller with blades.
 pub(crate) fn prop_info(def: usize) -> Option<Arc<PropInfo>> {
@@ -479,6 +515,7 @@ thread_local! {
     /// While a flapping rotor the plugin flies draws: its definition, where its blades ride for
     /// each matrix, and its x mirror (±1).
     static FLEX: Cell<(usize, Option<BladeFlex>)> = const { Cell::new((0, None)) };
+    static TLS_WORLD_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Diagnostics: copy items routed as blade / dropped as hub.
@@ -558,8 +595,12 @@ unsafe fn force_dir(comp: usize) -> Option<[f64; 3]> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn draw_detour(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize) -> usize {
-    let head = flown(c);
-    crate::rotor::hubdraw::headed(c, ma, mb, head, false, || tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10))))))
+    std::panic::catch_unwind(|| {
+        sync_tls_world();
+        let head = flown(c);
+        crate::rotor::hubdraw::headed(c, ma, mb, head, false, || tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10))))))
+    })
+    .unwrap_or_else(|_| ORIGINAL_DRAW.get().map_or(0, |orig| orig(c, q, ma, mb, a5, a6, a7, a8, a9, a10)))
 }
 
 /// A part definition's mirror signs (x, y, z: ±1), `def+0x40`.
@@ -593,9 +634,8 @@ unsafe fn tilted(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) -
     let lean = |p: usize| Lean::of_part(&(p as *const [f64; 16]).read_unaligned(), deg, info.mast_base, sy, sz);
     let (Some(la), Some(lb)) = (lean(ma), lean(mb)) else { return draw() };
     TILT.with(|x| x.set((def, Some((la, lb)))));
-    let r = draw();
-    TILT.with(|x| x.set((0, None)));
-    r
+    let _reset = Reset(Some(|| TILT.with(|x| x.set((0, None)))));
+    draw()
 }
 
 /// The mast lean set for this definition's draw (`tilted`).
@@ -626,9 +666,8 @@ unsafe fn flexing(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) 
     };
     let (Some(fa), Some(fb)) = (flap(ma, lean.map(|l| l.0)), flap(mb, lean.map(|l| l.1))) else { return draw() };
     FLEX.with(|x| x.set((def, Some(BladeFlex { a: fa, b: fb, sx, sy, bend: pose.bend }))));
-    let r = draw();
-    FLEX.with(|x| x.set((0, None)));
-    r
+    let _reset = Reset(Some(|| FLEX.with(|x| x.set((0, None)))));
+    draw()
 }
 
 /// The hub and mast (`draw_def_mesh0`): leaned with the mast while a tilted rotor draws.
@@ -666,6 +705,7 @@ pub(crate) fn pitch_sign_now() -> f64 {
 
 /// A part's fitted cyclic: k = w · r (`bladepose::CyclicFit`), on the thread that draws it.
 pub(crate) fn cyclic_weights(comp: usize) -> Option<[f64; 2]> {
+    sync_tls_world();
     CYCLIC_FITS.with(|f| f.borrow().get(&comp).and_then(|f| f.weights()))
 }
 
@@ -702,10 +742,11 @@ unsafe fn pitched(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) 
     PITCH.with(|x| x.set((read_usize_at(c + 0x58), row1(ma), row1(mb), p)));
     let m = (ma as *const [f64; 16]).read_unaligned();
     CYCLIC.with(|x| x.set((c, [m[0], m[1], m[2]], false)));
-    let r = draw();
-    PITCH.with(|x| x.set((0, [0.0; 3], [0.0; 3], Pitch { collective: 0.0, cyclic: 0.0, airscrew: false, back: false })));
-    CYCLIC.with(|x| x.set((0, [0.0; 3], false)));
-    r
+    let _reset = Reset(Some(|| {
+        PITCH.with(|x| x.set((0, [0.0; 3], [0.0; 3], Pitch { collective: 0.0, cyclic: 0.0, airscrew: false, back: false })));
+        CYCLIC.with(|x| x.set((0, [0.0; 3], false)));
+    }));
+    draw()
 }
 
 /// A blade matrix turned about its span (mesh x) to `to(φ)`, φ the game's blade angle. The
@@ -729,7 +770,11 @@ fn repitched(m: &[f64; 16], r1: [f64; 3], to: impl Fn(f64, [f64; 3]) -> f64) -> 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn editor_draw_detour(c: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize) -> usize {
     let Some(orig) = ORIGINAL_EDITOR_DRAW.get() else { return 0 };
-    crate::rotor::hubdraw::headed(c, a4, a4, flown(c), true, || tilted(c, a4, a4, || widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8))))
+    std::panic::catch_unwind(|| {
+        sync_tls_world();
+        crate::rotor::hubdraw::headed(c, a4, a4, flown(c), true, || tilted(c, a4, a4, || widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8))))
+    })
+    .unwrap_or_else(|_| orig(c, a2, a3, a4, a5, a6, a7, a8))
 }
 
 /// Run a part's draw with its blade width set for `mesh1_detour`.
@@ -739,9 +784,8 @@ unsafe fn widened(c: usize, draw: impl FnOnce() -> usize) -> usize {
         return draw();
     }
     WIDEN.with(|x| x.set((read_usize_at(c + 0x58), w)));
-    let r = draw();
-    WIDEN.with(|x| x.set((0, 1.0)));
-    r
+    let _reset = Reset(Some(|| WIDEN.with(|x| x.set((0, 1.0)))));
+    draw()
 }
 
 /// One blade (`draw_def_mesh1`): widened across its span while a part with a blade width draws.
@@ -751,6 +795,12 @@ unsafe fn widened(c: usize, draw: impl FnOnce() -> usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn mesh1_detour(def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let Some(orig) = ORIGINAL_MESH1.get() else { return 0 };
+    std::panic::catch_unwind(|| mesh1_inner(orig, def, q, ma, mb, a5, a6, a7, a8, a9))
+        .unwrap_or_else(|_| orig(def, q, ma, mb, a5, a6, a7, a8, a9))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn mesh1_inner(orig: &Mesh1Draw, def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let read = |p: usize| (p as *const [f64; 16]).read_unaligned();
     // A tilted mast (`tilted`): the blade carried with it about the mast's base.
     let lean = lean_of(def).filter(|_| readable(ma, 128) && readable(mb, 128));
@@ -935,12 +985,12 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     };
     let flat = ((sweep - MIN_SWEEP) / (FLAT_SWEEP - MIN_SWEEP)).clamp(0.0, 1.0);
     FLAT.with(|x| x.set((read_usize_at(c + 0x58), flat, world_axis(&m_a), world_axis(&m_b))));
+    let _reset = Reset(Some(|| FLAT.with(|x| x.set((0, 0.0, [0.0; 3], [0.0; 3])))));
     for k in 0..copies {
         let delta = phi + sweep * (k as f64 / (copies - 1) as f64 - 0.5);
         let (ra, rb) = (crate::math::rotated4(&m_a, axis, delta), crate::math::rotated4(&m_b, axis, delta));
         orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, 1, a9, tag as usize);
     }
-    FLAT.with(|x| x.set((0, 0.0, [0.0; 3], [0.0; 3])));
     r
 }
 
@@ -964,6 +1014,30 @@ pub(crate) unsafe extern "system" fn push232_detour(
     a16: usize,
 ) -> usize {
     let Some(orig) = ORIGINAL_232.get() else { return 0 };
+    std::panic::catch_unwind(|| push232_inner(orig, a1, a2, a3, a4, ma, mb, bounds, light, c1, c2, c3, a12, a13, a14, a15, a16))
+        .unwrap_or_else(|_| orig(a1, a2, a3, a4, ma, mb, bounds, light, c1, c2, c3, a12, a13, a14, a15, a16))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn push232_inner(
+    orig: &Push232,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    ma: usize,
+    mb: usize,
+    bounds: usize,
+    light: usize,
+    c1: usize,
+    c2: usize,
+    c3: usize,
+    a12: usize,
+    a13: usize,
+    a14: usize,
+    a15: usize,
+    a16: usize,
+) -> usize {
     SWALLOW.with(|s| s.set(0));
     let tag = c3 as u32;
     if tag & 0xFF00_0000 != MAGIC {
@@ -1006,7 +1080,7 @@ pub(crate) unsafe extern "system" fn push232_detour(
 #[allow(clippy::too_many_arguments)]
 unsafe fn shadow(orig: Option<&PushShadow>, a1: usize, a2: usize, a3: usize, a4: usize, ma: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let Some(orig) = orig else { return 0 };
-    if ma != 0 && SWALLOW.with(|s| s.get()) == ma {
+    if std::panic::catch_unwind(|| ma != 0 && SWALLOW.with(|s| s.get()) == ma).unwrap_or(false) {
         return 0;
     }
     orig(a1, a2, a3, a4, ma, a6, a7, a8, a9)

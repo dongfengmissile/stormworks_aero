@@ -85,11 +85,24 @@ pub(crate) unsafe fn install(base: usize) {
         Site { name: "chunk pass A", at: base + RVA_PASS_A, expect: &PASS_A_BYTES, pre: &[], args: &ARGS, orig: a, skip: base + RVA_PASS_A_NEXT, pred: hide_face },
         Site { name: "chunk pass B", at: base + RVA_PASS_B, expect: &PASS_B_BYTES, pre: &PASS_B_BYTES[..4], args: &ARGS, orig: b, skip: base + RVA_PASS_B_NEXT, pred: hide_face },
     ];
+    for s in &sites {
+        if !crate::memory::bytes_match(s.at, s.expect) {
+            log_line(&format!("coaxial top connection: {} bytes at {:#x} are not the known ones; the octagon shows on every coaxial part", s.name, s.at));
+            return;
+        }
+    }
+    let mut installed = false;
     for s in sites {
         let name = s.name;
         match crate::game::midhook::install(s) {
-            Ok(()) => log_line(&format!("coaxial top connection: {name} hooked")),
+            Ok(()) => {
+                installed = true;
+                log_line(&format!("coaxial top connection: {name} hooked"));
+            }
             Err(e) => {
+                if installed {
+                    crate::game::midhook::restore_all();
+                }
                 log_line(&format!("coaxial top connection: {e}; the octagon shows on every coaxial part"));
                 return;
             }

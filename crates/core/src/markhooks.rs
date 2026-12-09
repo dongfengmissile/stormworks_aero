@@ -151,6 +151,13 @@ const BINARY_KEEP: usize = 256;
 static RECORDS: LazyLock<Mutex<HashMap<usize, String>>> = LazyLock::new(Default::default);
 pub static HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// A new world's workbench is initialising: drop undo records and `def*`-hashed binary signatures
+/// from the previous world (whose definitions and undo records were freed).
+pub fn clear_editor_caches() {
+    BINARY.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    RECORDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
 unsafe fn ser_is(ser: usize, mode: u8, write: u8) -> bool {
     ptr_ok(ser, OFF_SER_WRITE + 1) && *((ser + OFF_SER_MODE) as *const u8) == mode && *((ser + OFF_SER_WRITE) as *const u8) == write
 }
@@ -203,12 +210,16 @@ unsafe extern "system" fn body_ser_xml_detour(body: usize, ctx: usize, ser: usiz
     let Some(o) = O_BODY_SER_XML.get() else {
         return 0;
     };
-    let write = ser_is(ser, 0, 1);
-    XML_WRITE.with(|w| *w.borrow_mut() = write.then(|| (body_parts(body), 0)));
-    XML_NODE.with(|n| n.set(0));
+    let _ = std::panic::catch_unwind(|| {
+        let write = ser_is(ser, 0, 1);
+        XML_WRITE.with(|w| *w.borrow_mut() = write.then(|| (body_parts(body), 0)));
+        XML_NODE.with(|n| n.set(0));
+    });
     let r = o(body, ctx, ser, node, compact);
-    XML_WRITE.with(|w| *w.borrow_mut() = None);
-    XML_NODE.with(|n| n.set(0));
+    let _ = std::panic::catch_unwind(|| {
+        XML_WRITE.with(|w| *w.borrow_mut() = None);
+        XML_NODE.with(|n| n.set(0));
+    });
     r
 }
 
@@ -236,37 +247,39 @@ unsafe extern "system" fn def_ref_ser_detour(src: usize, a2: usize, ser: usize, 
         return 0;
     };
     let r = o(src, a2, ser, node, compact);
-    let write = ser_write_flag(ser);
-    if node == 0 || !ser_is(ser, 0, write) {
-        return r;
-    }
-    if write == 0 {
-        XML_NODE.with(|n| n.set(node));
-        return r;
-    }
-    let comp = XML_WRITE.with(|w| {
-        let mut w = w.borrow_mut();
-        let (parts, i) = w.as_mut()?;
-        let c = parts.get(*i).copied();
-        *i += 1;
-        if c.is_none_or(|c| !same_def(src, c)) {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            once(&WARNED, || "marks: XML write order does not match the body's parts; marks not written for that body".into());
-            *w = None;
-            return None;
+    let _ = std::panic::catch_unwind(|| {
+        let write = ser_write_flag(ser);
+        if node == 0 || !ser_is(ser, 0, write) {
+            return;
         }
-        c
+        if write == 0 {
+            XML_NODE.with(|n| n.set(node));
+            return;
+        }
+        let comp = XML_WRITE.with(|w| {
+            let mut w = w.borrow_mut();
+            let (parts, i) = w.as_mut()?;
+            let c = parts.get(*i).copied();
+            *i += 1;
+            if c.is_none_or(|c| !same_def(src, c)) {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                once(&WARNED, || "marks: XML write order does not match the body's parts; marks not written for that body".into());
+                *w = None;
+                return None;
+            }
+            c
+        });
+        let (Some(comp), Some(f)) = (comp, SER_STRING_FIELD.get()) else {
+            return;
+        };
+        if let (Some(m), Some((name, _))) = (marks::get(comp), ATTR.get()) {
+            let text = m + "\0";
+            let val = GStr { data: text.as_ptr(), len: text.len() as u32 - 1, cap: text.len() as u32 };
+            let none = GStr { data: std::ptr::null(), len: 0, cap: 0 };
+            f(ser, node, name.as_ptr(), &val, &none);
+            note("written to XML");
+        }
     });
-    let (Some(comp), Some(f)) = (comp, SER_STRING_FIELD.get()) else {
-        return r;
-    };
-    if let (Some(m), Some((name, _))) = (marks::get(comp), ATTR.get()) {
-        let text = m + "\0";
-        let val = GStr { data: text.as_ptr(), len: text.len() as u32 - 1, cap: text.len() as u32 };
-        let none = GStr { data: std::ptr::null(), len: 0, cap: 0 };
-        f(ser, node, name.as_ptr(), &val, &none);
-        note("written to XML");
-    }
     r
 }
 
@@ -290,6 +303,7 @@ unsafe fn attr_text(node: usize, name: &[u8]) -> Option<String> {
         return None;
     }
     let p = read_usize_at(attr + 8);
+    let _cache = crate::memory::RegionCacheScope::new();
     let mut bytes = Vec::new();
     while bytes.len() < 0x2000 && readable(p + bytes.len(), 1) {
         let b = *((p + bytes.len()) as *const u8);
@@ -307,12 +321,14 @@ unsafe extern "system" fn create_by_class_detour(body: usize, class: usize) -> u
     };
     let comp = o(body, class);
     if comp != 0 {
-        let node = XML_NODE.with(|n| n.replace(0));
-        let mark = if node != 0 { node_attr(node).filter(|s| !s.is_empty()) } else { None };
-        if mark.is_some() {
-            note("read from XML");
-        }
-        marks::with_origin("read from XML", || marks::set(comp, mark, true));
+        let _ = std::panic::catch_unwind(|| {
+            let node = XML_NODE.with(|n| n.replace(0));
+            let mark = if node != 0 { node_attr(node).filter(|s| !s.is_empty()) } else { None };
+            if mark.is_some() {
+                note("read from XML");
+            }
+            marks::set(comp, mark, true);
+        });
     }
     comp
 }
@@ -321,38 +337,44 @@ unsafe extern "system" fn body_ser_bin_detour(body: usize, ctx: usize, ser: usiz
     let Some(o) = O_BODY_SER_BIN.get() else {
         return 0;
     };
-    let write = ser_write_flag(ser);
-    let before = if ptr_ok(body, OFF_BODY_COMPONENTS + 0x14) { crate::editor::body_comp_count(body) as usize } else { 0 };
+    let (write, before) = std::panic::catch_unwind(|| {
+        let write = ser_write_flag(ser);
+        let before = if ptr_ok(body, OFF_BODY_COMPONENTS + 0x14) { crate::editor::body_comp_count(body) as usize } else { 0 };
+        (write, before)
+    })
+    .unwrap_or((0xFF, 0));
     let r = o(body, ctx, ser, node, compact);
-    let parts = body_parts(body);
-    if write == 1 {
-        let m = marks::read(&parts);
-        in_frame(|f| f.written.push(m.clone()));
-        let Some(sig) = signature(&parts) else {
-            return r;
-        };
-        let mut bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
-        bin.retain(|(s, _)| *s != sig);
-        if m.iter().any(|m| !m.is_empty()) {
-            if bin.len() >= BINARY_KEEP {
-                bin.pop_front();
+    let _ = std::panic::catch_unwind(|| {
+        let parts = body_parts(body);
+        if write == 1 {
+            let m = marks::read(&parts);
+            in_frame(|f| f.written.push(m.clone()));
+            let Some(sig) = signature(&parts) else {
+                return;
+            };
+            let mut bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
+            bin.retain(|(s, _)| *s != sig);
+            if m.iter().any(|m| !m.is_empty()) {
+                if bin.len() >= BINARY_KEEP {
+                    bin.pop_front();
+                }
+                bin.push_back((sig, m));
             }
-            bin.push_back((sig, m));
+        } else if write == 0 {
+            let ok = r & 0xFF != 0;
+            let new = parts.get(before..).unwrap_or_default();
+            in_frame(|f| f.read.push(ok.then(|| new.to_vec())));
+            if !ok || new.is_empty() {
+                return;
+            }
+            let Some(sig) = signature(new) else { return };
+            let bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, m)) = bin.iter().rev().find(|(s, m)| *s == sig && m.len() == new.len()) {
+                new.iter().zip(m).for_each(|(&c, m)| marks::set(c, Some(m.clone()), true));
+                note("restored on a binary copy");
+            }
         }
-    } else if write == 0 {
-        let ok = r & 0xFF != 0;
-        let new = parts.get(before..).unwrap_or_default();
-        in_frame(|f| f.read.push(ok.then(|| new.to_vec())));
-        if !ok || new.is_empty() {
-            return r;
-        }
-        let Some(sig) = signature(new) else { return r };
-        let bin = BINARY.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, m)) = bin.iter().rev().find(|(s, m)| *s == sig && m.len() == new.len()) {
-            marks::with_origin("binary copy cache", || new.iter().zip(m).for_each(|(&c, m)| marks::set(c, Some(m.clone()), true)));
-            note("restored on a binary copy");
-        }
-    }
+    });
     r
 }
 
@@ -360,28 +382,35 @@ unsafe extern "system" fn body_ser_bin_detour(body: usize, ctx: usize, ser: usiz
 /// come back from there onto the parts the read made (over what the signature cache gave them).
 unsafe extern "system" fn vehicle_ser_detour(vehicle: usize, ctx: usize, ser: usize, node: usize) -> usize {
     let Some(o) = O_VEHICLE_SER.get() else { return 0 };
-    let write = ser_write_flag(ser);
-    if write > 1 || !ser_is(ser, 1, write) {
+    let write = std::panic::catch_unwind(|| {
+        let w = ser_write_flag(ser);
+        (w <= 1 && ser_is(ser, 1, w)).then_some(w)
+    })
+    .ok()
+    .flatten();
+    let Some(write) = write else {
         return o(vehicle, ctx, ser, node);
-    }
-    FRAMES.with(|s| s.borrow_mut().push(Frame::default()));
-    let r = o(vehicle, ctx, ser, node);
-    let Some(frame) = FRAMES.with(|s| s.borrow_mut().pop()) else { return r };
-    let Some(attr) = ATTR.get().and_then(|(a, _)| std::str::from_utf8(&a[..a.len() - 1]).ok()) else {
-        return r;
     };
-    if write == 1 && !frame.written.is_empty() {
-        let bytes = trailer::encode(attr, &frame.written);
-        if append(ser, &bytes) {
-            let marked = frame.written.iter().flatten().filter(|m| !m.is_empty()).count();
-            detail(false, || format!("marks: {marked} marked parts written after the vehicle data ({} bodies, {} bytes)", frame.written.len(), bytes.len()));
+    let _ = std::panic::catch_unwind(|| FRAMES.with(|s| s.borrow_mut().push(Frame::default())));
+    let r = o(vehicle, ctx, ser, node);
+    let _ = std::panic::catch_unwind(|| {
+        let Some(frame) = FRAMES.with(|s| s.borrow_mut().pop()) else { return };
+        let Some(attr) = ATTR.get().and_then(|(a, _)| std::str::from_utf8(&a[..a.len() - 1]).ok()) else {
+            return;
+        };
+        if write == 1 && !frame.written.is_empty() {
+            let bytes = trailer::encode(attr, &frame.written);
+            if append(ser, &bytes) {
+                let marked = frame.written.iter().flatten().filter(|m| !m.is_empty()).count();
+                detail(false, || format!("marks: {marked} marked parts written after the vehicle data ({} bodies, {} bytes)", frame.written.len(), bytes.len()));
+            }
+        } else if write == 0 && !frame.read.is_empty() {
+            apply(ser, attr, &frame.read);
+            if let (true, Some(tag)) = (PLAYER_SPAWN.with(Cell::get), PLAYER_TAG.get()) {
+                tag_player(&frame.read, *tag);
+            }
         }
-    } else if write == 0 && !frame.read.is_empty() {
-        apply(ser, attr, &frame.read);
-        if let (true, Some(tag)) = (PLAYER_SPAWN.with(Cell::get), PLAYER_TAG.get()) {
-            tag_player(&frame.read, *tag);
-        }
-    }
+    });
     r
 }
 
@@ -390,7 +419,7 @@ unsafe extern "system" fn vehicle_ser_detour(vehicle: usize, ctx: usize, ser: us
 fn tag_player(read: &[Option<Vec<usize>>], tag: fn(&str) -> String) {
     let firsts: Vec<usize> = read.iter().flatten().filter_map(|p| p.first().copied()).collect();
     for &c in &firsts {
-        marks::with_origin("player spawn tag", || marks::set(c, Some(tag(&marks::get(c).unwrap_or_default())), true));
+        marks::set(c, Some(tag(&marks::get(c).unwrap_or_default())), true);
     }
     note("player spawn tagged");
     detail(true, || format!("marks: a player spawned a vehicle; {} bodies tagged", firsts.len()));
@@ -471,7 +500,7 @@ unsafe fn apply(ser: usize, attr: &str, read: &[Option<Vec<usize>>]) {
     for (i, parts) in read.iter().enumerate() {
         if let (Some(p), Some(m)) = (parts, bodies.get(i)) {
             if p.len() == m.len() {
-                marks::with_origin("after the vehicle data", || p.iter().zip(m).for_each(|(&c, t)| marks::set(c, Some(t.clone()), true)));
+                p.iter().zip(m).for_each(|(&c, t)| marks::set(c, Some(t.clone()), true));
                 matched += 1;
                 marked += m.iter().filter(|t| !t.is_empty()).count();
             }
@@ -485,11 +514,13 @@ unsafe extern "system" fn factory_detour(def: usize, placement: usize, uid: usiz
     let Some(o) = O_FACTORY.get() else { return 0 };
     let comp = o(def, placement, uid);
     if comp != 0 {
-        marks::set(comp, None, true);
-        UNDO.with(|u| {
-            if let Some((_, made)) = u.borrow_mut().as_mut() {
-                made.push(comp);
-            }
+        let _ = std::panic::catch_unwind(|| {
+            marks::set(comp, None, true);
+            UNDO.with(|u| {
+                if let Some((_, made)) = u.borrow_mut().as_mut() {
+                    made.push(comp);
+                }
+            });
         });
     }
     comp
@@ -500,7 +531,7 @@ unsafe extern "system" fn clone_state_detour(dst: usize, src: usize, ser: usize,
         return 0;
     };
     let r = o(dst, src, ser, ctx);
-    marks::with_origin("clone", || marks::copy(dst, src));
+    let _ = std::panic::catch_unwind(|| marks::copy(dst, src));
     r
 }
 
@@ -513,21 +544,25 @@ unsafe extern "system" fn undo_from_comp_detour(rec: usize, src: usize, ser: usi
         return 0;
     };
     let r = o(rec, src, ser);
-    match marks::get(src) {
-        Some(m) => records().insert(rec, m),
-        None => records().remove(&rec),
-    };
+    let _ = std::panic::catch_unwind(|| {
+        match marks::get(src) {
+            Some(m) => records().insert(rec, m),
+            None => records().remove(&rec),
+        };
+    });
     r
 }
 
 unsafe extern "system" fn undo_copy_detour(dst: usize, src: usize) -> usize {
     let Some(o) = O_UNDO_COPY.get() else { return 0 };
     let r = o(dst, src);
-    let mut t = records();
-    match t.get(&src).cloned() {
-        Some(m) => t.insert(dst, m),
-        None => t.remove(&dst),
-    };
+    let _ = std::panic::catch_unwind(|| {
+        let mut t = records();
+        match t.get(&src).cloned() {
+            Some(m) => t.insert(dst, m),
+            None => t.remove(&dst),
+        };
+    });
     r
 }
 
@@ -535,13 +570,15 @@ unsafe extern "system" fn undo_apply_detour(a1: usize, a2: usize, a3: usize, a4:
     let Some(o) = O_UNDO_APPLY.get() else {
         return 0;
     };
-    let outer = UNDO.with(|u| u.replace(Some((rec, Vec::new()))));
+    let outer = std::panic::catch_unwind(|| UNDO.with(|u| u.replace(Some((rec, Vec::new()))))).ok().flatten();
     let r = o(a1, a2, a3, a4, rec, editor);
-    let made = UNDO.with(|u| u.replace(outer)).map(|(_, m)| m).unwrap_or_default();
-    let mark = records().get(&rec).cloned();
-    if mark.is_some() {
-        marks::with_origin("undo", || made.iter().for_each(|&c| marks::set(c, mark.clone(), true)));
-    }
+    let _ = std::panic::catch_unwind(|| {
+        let made = UNDO.with(|u| u.replace(outer)).map(|(_, m)| m).unwrap_or_default();
+        let mark = records().get(&rec).cloned();
+        if mark.is_some() {
+            made.iter().for_each(|&c| marks::set(c, mark.clone(), true));
+        }
+    });
     r
 }
 

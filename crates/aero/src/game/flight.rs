@@ -145,7 +145,7 @@ struct Jet {
     called: bool,
     seen_ms: u64,
 }
-static JETS: LazyLock<Mutex<HashMap<(usize, [i32; 3]), Jet>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static JETS: LazyLock<Mutex<HashMap<usize, Jet>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A nozzle queued thrust `f` (world axes) at `rel` (from the centre of mass) on `phys_obj`'s rigid body:
 /// feed its spool model and return the thrust to queue instead. None = not a nozzle we can read.
@@ -176,11 +176,14 @@ pub(crate) unsafe fn jet_sample(this: usize, phys_obj: usize, f: [f32; 3], rel: 
     let k = if linear > 0.01 { lapse / linear } else { 0.0 };
     let f = f.map(|x| (x as f64 * k) as f32);
     let n = f.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
-    let key = (read_usize_at(this + 0x58), [0, 4, 8].map(|o| read_u32_at(this + 0x18 + o) as i32));
+    let key = this;
     let now = crate::game::editor::now_ms();
     let mut jets = JETS.lock().unwrap_or_else(|p| p.into_inner());
     if jets.len() > 512 {
-        jets.clear();
+        jets.retain(|_, j| now.saturating_sub(j.seen_ms) <= 2000);
+        if jets.len() > 512 {
+            jets.clear();
+        }
     }
     let j = jets.entry(key).or_insert(Jet { spool: Default::default(), rb: 0, rel: [0.0; 3], dir: [0.0; 3], called: false, seen_ms: 0 });
     j.spool.sample(rps, n);
@@ -1562,8 +1565,27 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         st.crafts.clear();
         st.net.clear();
         st.scene = scene;
+        JETS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
+        PROP_LOADS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        ROTOR_POSES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        BUILT_HISTORY.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        NET_STREAM.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        NET_FLEX.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        crate::paint::publish_flex(HashMap::new());
+        FORCED_WATCH.store(0, Ordering::Relaxed);
+        crate::rotor::blur::on_world_reset();
+        crate::rotor::hubdraw::on_world_reset();
     }
     let Some(records) = ring(scene + OFF_SCENE_VEHICLES, 1 << 16) else {
+        FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
+        ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        crate::paint::publish_flex(HashMap::new());
         return;
     };
     let lib = st
@@ -1735,10 +1757,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.key = key;
                 craft.bodies = bodies.clone();
                 let marked = crate::marks::designations(&comps, &ptrs);
-                static ORIGIN_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if ORIGIN_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
-                    log_line(&format!("flight: vehicle {id}: marks {}", stormworks_core::marks::origins(&ptrs)));
-                }
                 craft.comp_ptrs = ptrs;
                 craft.built = Arc::default();
                 craft.stall.clear();
@@ -2432,6 +2450,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         } else {
             d.retain(|v| st.crafts.contains_key(&v.id));
         }
+    } else {
+        DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
     let mut snap = crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner());
     if stepped || fx_eye.is_none() || st.crafts.is_empty() {
@@ -2443,8 +2463,13 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     // Built poses: the arrows, the watch camera and the trails place things exactly as the game draws them.
     if want_debug || crate::game::watch::watched().is_some() || fx_eye.is_some() {
         record_builds(st.crafts.values().flat_map(|c| c.bodies.iter().copied()));
+    } else {
+        BUILT_HISTORY.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 }
+
+/// Vehicle id whose keep-active byte we forced on for the watch camera (reset on scene swap).
+static FORCED_WATCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Every spawned vehicle from the game's own list (what Lua's getVehiclePos reads; empty on a
 /// multiplayer client): rows for the ones the tick did not fly, and the watched one is kept loaded
@@ -2452,7 +2477,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
 /// shortcut: a world saved while watching keeps that vehicle active after a game restart; restore
 /// on save if that ever matters.
 unsafe fn spawned_rows(scene: usize) {
-    static FORCED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let watched = crate::game::watch::watched();
     for rec in ring(scene + OFF_SCENE_SPAWNED, 1 << 16).unwrap_or_default() {
         if !ptr_ok(rec, 0xE8) || *(rec as *const u8) != 0 {
@@ -2468,12 +2492,12 @@ unsafe fn spawned_rows(scene: usize) {
         if watched == Some(id) {
             if *keep == 0 {
                 *keep = 1;
-                FORCED.store(id, Ordering::Relaxed);
+                FORCED_WATCH.store(id, Ordering::Relaxed);
             }
-        } else if FORCED.load(Ordering::Relaxed) == id {
+        } else if FORCED_WATCH.load(Ordering::Relaxed) == id {
             // A real Keep Active block sets it again on the next tick.
             *keep = 0;
-            FORCED.store(0, Ordering::Relaxed);
+            FORCED_WATCH.store(0, Ordering::Relaxed);
         }
     }
 }

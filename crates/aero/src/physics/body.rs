@@ -636,19 +636,21 @@ impl Section {
 
 /// Crossflow drag of a round cylinder against the crossflow Mach number, below the drag crisis.
 fn crossflow_mach(mach: f64) -> f64 {
-    Curve(vec![
-        [0.0, 1.2, 0.0],
-        [0.3, 1.2, 0.0],
-        [0.7, 1.5, 0.0],
-        [0.85, 1.41, 0.0],
-        [0.95, 2.1, 0.0],
-        [1.0, 2.0, -2.0],
-        [1.3, 1.6, -0.5],
-        [2.0, 1.4, -0.1],
-        [5.0, 1.25, -0.02],
-        [10.0, 1.2, 0.0],
-    ])
-    .eval(mach)
+    static MACH: std::sync::LazyLock<Curve> = std::sync::LazyLock::new(|| {
+        Curve(vec![
+            [0.0, 1.2, 0.0],
+            [0.3, 1.2, 0.0],
+            [0.7, 1.5, 0.0],
+            [0.85, 1.41, 0.0],
+            [0.95, 2.1, 0.0],
+            [1.0, 2.0, -2.0],
+            [1.3, 1.6, -0.5],
+            [2.0, 1.4, -0.1],
+            [5.0, 1.25, -0.02],
+            [10.0, 1.2, 0.0],
+        ])
+    });
+    MACH.eval(mach)
 }
 
 pub(crate) fn crossflow_drag(mach: f64, re: f64) -> f64 {
@@ -658,18 +660,20 @@ pub(crate) fn crossflow_drag(mach: f64, re: f64) -> f64 {
         return crossflow_mach(mach);
     }
     // shortcut: the 250000 key's slope is a central difference (KSP's auto tangent is not in the repo).
-    let re_curve = Curve(vec![
-        [10000.0, 1.0, 0.0],
-        [100000.0, 1.008_333_333_333_333_3, 0.0],
-        [180000.0, 1.008_333_333_333_333_3, 0.0],
-        [250000.0, 0.666_666_666_666_666_7, -6.32e-6],
-        [300000.0, 0.25, -5e-7],
-        [500000.0, 0.208_333_333_333_333_33, 0.0],
-        [1000000.0, 0.333_333_333_333_333_3, 7e-8],
-        [10000000.0, 0.583_333_333_333_333_4, 0.0],
-    ]);
+    static RE_CURVE: std::sync::LazyLock<Curve> = std::sync::LazyLock::new(|| {
+        Curve(vec![
+            [10000.0, 1.0, 0.0],
+            [100000.0, 1.008_333_333_333_333_3, 0.0],
+            [180000.0, 1.008_333_333_333_333_3, 0.0],
+            [250000.0, 0.666_666_666_666_666_7, -6.32e-6],
+            [300000.0, 0.25, -5e-7],
+            [500000.0, 0.208_333_333_333_333_33, 0.0],
+            [1000000.0, 0.333_333_333_333_333_3, 7e-8],
+            [10000000.0, 0.583_333_333_333_333_4, 0.0],
+        ])
+    });
     let influence = if mach > 0.5 { 1.0 - (mach - 0.5) * 4.0 } else { 1.0 };
-    ((re_curve.eval(re) - 1.0) * influence + 1.0) * crossflow_mach(mach)
+    ((RE_CURVE.eval(re) - 1.0) * influence + 1.0) * crossflow_mach(mach)
 }
 
 /// Rotate `v` by the shortest rotation taking unit `from` to unit `to`.

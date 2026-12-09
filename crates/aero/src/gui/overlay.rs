@@ -605,17 +605,6 @@ impl Overlay {
             return;
         };
         let mut d = crate::marks::designations(&snap.comps, &snap.ptrs).unwrap_or_default();
-        // Diagnostics (issue #10): how this vehicle's parts got their marks, when that changes.
-        {
-            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-            static LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let o = stormworks_core::marks::origins(&snap.ptrs);
-            let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
-            if *last != o && LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
-                log_line(&format!("workbench marks: {o}"));
-            }
-            *last = o;
-        }
         // An old vehicle's role-only sub-grids: their blocks marked, so the Wing tool reaches them
         // (stored on the parts with the next edit).
         if let Ok(mut lib) = self.lib.lock() {
@@ -1611,8 +1600,7 @@ impl Overlay {
         if self.des != before {
             // The press already took the undo step, unless it changed nothing.
             if self.undo.last().is_none_or(|u| *u != self.stroke_start) {
-                self.redo.clear();
-                self.undo.push(self.stroke_start.clone());
+                self.push_undo(self.stroke_start.clone());
             }
             self.designations_changed();
         }
@@ -1774,8 +1762,7 @@ impl Overlay {
         (d.wings.clear(), d.splits.clear(), d.roles.clear(), d.foils.clear());
         (d.default_foil, d.default_fin, d.flex_prebend, self.target, self.selected, self.sel_pos) = (0, None, 0.0, 0, false, None);
         if self.des != before {
-            self.redo.clear();
-            self.undo.push(before);
+            self.push_undo(before);
             self.designations_changed();
         }
     }
@@ -1974,7 +1961,7 @@ impl Overlay {
         // What is in force for all vehicles, and for this one: a setting under one that is off does nothing.
         let fly = (hooked && on(setting(S_FLY)), hooked && self.des.sw.fly.unwrap_or(on(setting(S_FLY))));
         let props = (props_hooked && fly.0 && on(setting(S_PROPS)), props_hooked && fly.1 && self.des.sw.props.unwrap_or(on(setting(S_PROPS))));
-        let mut des = self.des.clone();
+        let mut sw = self.des.sw;
         let mut saved = false;
 
         heading(ui, "Flight");
@@ -1982,12 +1969,12 @@ impl Overlay {
             headers(ui, &SETTING_COLS, 3);
             let fly_tip = if hooked { FLY_TIP } else { "Unavailable: flight hooks failed to install (see aero.log)." };
             let props_tip = if props_hooked { PROPS_TIP } else { "Unavailable: propeller hooks failed to install (see aero.log). Using stock propellers." };
-            saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, setting(S_FLY), (hooked && host, hooked && vehicle), Some(&mut des.sw.fly));
+            saved |= setting_row(ui, 0, "Plugin flight model", fly_tip, setting(S_FLY), (hooked && host, hooked && vehicle), Some(&mut sw.fly));
             saved |= setting_row(ui, 1, "Addon and mission vehicles", ADDON_TIP, setting(S_ADDONS), (fly.0 && host, false), None);
-            saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, setting(S_PROPS), (props_hooked && fly.0 && host, props_hooked && fly.1 && vehicle), Some(&mut des.sw.props));
-            saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, setting(S_VRS), (props.0 && host, props.1 && vehicle), Some(&mut des.sw.vrs));
-            saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.ground));
-            saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut des.sw.jet));
+            saved |= setting_row(ui, 1, "Propeller and rotor model", props_tip, setting(S_PROPS), (props_hooked && fly.0 && host, props_hooked && fly.1 && vehicle), Some(&mut sw.props));
+            saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, setting(S_VRS), (props.0 && host, props.1 && vehicle), Some(&mut sw.vrs));
+            saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut sw.ground));
+            saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut sw.jet));
             const G_TIP: &str = "Simulate G-force vision effects, blackout, and damage on seated players.";
             saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(S_GFORCE), (fly.0 && host, false), None);
         }
@@ -2099,9 +2086,9 @@ impl Overlay {
             crate::settings::save();
             log_line(&format!("settings: flight model {}, propellers {}, vortex ring {}, ground effect {}", on(&ENABLED), on(&PROPS), on(&VRS), on(&GROUND)));
         }
-        if des != self.des {
+        if sw != self.des.sw {
             self.push_undo(self.des.clone());
-            self.des = des;
+            self.des.sw = sw;
             self.designations_changed();
         }
     }

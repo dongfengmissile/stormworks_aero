@@ -295,11 +295,13 @@ gl_fns! {
     CompileShader = c"glCompileShader": fn(u32);
     GetShaderiv = c"glGetShaderiv": fn(u32, u32, *mut i32);
     GetShaderInfoLog = c"glGetShaderInfoLog": fn(u32, i32, *mut i32, *mut u8);
+    DeleteShader = c"glDeleteShader": fn(u32);
     CreateProgram = c"glCreateProgram": fn() -> u32;
     AttachShader = c"glAttachShader": fn(u32, u32);
     LinkProgram = c"glLinkProgram": fn(u32);
     GetProgramiv = c"glGetProgramiv": fn(u32, u32, *mut i32);
     GetProgramInfoLog = c"glGetProgramInfoLog": fn(u32, i32, *mut i32, *mut u8);
+    DeleteProgram = c"glDeleteProgram": fn(u32);
     GetUniformLocation = c"glGetUniformLocation": fn(u32, *const i8) -> i32;
     UseProgram = c"glUseProgram": fn(u32);
     UniformMatrix4fv = c"glUniformMatrix4fv": fn(i32, i32, u8, *const f32);
@@ -308,6 +310,9 @@ gl_fns! {
     Uniform2f = c"glUniform2f": fn(i32, f32, f32);
     Uniform3f = c"glUniform3f": fn(i32, f32, f32, f32);
     Uniform4fv = c"glUniform4fv": fn(i32, i32, *const f32);
+    GenVertexArrays = c"glGenVertexArrays": fn(i32, *mut u32);
+    BindVertexArray = c"glBindVertexArray": fn(u32);
+    GetIntegerv = c"glGetIntegerv": fn(u32, *mut i32);
     GenBuffers = c"glGenBuffers": fn(i32, *mut u32);
     BindBuffer = c"glBindBuffer": fn(u32, u32);
     BufferData = c"glBufferData": fn(u32, isize, *const c_void, u32);
@@ -349,6 +354,7 @@ struct Program {
 
 struct Renderer {
     gl: Gl,
+    vao: u32,
     vbo: u32,
     ribbons: Program,
     clouds: Program,
@@ -378,10 +384,11 @@ unsafe fn make_renderer() -> Result<Renderer, String> {
     let ribbons = link(&gl, VERTEX, FRAGMENT).map_err(|e| format!("trail {e}"))?;
     let clouds = link(&gl, CLOUD_VERTEX, CLOUD_FRAGMENT).map_err(|e| format!("wing mist {e}"))?;
     let discs = link(&gl, DISC_VERTEX, DISC_FRAGMENT).map_err(|e| format!("propeller disc {e}"))?;
-    let mut vbo = 0;
+    let (mut vao, mut vbo) = (0, 0);
+    (gl.GenVertexArrays)(1, &mut vao);
     (gl.GenBuffers)(1, &mut vbo);
     log_line("effects: shaders ready");
-    Ok(Renderer { gl, vbo, ribbons, clouds, discs })
+    Ok(Renderer { gl, vao, vbo, ribbons, clouds, discs })
 }
 
 unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String> {
@@ -396,21 +403,32 @@ unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String>
             let mut buf = [0u8; 1024];
             let mut n = 0;
             (gl.GetShaderInfoLog)(s, buf.len() as i32, &mut n, buf.as_mut_ptr());
+            (gl.DeleteShader)(s);
             return Err(format!("shader compile: {}", String::from_utf8_lossy(&buf[..n.clamp(0, 1024) as usize])));
         }
         Ok(s)
     };
-    let (vs, fs) = (compile(GL_VERTEX_SHADER, vertex)?, compile(GL_FRAGMENT_SHADER, fragment)?);
+    let vs = compile(GL_VERTEX_SHADER, vertex)?;
+    let fs = match compile(GL_FRAGMENT_SHADER, fragment) {
+        Ok(s) => s,
+        Err(e) => {
+            (gl.DeleteShader)(vs);
+            return Err(e);
+        }
+    };
     let program = (gl.CreateProgram)();
     (gl.AttachShader)(program, vs);
     (gl.AttachShader)(program, fs);
     (gl.LinkProgram)(program);
+    (gl.DeleteShader)(vs);
+    (gl.DeleteShader)(fs);
     let mut ok = 0;
     (gl.GetProgramiv)(program, GL_LINK_STATUS, &mut ok);
     if ok == 0 {
         let mut buf = [0u8; 1024];
         let mut n = 0;
         (gl.GetProgramInfoLog)(program, buf.len() as i32, &mut n, buf.as_mut_ptr());
+        (gl.DeleteProgram)(program);
         return Err(format!("shader link: {}", String::from_utf8_lossy(&buf[..n.clamp(0, 1024) as usize])));
     }
     let u = |n: &CStr| (gl.GetUniformLocation)(program, n.as_ptr());
@@ -453,6 +471,7 @@ const GL_ONE: u32 = 1;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_TEXTURE0: u32 = 0x84C0;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
 
 impl Renderer {
     /// Premultiplied-alpha triangles over the lit scene; hidden behind geometry by the shader (the
@@ -489,6 +508,9 @@ impl Renderer {
             (gl.Uniform4fv)(p.u_disc_eye, 1, d.eye.as_ptr());
             (gl.Uniform4fv)(p.u_disc_box, 1, d.slab.as_ptr());
         }
+        let mut prev_vao = 0i32;
+        (gl.GetIntegerv)(GL_VERTEX_ARRAY_BINDING, &mut prev_vao);
+        (gl.BindVertexArray)(self.vao);
         (gl.ActiveTexture)(GL_TEXTURE0);
         (gl.BindTexture)(GL_TEXTURE_2D, depth);
         (gl.BindBuffer)(GL_ARRAY_BUFFER, self.vbo);
@@ -511,6 +533,7 @@ impl Renderer {
             (gl.DisableVertexAttribArray)(i as u32);
         }
         (gl.BindBuffer)(GL_ARRAY_BUFFER, 0);
+        (gl.BindVertexArray)(prev_vao as u32);
         (gl.BindTexture)(GL_TEXTURE_2D, 0);
         (gl.UseProgram)(0);
     }

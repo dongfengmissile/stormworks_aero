@@ -147,9 +147,11 @@ impl Transport for Channel {
 /// This game's part in a multiplayer session (listen server; dedicated servers are not analysed).
 pub fn role() -> Role {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    let (multi, auth) = unsafe {
-        (*((base + crate::offsets::RVA_NET_IS_MULTIPLAYER) as *const u8), *((base + crate::offsets::RVA_NET_IS_AUTHORITATIVE) as *const u8))
-    };
+    let (m_addr, a_addr) = (base.wrapping_add(crate::offsets::RVA_NET_IS_MULTIPLAYER), base.wrapping_add(crate::offsets::RVA_NET_IS_AUTHORITATIVE));
+    if base == 0 || !crate::memory::readable(m_addr, 1) || !crate::memory::readable(a_addr, 1) {
+        return Role::Off;
+    }
+    let (multi, auth) = unsafe { (*(m_addr as *const u8), *(a_addr as *const u8)) };
     match (multi != 0, auth != 0) {
         (true, true) => Role::Host,
         (true, false) => host_steam_id().map_or(Role::Off, Role::Client),
@@ -163,8 +165,10 @@ type Connect = unsafe extern "system" fn(usize, u64) -> usize;
 static O_CONNECT: OnceLock<Connect> = OnceLock::new();
 
 unsafe extern "system" fn connect_detour(net: usize, host: u64) -> usize {
-    NET.store(net, Ordering::Relaxed);
-    log_line(&format!("steam net: joining host {host}"));
+    let _ = std::panic::catch_unwind(|| {
+        NET.store(net, Ordering::Relaxed);
+        log_line(&format!("steam net: joining host {host}"));
+    });
     O_CONNECT.get().map_or(0, |o| o(net, host))
 }
 

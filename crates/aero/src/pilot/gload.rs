@@ -105,8 +105,17 @@ struct Vision {
     ms: u64,
 }
 static VISION: Mutex<Vision> = Mutex::new(Vision { dark: 0.0, desat: 0.0, red: 0.0, out: false, ms: 0 });
-/// The local pilot is out cold (key presses blocked).
+/// The local pilot is out cold (key presses blocked), and when that was last refreshed (`now_ms`)
+/// so exiting to the menu while unconscious never leaves keys stuck blocked.
 static LOCAL_OUT: AtomicBool = AtomicBool::new(false);
+static LOCAL_OUT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn clear_applied_state() {
+    APPLIED.write().unwrap_or_else(|p| p.into_inner()).clear();
+    *VISION.lock().unwrap_or_else(|p| p.into_inner()) = Vision::default();
+    LOCAL_OUT.store(false, Ordering::Relaxed);
+    LOCAL_OUT_MS.store(0, Ordering::Relaxed);
+}
 
 /// Host: one pilot's model and the seat motion it was last fed.
 struct Track {
@@ -240,14 +249,11 @@ pub(crate) unsafe fn on_tick(physics_scene: usize) {
     if host.scene != scene {
         host.tracks.clear();
         host.scene = scene;
+        clear_applied_state();
     }
     if !enabled {
-        if !host.tracks.is_empty() || LOCAL_OUT.load(Ordering::Relaxed) {
-            host.tracks.clear();
-            APPLIED.write().unwrap_or_else(|p| p.into_inner()).clear();
-            *VISION.lock().unwrap_or_else(|p| p.into_inner()) = Vision::default();
-            LOCAL_OUT.store(false, Ordering::Relaxed);
-        }
+        host.tracks.clear();
+        clear_applied_state();
         if matches!(role, Role::Client(_)) {
             let _ = stormworks_core::steamnet::Channel(GLOAD_CHANNEL).receive();
         }
@@ -290,6 +296,7 @@ fn client_tick(host_id: u64, local_id: Option<u32>) {
         None => {}
     }
     let out = vision.out;
+    LOCAL_OUT_MS.store(if out { now } else { 0 }, Ordering::Relaxed);
     if LOCAL_OUT.swap(out, Ordering::Relaxed) != out {
         log_line(if out { "g-force: you blacked out (G-LOC), as the host reports" } else { "g-force: you came round" });
     }
@@ -297,7 +304,10 @@ fn client_tick(host_id: u64, local_id: Option<u32>) {
 
 /// Host or single player: every player's seat g, model and effects.
 unsafe fn host_tick(host: &mut Host, scene: usize, local_id: Option<u32>, hosting: bool) {
-    let Some(chars) = ring(scene + OFF_SCENE_CHARACTERS, 1 << 16) else { return };
+    let Some(chars) = ring(scene + OFF_SCENE_CHARACTERS, 1 << 16) else {
+        clear_applied_state();
+        return;
+    };
     host.tick += 1;
     let tick = host.tick;
     let p = PARAMS.scaled(crate::game::flight::g_force_intensity());
@@ -352,7 +362,9 @@ unsafe fn host_tick(host: &mut Host, scene: usize, local_id: Option<u32>, hostin
     }
     drop(applied);
     let own = local_id.and_then(|id| host.tracks.get(&id)).map(|t| t.out).unwrap_or(Output { control: 1.0, ..Default::default() });
-    *VISION.lock().unwrap_or_else(|p| p.into_inner()) = Vision { dark: own.dark, desat: own.desat, red: own.red, out: own.out, ms: now_ms() };
+    let now = now_ms();
+    *VISION.lock().unwrap_or_else(|p| p.into_inner()) = Vision { dark: own.dark, desat: own.desat, red: own.red, out: own.out, ms: now };
+    LOCAL_OUT_MS.store(if own.out { now } else { 0 }, Ordering::Relaxed);
     LOCAL_OUT.store(own.out, Ordering::Relaxed);
 
     #[cfg(feature = "logging")]
@@ -444,7 +456,7 @@ static O_KEY_EVENT: OnceLock<KeyEvent> = OnceLock::new();
 /// `sim_on_key_event(.., action, state)`: this machine's player presses nothing while out cold.
 unsafe extern "system" fn key_event_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, action: i32, state: i32) -> usize {
     let Some(&orig) = O_KEY_EVENT.get() else { return 0 };
-    if state != 0 && LOCAL_OUT.load(Ordering::Relaxed) {
+    if state != 0 && LOCAL_OUT.load(Ordering::Relaxed) && now_ms().saturating_sub(LOCAL_OUT_MS.load(Ordering::Relaxed)) <= STALE_MS {
         return 0;
     }
     orig(s, a2, a3, a4, a5, action, state)

@@ -520,7 +520,7 @@ pub fn parse_def(text: &str) -> Def {
                     slide: tag.int0("constraint_type") == 1,
                     range: tag.num("constraint_range_of_motion").unwrap_or(0.0),
                     extender: tag.get("extender_name").filter(|n| !n.is_empty()).map(str::to_string),
-                    flags: tag.int0("flags") as u32,
+                    flags: tag.num::<i64>("flags").unwrap_or(0) as u32,
                 });
             }
             ("constraint_pos_parent", false) => {
