@@ -220,7 +220,7 @@ pub(crate) static JET_SMOKE: AtomicBool = AtomicBool::new(true);
 type JetTick = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 static ORIGINAL_JET_TICK: OnceLock<JetTick> = OnceLock::new();
 /// The part's own "Spawn Particles" option: gates only the tick's smoke, strip and splash emitters.
-const OFF_JET_SPAWN_PARTICLES: usize = 0x4D8;
+const OFF_JET_SPAWN_PARTICLES: usize = 0x4b8;
 
 /// `jet_engine_tick` (every jet part, sim thread; all register arguments are integers): with the
 /// smoke off, the part's particle option reads 0 for this call only. It is saved with the vehicle,
@@ -545,7 +545,7 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
 }
 
 /// `physics_scene_queue_set_activate(scene, physics object)` (knowledge/vehicle-model.md, "Sleep").
-const RVA_QUEUE_ACTIVATE: usize = 0x001A_7810;
+const RVA_QUEUE_ACTIVATE: usize = 0x1af5f0;
 const QUEUE_ACTIVATE_PROLOGUE: [u8; 24] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x48, 0x8D, 0x79, 0x30, 0xB9, 0x18];
 /// A rotating-hub rotor's hub physics object; its btRigidBody, and there the activation state
 /// (i32: 2 asleep, 3 wants to sleep, 4 never sleeps) and the time it has been still (f64).

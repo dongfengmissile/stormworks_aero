@@ -19,20 +19,20 @@ use crate::physics::prop::Hub;
 
 /// Chunk mesh builder pass A (0x4A6D70) at its shape-0 test, pass B (0x4A5A10) where it loads the
 /// surface; both keep the component in r15 and the surface in rsi (build `22e792753489`).
-const RVA_PASS_A: usize = 0x004A_703B;
+const RVA_PASS_A: usize = 0x506a7b;
 const PASS_A_BYTES: [u8; 10] = [0x83, 0x7E, 0x38, 0x00, 0x0F, 0x84, 0xB2, 0x0A, 0x00, 0x00];
-const RVA_PASS_A_NEXT: usize = 0x004A_7AF7;
-const RVA_PASS_A_BACK: usize = 0x004A_7045;
-const RVA_PASS_B: usize = 0x004A_5CDF;
+const RVA_PASS_A_NEXT: usize = 0x507537;
+const RVA_PASS_A_BACK: usize = 0x506a85;
+const RVA_PASS_B: usize = 0x50571f;
 const PASS_B_BYTES: [u8; 8] = [0x48, 0x8B, 0x34, 0xD0, 0x44, 0x8B, 0x46, 0x08];
-const RVA_PASS_B_NEXT: usize = 0x004A_67BD;
-const RVA_PASS_B_BACK: usize = 0x004A_5CE7;
+const RVA_PASS_B_NEXT: usize = 0x5061ff;
+const RVA_PASS_B_BACK: usize = 0x505727;
 /// `body_rebuild_dirty_chunks(body, ctx, grid)` (the workbench's grid toggle, editor event 68).
-const RVA_REBUILD: usize = 0x004A_5650;
+const RVA_REBUILD: usize = 0x505090;
 const REBUILD_PROLOGUE: [u8; 24] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC];
 /// Editor: build context (`E+8`), grid-lines setting byte pointer (`E+0xE38`).
 const OFF_EDITOR_CTX: usize = 0x8;
-const OFF_EDITOR_GRID: usize = 0xE38;
+const OFF_EDITOR_GRID: usize = 0xe70;
 /// Surface record: orientation, shape.
 const OFF_SURF_ORIENT: usize = 0xC;
 const OFF_SURF_SHAPE: usize = 0x38;

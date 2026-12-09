@@ -464,7 +464,7 @@ pub(crate) unsafe fn install() {
 // --- Blade width row in the part's configuration panel (knowledge/editor-ui.md "Component
 // configuration panel").
 
-pub(crate) const RVA_PROP_PANEL: usize = 0x0034_5070;
+pub(crate) const RVA_PROP_PANEL: usize = 0x3a6470;
 pub(crate) const PROP_PANEL_PROLOGUE: [u8; 24] =
     [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC9, 0x48];
 pub(crate) static ORIGINAL_PROP_PANEL: std::sync::OnceLock<PartPanel> = std::sync::OnceLock::new();
@@ -479,7 +479,7 @@ static HUB: DropdownRow = DropdownRow::new();
 static BLADES: DropdownRow = DropdownRow::new();
 /// The game's Blade Count row is added when this byte of the def's mesh object is set
 /// (`cmp byte [*def+0x580], 0` at `0x3450A6` on `22e792753489`, these bytes) [high].
-const BLADE_ROW_TEST: usize = 0x0034_50A6;
+const BLADE_ROW_TEST: usize = 0x3a64a6;
 const BLADE_ROW_TEST_BYTES: [u8; 7] = [0x44, 0x38, 0xA0, 0x80, 0x05, 0x00, 0x00];
 /// Rotor blade stiffness, % of a typical blade's.
 static STIFF: SliderRow = SliderRow::new();

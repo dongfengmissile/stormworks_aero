@@ -111,7 +111,7 @@ static ANGLE: SliderRow = SliderRow::new();
 /// A sliding joint's workbench offset, metres.
 static OFFSET: SliderRow = SliderRow::new();
 
-pub(crate) const RVA_JOINT_PANEL: usize = 0x0035_B0D0;
+pub(crate) const RVA_JOINT_PANEL: usize = 0x3bbfb0;
 pub(crate) const JOINT_PANEL_PROLOGUE: [u8; 24] =
     [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xD0, 0x00, 0x00];
 pub(crate) static ORIGINAL_JOINT_PANEL: OnceLock<PartPanel> = OnceLock::new();

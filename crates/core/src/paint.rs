@@ -86,7 +86,7 @@ const MESH_IBO: usize = 0x64;
 const MESH_STRIDE: usize = 0x54;
 const MESH_VCOUNT: usize = 0x58;
 const MESH_ICOUNT: usize = 0x5C;
-const BODY_CHUNK_TABLES: [usize; 2] = [0x540, 0x588];
+const BODY_CHUNK_TABLES: [usize; 2] = [0x4e8, 0x530];
 const MAX_CHUNK_ITEMS: u32 = 8192;
 /// Extra draws per frame at most (each stalled run is one).
 /// Grid lines left unpainted split the runs, roughly one per painted block.

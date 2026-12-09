@@ -8,7 +8,7 @@ use super::{f64_at, ENABLED, PROPS_HOOKED, VRS};
 use crate::game::editor::ptr_ok;
 use crate::logging::log_line;
 use crate::math::{v3, V3};
-use crate::memory::read_u32_at;
+use crate::memory::{read_u32_at, read_usize_at};
 use crate::offsets::*;
 use crate::physics::model::LiveBody;
 use crate::state::MODULE_BASE;
@@ -208,7 +208,7 @@ pub(crate) fn poll_host_link() {
 
 /// Net client, per body: the last pose the host sent and the motion between the last two.
 pub(super) struct NetBody {
-    /// `body + OFF_BODY_NET_STAMP` of that pose; when it arrived (`STEP`).
+    /// Newest keyframe `host_tick` of that pose; when it arrived (`STEP`).
     stamp: u32,
     arrived: u64,
     /// Ticks between the last two poses: also how far the drawn pose lags the host.
@@ -219,29 +219,50 @@ pub(super) struct NetBody {
     omega: V3,
 }
 
-/// Net client: the last pose the host sent for `body` (CoM and axes), from `OFF_BODY_NET_POSE`.
-/// The drawn pose `lb` places the CoM in the body's frame.
-unsafe fn sent_pose(body: usize, lb: &LiveBody) -> Option<(V3, [V3; 3])> {
-    let at = body + OFF_BODY_NET_POSE;
-    if !ptr_ok(at, 128) {
+/// Net client: newest keyframe `(host_tick, com, rot)` for `body` from its transform-stream keyframe
+/// ring (`OFF_BODY_NET_KEYS`). Child bodies store relative poses in the ring, so they use the
+/// world-space drawn pose at `OFF_BODY_NET_DRAWN` when valid (falling back to `lb`).
+unsafe fn sent_pose(body: usize, lb: &LiveBody) -> Option<(u32, V3, [V3; 3])> {
+    let ring = body + OFF_BODY_NET_KEYS;
+    if !ptr_ok(ring, 20) {
         return None;
     }
-    let m: [f64; 16] = std::array::from_fn(|k| f64_at(at + 8 * k));
+    let ptr = read_usize_at(ring);
+    let cap = read_u32_at(ring + 8);
+    let head = read_u32_at(ring + 12);
+    let count = read_u32_at(ring + 16);
+    if ptr == 0 || cap == 0 || count == 0 || count > cap || cap > 1024 {
+        return None;
+    }
+    let idx = (head.wrapping_add(count - 1)) % cap;
+    let entry = ptr + idx as usize * BODY_NET_KEY_STRIDE;
+    if !ptr_ok(entry, BODY_NET_KEY_STRIDE) {
+        return None;
+    }
+    let stamp = read_u32_at(entry);
+    let is_child = *((entry + 0x88) as *const u8) != 0;
+    let mat_at = if !is_child {
+        entry + 8
+    } else if ptr_ok(body + OFF_BODY_NET_DRAWN, 0x81) && *((body + OFF_BODY_NET_DRAWN_VALID) as *const u8) != 0 {
+        body + OFF_BODY_NET_DRAWN
+    } else {
+        return Some((stamp, lb.com, lb.rot));
+    };
+    let m: [f64; 16] = std::array::from_fn(|k| f64_at(mat_at + 8 * k));
     if !m.iter().all(|x| x.is_finite()) {
         return None;
     }
     let rot = [v3(m[0], m[1], m[2]), v3(m[4], m[5], m[6]), v3(m[8], m[9], m[10])];
     let d = lb.com - lb.trans;
     let com = v3(m[12], m[13], m[14]) + rot[0] * d.dot(lb.rot[0]) + rot[1] * d.dot(lb.rot[1]) + rot[2] * d.dot(lb.rot[2]);
-    Some((com, rot))
+    Some((stamp, com, rot))
 }
 
 /// Net client: velocity and spin of `body` from the poses the host sent. The drawn pose glides
 /// from one sent pose to the next over the interval between their stamps, so the change between
 /// the last two, over that interval, is how the drawn body moves now.
 pub(super) unsafe fn sent_motion(net: &mut HashMap<usize, NetBody>, body: usize, lb: &LiveBody, step: u64) -> (V3, V3) {
-    let stamp = read_u32_at(body + OFF_BODY_NET_STAMP);
-    let Some((com, rot)) = sent_pose(body, lb) else { return (V3::ZERO, V3::ZERO) };
+    let Some((stamp, com, rot)) = sent_pose(body, lb) else { return (V3::ZERO, V3::ZERO) };
     let e = net.entry(body).or_insert(NetBody { stamp, arrived: step, interval: 0, com, rot, vel: V3::ZERO, omega: V3::ZERO });
     if stamp != e.stamp {
         let ticks = stamp.wrapping_sub(e.stamp);
