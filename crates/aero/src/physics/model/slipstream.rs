@@ -1,0 +1,448 @@
+//! Propeller/rotor units, flap stops, slipstream tube, pitch helpers, and live propwash.
+
+use std::f64::consts::PI;
+
+use super::{atmosphere, LiveBody, Model};
+use crate::math::{v3, V3};
+
+/// One propeller or rotor part.
+#[derive(Clone, Debug)]
+pub struct PropUnit {
+    pub comp: usize,
+    pub body: u32,
+    /// Blade-plane centre and spin axis, the part's x and z axes (cyclic): aero body frame.
+    pub hub: V3,
+    pub axis: V3,
+    pub ex: V3,
+    pub ez: V3,
+    /// Spin for positive shaft speed: mirrored parts turn the other way (`force_emitter_draw`).
+    pub spin: f64,
+    pub def: crate::defs::PropDef,
+    /// Blade width, x the part's own (`Designations::widths`).
+    pub width: f64,
+    /// Propeller blades (cambered, helical twist, rigid), else rotor: the choice, or `def.airscrew`.
+    pub airscrew: bool,
+    /// Rotor hub type (`Designations::hubs`) and blade stiffness (`Designations::stiffness`).
+    pub hub_type: Option<crate::physics::prop::Hub>,
+    pub stiffness: f64,
+    /// Lag damping, x the hub's own (`Designations::lag_damping`).
+    pub lag_damping: f64,
+}
+
+/// A propeller's live state, read from the game each step.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PropLive {
+    /// Shaft speed (game units: the blades turn `w · rotation_speed` rev/s).
+    pub w: f64,
+    /// Blade pitch −1..1 (blade angle 0.75·pitch rad, as drawn) and the cyclic inputs.
+    pub pitch: f64,
+    pub cyclic: [f64; 2],
+    pub blades: u32,
+    pub length: f64,
+    pub reversed: bool,
+    /// The hinge turns the hub against the shaft speed's sign (`blur::hinge_against`).
+    pub flip: bool,
+}
+
+/// A propeller's forces this step (world frame).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PropOut {
+    pub force: V3,
+    pub at: V3,
+    /// Moment about the hub: in-plane (P-factor, hub stiffness) and the air's torque on the spin axis.
+    pub moment: V3,
+    pub axial: V3,
+    pub thrust: f64,
+    /// The air's torque against the spin (N·m) and the spin direction it was computed for.
+    pub torque: f64,
+    pub spin: f64,
+    pub omega: f64,
+    /// Quasi-steady inflow (m/s) the disc's inflow lags towards: the total, then its momentum
+    /// baseline and vortex ring increment with their time constants (s), and the ring depth (0..1).
+    pub v_target: f64,
+    pub v_base: f64,
+    pub tau: f64,
+    pub v_ring: f64,
+    pub tau_ring: f64,
+    pub vrs: f64,
+    /// Blade angle at 0.75 R (rad, collective only) and the stalled share of the blades (0..1).
+    pub blade_angle: f64,
+    pub stalled: f64,
+    /// The plane the blade tips ride in (`prop::PropForce::axis`, world, unit) and the blades'
+    /// coning toward the part's own shaft (`PropUnit::axis`), rad (`prop::Prop::coning`).
+    pub disc: V3,
+    pub cone: f64,
+    /// The part of `cone` the blades bend through rather than turn at the hub (`prop::Prop::bend_of`).
+    pub bend: f64,
+    /// First harmonic of each blade's torque round the disc (`prop::PropForce::lag_harm`), world.
+    pub lag_harm: V3,
+    /// Rotors on their flap stops: the part of `moment` the stops carry (world), and the blades'
+    /// gyroscopic stiffness (`prop::Prop::gyro`), for `stops_implicit`.
+    pub stop: V3,
+    pub gyro: f64,
+}
+
+/// The flap stops' moment `stop` (world, `PropOut::stop`) as an implicit step of `dt` s takes it.
+/// On the stops the disc goes with the shaft, so they carry the blades' whole gyroscopic moment, a
+/// damper of `gyro` (N·I_b·Ω) on the airframe's turn across the shaft: on a light airframe far too
+/// stiff for an explicit 60 Hz step (a 2 t UH-1-like build: about 100/s, the roll rate flipped
+/// every tick). Implicit Euler scales it by 1/(1 + dt·gyro/I), I the airframe's inertia about the
+/// moment (`inertia`: `Model::inertia`, aero body frame; `to_aero` turns a world axial vector into it).
+pub fn stops_implicit(stop: V3, gyro: f64, inertia: [f64; 6], to_aero: impl Fn(V3) -> V3, dt: f64) -> V3 {
+    if !(stop.len() > 0.0) || !(gyro > 0.0) {
+        return stop;
+    }
+    let n = to_aero(stop).norm();
+    let [ix, iy, iz, ixy, iyz, ixz] = inertia;
+    let i = n.x * (ix * n.x + ixy * n.y + ixz * n.z) + n.y * (ixy * n.x + iy * n.y + iyz * n.z) + n.z * (ixz * n.x + iyz * n.y + iz * n.z);
+    stop * (1.0 / (1.0 + dt * gyro / i.max(1.0)))
+}
+
+/// Shaft inertia per unit of the game's slot mass, kg·m². The shaft network conserves slot
+/// mass × speed (`vehicle_shaft_network_step` 0x4C02A0), so a torque removes `Q·dt / (2π·I)`.
+/// The game has no torque unit, so this is a choice: set so an aircraft propeller at its best static
+/// pitch drains about half of what the game's own model takes for the same thrust (`T/1500` momentum
+/// per tick). Matching the game there (2.4) stalled engines at coarse pitch on take-off, where stalled
+/// blades take ~3x the power per thrust; at half, load passes the game's from about 50 m/s (it follows
+/// power, the game's follows thrust). Smaller rotors load the shaft less still.
+/// shortcut: one factor for all propellers; retune from players' readings.
+const SHAFT_INERTIA: f64 = 4.8;
+/// Rotor blades (not propellers, so not tail rotors) take twice that load: the factor at which a
+/// propeller at its best static pitch matches the game's own load. The engine that held a hover
+/// before needs more throttle, and a collective pull or a stalled disc shows in the drive.
+const ROTOR_SHAFT_INERTIA: f64 = 2.4;
+
+/// A propeller's slipstream this tick, world frame: a tube behind the disc that speeds up from
+/// `v0 + vi` at the disc to `v0 + 2·vi` far behind, and narrows to keep its flow (momentum theory).
+#[derive(Clone, Copy, Debug)]
+pub struct Slipstream {
+    pub hub: V3,
+    /// Thrust direction: the tube runs the other way.
+    pub axis: V3,
+    pub radius: f64,
+    /// Flight speed along the axis and the induced speed at the disc, m/s.
+    pub v0: f64,
+    pub vi: f64,
+}
+
+impl Slipstream {
+    /// The air's speed along the tube and the tube's radius, `x` m behind the disc.
+    pub fn section(&self, x: f64) -> (f64, f64) {
+        let speed = self.v0 + self.vi * (1.0 + x / (x * x + self.radius * self.radius).sqrt());
+        (speed, self.radius * ((self.v0 + self.vi) / speed).sqrt())
+    }
+
+    /// The slipstream as line segments for the F9 view: (from, to, opacity 0..1, thickness px).
+    /// Rings along the narrowing tube and streamlines that twist with the swirl (`circ` = r·vθ, m²/s,
+    /// signed about the thrust axis), with bright bands drifting downstream over `time` (s).
+    /// Brightest at the disc, fading to nothing 8 radii behind (the wash itself has no end).
+    pub fn wash_lines(&self, circ: f64, time: f64) -> Vec<(V3, V3, f32, f32)> {
+        use std::f64::consts::TAU;
+        const RINGS: usize = 8;
+        const AROUND: usize = 24;
+        const LINES: usize = 6;
+        const STEPS: usize = 32;
+        let len = 8.0 * self.radius;
+        // A weak wash (idling, or cruising: a few m/s over the free stream) is fainter, but stays
+        // readable; full strength from 30 m/s over the free stream.
+        let strength = 0.5 + 0.5 * (2.0 * self.vi / 30.0).clamp(0.0, 1.0);
+        let side = if self.axis.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) };
+        let e1 = self.axis.cross(side).norm();
+        let e2 = self.axis.cross(e1);
+        let at = |x: f64, r: f64, th: f64| self.hub - self.axis * x + (e1 * th.cos() + e2 * th.sin()) * r;
+        let fade = |x: f64| (1.0 - x / len).max(0.0).powf(1.5);
+        let mut out = Vec::with_capacity(RINGS * AROUND + LINES * STEPS);
+        for i in 0..RINGS {
+            let x = len * i as f64 / RINGS as f64;
+            let r = self.section(x).1;
+            for k in 0..AROUND {
+                out.push((at(x, r, TAU * k as f64 / AROUND as f64), at(x, r, TAU * (k + 1) as f64 / AROUND as f64), (0.8 * strength * fade(x)) as f32, 2.0));
+            }
+        }
+        let dx = len / STEPS as f64;
+        // Bands a radius and a half apart, drifting at a quarter of the wash's speed (readable, not a flicker).
+        let drift = 0.25 * (self.v0 + 2.0 * self.vi) * time;
+        for j in 0..LINES {
+            let mut th = TAU * j as f64 / LINES as f64;
+            let mut prev = at(0.0, 0.75 * self.radius, th);
+            for i in 1..=STEPS {
+                let x = dx * i as f64;
+                let (speed, tube) = self.section(x);
+                let r = 0.75 * tube;
+                // The air turns vθ/r = circ/r² while it moves `speed` along the tube.
+                th += circ / (r * r * speed) * dx;
+                let p = at(x, r, th);
+                let band = 0.5 + 0.5 * (TAU * (x - drift) / (1.5 * self.radius)).cos();
+                out.push((prev, p, (strength * fade(x - 0.5 * dx) * (0.4 + 0.6 * band)) as f32, 2.5));
+                prev = p;
+            }
+        }
+        out
+    }
+
+    /// Inside the tube at world point `p`: the air's speed along it there and the radial vector from the axis.
+    pub fn at(&self, p: V3) -> Option<(f64, V3)> {
+        let d = p - self.hub;
+        let x = -d.dot(self.axis);
+        if x <= 0.0 {
+            return None; // ahead of the disc
+        }
+        let rv = d + self.axis * x;
+        let (speed, tube) = self.section(x);
+        (rv.len() <= tube).then_some((speed, rv))
+    }
+}
+
+/// Propeller blade angle at 0.75 R per unit pitch input, rad: full input feathers the blades at
+/// 90°. The game's own is 0.75 (43°, `knowledge/vehicle-model.md`); `blur` draws ours.
+pub const BLADE_PITCH_RAD: f64 = std::f64::consts::FRAC_PI_2;
+/// Rotor blade angle at 0.75 R at full collective up and down, rad: the pitch stops of a real
+/// head (a rotor feathered to 90° has no use). Linear either side of 0 (flat blades); the drawn
+/// heads' swashplates are built for this whole range plus full cyclic (`hubmodel`).
+pub const ROTOR_PITCH_UP: f64 = 20.0 * std::f64::consts::PI / 180.0;
+pub const ROTOR_PITCH_DOWN: f64 = 6.0 * std::f64::consts::PI / 180.0;
+
+/// Blade angle at 0.75 R for collective input `p` (−1..1): rotor blades (`airscrew` false)
+/// between their stops, propeller blades to feathering.
+pub fn blade_pitch(p: f64, airscrew: bool) -> f64 {
+    let p = p.clamp(-1.0, 1.0);
+    if airscrew {
+        BLADE_PITCH_RAD * p
+    } else if p >= 0.0 {
+        ROTOR_PITCH_UP * p
+    } else {
+        ROTOR_PITCH_DOWN * p
+    }
+}
+
+/// The blade angle as drawn in the part's frame for collective `p`: `blade_pitch`, its stops
+/// mirrored when the shaft turns backwards (`back`), as `prop_live` flies it: the mirror-image
+/// rotor, whose climb range is negative collective.
+pub fn drawn_pitch(p: f64, airscrew: bool, back: bool) -> f64 {
+    if back {
+        -blade_pitch(-p, airscrew)
+    } else {
+        blade_pitch(p, airscrew)
+    }
+}
+
+/// Cyclic blade angle per unit input, rad.
+pub const CYCLIC_RAD: f64 = 0.2;
+
+
+impl Model {
+    /// Shaft speed drop per tick per N·m of our blades' torque: the part's slot mass is
+    /// `max_force/1000 · blades/8` (blade parts), shaft torque = blade torque × `rotation_speed`.
+    pub fn prop_load(&self, k: usize, blades: u32) -> f64 {
+        let d = &self.props[k].def;
+        let mass = d.max_force / 1000.0 * blades.clamp(2, 8) as f64 / 8.0;
+        let inertia = if self.props[k].airscrew { SHAFT_INERTIA } else { ROTOR_SHAFT_INERTIA };
+        if mass > 0.0 {
+            d.rotation_speed / (60.0 * 2.0 * PI * inertia * mass)
+        } else {
+            0.0
+        }
+    }
+
+    /// The pitch input (−1..1, blade angle 0.75·p rad) where part `k` makes the most static
+    /// sea-level thrust at blade speed `rps`: the knee where the blades stall and thrust levels
+    /// off (more pitch then costs power for no thrust). Returns (pitch, thrust N, power W, blade stall share there).
+    pub fn prop_peak(&self, k: usize, blades: u32, length: f64, rps: f64) -> Option<(f64, f64, f64, f64)> {
+        let u = &self.props[k];
+        if !(rps > 0.0) || u.def.rotation_speed <= 0.0 {
+            return None;
+        }
+        let mut best: Option<(f64, PropOut)> = None;
+        for i in 1..=100 {
+            let p = i as f64 * 0.01;
+            let o = self.prop_settled(k, blades, length, rps, p, 0.0);
+            match &best {
+                // Past the stall thrust levels off while power keeps climbing: stop at the knee.
+                Some((_, b)) if o.stalled > 0.0 && o.thrust < 1.005 * b.thrust => break,
+                Some((_, b)) if o.thrust <= b.thrust => {}
+                _ => best = Some((p, o)),
+            }
+        }
+        best.map(|(p, o)| (p, o.thrust, o.torque * o.omega, o.stalled))
+    }
+
+    /// Part `k` at sea level with its inflow settled: blade speed `rps`, pitch input `pitch`,
+    /// flying along its thrust axis at `speed` m/s.
+    pub fn prop_settled(&self, k: usize, blades: u32, length: f64, rps: f64, pitch: f64, speed: f64) -> PropOut {
+        let u = &self.props[k];
+        let mut lb = LiveBody {
+            origin: V3::ZERO,
+            rot: [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)],
+            trans: v3(0.0, 100.0, 0.0),
+            com: V3::ZERO,
+            vel: V3::ZERO,
+            omega: V3::ZERO,
+            wind: V3::ZERO,
+        };
+        lb.vel = lb.dir_to_world(u.axis).norm() * speed;
+        let s = PropLive { w: rps / u.def.rotation_speed, pitch, cyclic: [0.0; 2], blades, length, reversed: false, flip: false };
+        // Bisect the inflow: more inflow, less thrust, so `v_target − v` falls with v. (Fixed-point
+        // iteration oscillates near zero thrust.)
+        let vtip = 2.0 * PI * rps * self.prop_geom(k, blades, length).radius;
+        let (mut lo, mut hi) = (-0.5 * vtip, 0.5 * vtip);
+        for _ in 0..50 {
+            let mid = 0.5 * (lo + hi);
+            if self.prop_live(k, &lb, &s, mid, false).v_target > mid {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        self.prop_live(k, &lb, &s, 0.5 * (lo + hi), false)
+    }
+
+    /// Blade geometry at the part's blade count and length.
+    pub fn prop_geom(&self, k: usize, blades: u32, length: f64) -> crate::physics::prop::Prop {
+        let d = &self.props[k].def;
+        let s = crate::defs::PropDef::scale(length);
+        crate::physics::prop::Prop {
+            radius: d.radius * s,
+            hub: d.root * s,
+            chord: d.chord * s * self.props[k].width,
+            blades: blades.clamp(2, 8),
+            foil: if self.props[k].airscrew { 2 } else { 4 }, // NACA 2412 propellers, NACA 0012 rotors
+            propeller: self.props[k].airscrew,
+            hub_type: self.props[k].hub_type,
+            stiffness: self.props[k].stiffness,
+        }
+    }
+
+    /// The lead-lag of rotor `k` (None: propellers and teetering heads).
+    pub fn prop_lag(&self, k: usize, blades: u32, length: f64) -> Option<crate::rotor::lag::Params> {
+        crate::rotor::lag::Params::of(&self.prop_geom(k, blades, length), self.props[k].lag_damping)
+    }
+
+    /// Forces of propeller `k` on body pose `lb` at mean inflow `v` (m/s).
+    /// A stopped rotor's drawn coning and bend (`PropOut::cone`, `bend`), shaft upright: for a body
+    /// that is asleep and steps no physics.
+    pub fn prop_rest(&self, k: usize, s: &PropLive) -> (f64, f64) {
+        let geom = self.prop_geom(k, s.blades, s.length);
+        let cone = geom.coning(0.0, 0.0, 9.81);
+        let turn = if s.reversed { -1.0 } else { 1.0 };
+        (cone * turn, geom.bend_of(cone) * turn)
+    }
+
+    pub fn prop_live(&self, k: usize, lb: &LiveBody, s: &PropLive, v: f64, vrs: bool) -> PropOut {
+        let u = &self.props[k];
+        let geom = self.prop_geom(k, s.blades, s.length);
+        let at = lb.to_world(u.hub);
+        let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
+        let air = lb.wind - (lb.vel + lb.omega.cross(at - lb.com));
+        let atm = atmosphere(at.y);
+        // Turning backwards (a counter-rotating rotor on a reversing gearbox) it is the mirror-image rotor:
+        // left-handed blades at the opposite pitch, so thrust follows sign(speed · pitch) as in the game.
+        // The game has no left-handed blades, so the trailing edge leading is not held against it.
+        let back = s.w < 0.0;
+        let spin = u.spin * if back { -1.0 } else { 1.0 } * if s.flip { -1.0 } else { 1.0 };
+        // Its pitch stops are mirrored too: negative collective is its climb range (`ROTOR_PITCH_UP`).
+        let beta = blade_pitch(if back { -s.pitch } else { s.pitch }, u.airscrew);
+        let mut cyclic = V3::ZERO;
+        if u.def.rotor() {
+            let t = lb.dir_to_world(u.ex) * s.cyclic[0] + lb.dir_to_world(u.ez) * s.cyclic[1];
+            cyclic = axis.cross(t) * (CYCLIC_RAD * spin);
+        }
+        let flow = crate::physics::prop::PropFlow {
+            rate: lb.omega,
+            axis,
+            spin,
+            omega: 2.0 * PI * s.w.abs() * u.def.rotation_speed,
+            pitch: beta,
+            cyclic,
+            air,
+            rho: atm.rho,
+            a: atm.a,
+        };
+        // "Coaxial" rotors are one disc with a power output on top for a second rotor.
+        let f = geom.forces(&flow, v);
+        let q = geom.inflow(&flow, &f, v, vrs);
+        // The thrust and coning act along `axis`, which is the part's shaft turned round when reversed.
+        let cone = geom.coning(f.thrust, flow.omega, 9.81 * axis.y);
+        let turn = if s.reversed { -1.0 } else { 1.0 };
+        PropOut {
+            force: f.force,
+            at,
+            moment: f.moment,
+            axial: axis * f.moment.dot(axis),
+            thrust: f.thrust,
+            torque: f.torque,
+            spin,
+            omega: flow.omega,
+            v_target: q.base + q.ring,
+            v_base: q.base,
+            tau: q.tau,
+            v_ring: q.ring,
+            tau_ring: q.tau_ring,
+            vrs: q.depth,
+            blade_angle: flow.pitch,
+            stalled: f.stalled,
+            disc: f.axis,
+            cone: cone * turn,
+            bend: geom.bend_of(cone) * turn,
+            lag_harm: f.lag_harm,
+            stop: f.stop,
+            gyro: geom.gyro(flow.omega),
+        }
+    }
+
+    /// The slipstream of propeller `k` (None for rotors, and when it is stopped or windmilling).
+    /// `v`: induced speed at the disc, m/s.
+    pub fn slipstream(&self, k: usize, lb: &LiveBody, s: &PropLive, v: f64) -> Option<Slipstream> {
+        let u = &self.props[k];
+        let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
+        let hub = lb.to_world(u.hub);
+        let v0 = (lb.vel + lb.omega.cross(hub - lb.com) - lb.wind).dot(axis).max(0.0);
+        let radius = self.prop_geom(k, s.blades, s.length).radius;
+        (u.airscrew && v > 0.5 && radius > 0.0).then_some(Slipstream { hub, axis, radius, v0, vi: v })
+    }
+
+    /// Rolling moment (world, N·m) the propeller's rotating slipstream puts on the wing and tail
+    /// cells inside it: it opposes the torque reaction. Momentum theory, constant circulation: the
+    /// wake carries the torque as swirl, r·vθ = Q / (ρ·V_disc·πR²). A cell meets the swirl as a
+    /// change of angle of attack at the wake's speed; its lift slope is that of a wing as wide as
+    /// the tube, and it stalls at cl 1.2. Never more than Q: that is all the swirl there is.
+    /// NACA TN 1146 measured 40-50 % cancelled by wing + fuselage on a low-wing single without its tail.
+    pub fn swirl_recovery(&self, slip: &Slipstream, bodies: &[LiveBody], out: &PropOut) -> V3 {
+        if !(out.torque > 1.0) || bodies.is_empty() {
+            return V3::ZERO;
+        }
+        let (axis, radius) = (slip.axis, slip.radius);
+        let rho = atmosphere(slip.hub.y).rho;
+        let circ = out.torque / (rho * (slip.v0 + slip.vi) * PI * radius * radius);
+        // Per panel: how far behind the disc it sits, and the moment the full swirl would give it.
+        let mut parts: Vec<(f64, f64)> = Vec::new();
+        for p in self.panels.iter().filter(|p| !p.cells.is_empty()) {
+            let b = &bodies[self.panel_body(p).min(bodies.len() - 1)];
+            let n = b.dir_to_world(p.n);
+            let cell_area = p.area / p.cells.len() as f64;
+            let ar = 2.0 * radius / p.mac.max(0.05);
+            let slope = 2.0 * PI * ar / (ar + 2.0);
+            let mut m = 0.0;
+            for &c in &p.cells {
+                let Some((speed, rv)) = slip.at(b.to_world(crate::physics::body::aero_pos(self.grid.cell(c)))) else { continue };
+                let r = rv.len().max(1e-6);
+                // The air turns the way the blades do: along spin·(axis × r).
+                let swirl = axis.cross(rv) * (out.spin * circ / (r * r.max(0.2 * radius)));
+                let cl = (slope * swirl.dot(n) / speed).clamp(-1.2, 1.2);
+                let f = n * (0.5 * rho * speed * speed * cl * cell_area);
+                m += rv.cross(f).dot(axis) * out.spin;
+            }
+            if m != 0.0 {
+                parts.push((-(b.to_world(p.centroid) - slip.hub).dot(axis), m));
+            }
+        }
+        // Front to back: each surface meets only the swirl the ones ahead of it left.
+        parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut left = out.torque;
+        for (_, m) in parts {
+            left -= (m * left / out.torque).clamp(-left, left);
+        }
+        // Against the torque reaction (−spin·Q about the axis) only; `left` never passes zero, so at
+        // most all of it: a design with enough surface in the slipstream straightens it completely.
+        axis * ((out.torque - left).clamp(0.0, out.torque) * out.spin)
+    }
+}
