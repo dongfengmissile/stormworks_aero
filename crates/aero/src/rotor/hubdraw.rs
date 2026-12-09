@@ -204,6 +204,7 @@ pub(crate) unsafe fn strip_base(def: usize, evq: usize) {
     STRIPPED.lock().unwrap_or_else(|p| p.into_inner()).remove(&def);
     PARTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&def);
     BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).remove(&def);
+    heads().retain(|k, _| k.def != def);
     if !readable(def, OFF_DEF_MESH1 + 0xA0) || read_usize_at(def + 0x40) != 0 || evq < PTR_MIN || !loader_ok() {
         return;
     }

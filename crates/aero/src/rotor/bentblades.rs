@@ -82,6 +82,7 @@ struct Blob {
 pub(crate) unsafe extern "system" fn finalize_detour(def: usize, fs: usize, evq: usize, a4: usize, a5: usize, a6: usize) -> usize {
     let Some(orig) = ORIGINAL_FINALIZE.get() else { return 0 };
     let r = orig(def, fs, evq, a4, a5, a6);
+    let _ = std::panic::catch_unwind(|| crate::rotor::blur::forget_def(def));
     let _ = std::panic::catch_unwind(|| build(def, evq));
     let _ = std::panic::catch_unwind(|| crate::rotor::hubdraw::strip_base(def, evq));
     r

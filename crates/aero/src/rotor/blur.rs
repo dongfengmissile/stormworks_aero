@@ -305,17 +305,26 @@ pub(crate) struct PropInfo {
     pub(crate) heavy: bool,
 }
 
+type PropInfos = HashMap<usize, (u64, Option<Arc<PropInfo>>)>;
+static PROP_INFOS: LazyLock<Mutex<PropInfos>> = LazyLock::new(Default::default);
+static PROP_INFO_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Forget cached draw data for an earlier definition at `def` (`bentblades::finalize_detour`).
+pub(crate) fn forget_def(def: usize) {
+    PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner()).remove(&def);
+}
+
 /// A propeller definition's draw data, read from its files on a worker thread the first time:
 /// None until then, or if it is not a propeller with blades.
 pub(crate) fn prop_info(def: usize) -> Option<Arc<PropInfo>> {
-    type Infos = HashMap<usize, Option<Arc<PropInfo>>>;
-    static INFOS: LazyLock<Mutex<Infos>> = LazyLock::new(Default::default);
     static LIB: OnceLock<Option<Mutex<crate::defs::Library>>> = OnceLock::new();
-    let mut infos = INFOS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(s) = infos.get(&def) {
+    let mut infos = PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, s)) = infos.get(&def) {
         return s.clone();
     }
-    infos.insert(def, None);
+    let gen = PROP_INFO_GEN.fetch_add(1, Ordering::Relaxed);
+    infos.insert(def, (gen, None));
+    drop(infos);
     let name = unsafe { crate::game::editor::def_name(def) }?;
     let heavy = name.rsplit(['/', '\\']).next().is_some_and(|n| n.starts_with("heavy"));
     let _ = std::thread::Builder::new().name("aero-disc".into()).spawn(move || {
@@ -333,7 +342,10 @@ pub(crate) fn prop_info(def: usize) -> Option<Arc<PropInfo>> {
             log_line(&format!("rotor blur: {name}: {text}; mast from {:.2} m", p.mast_base));
             Arc::new(PropInfo { disc, mast_base: p.mast_base, airscrew, blade_height: p.blade_height, heavy })
         });
-        INFOS.lock().unwrap_or_else(|p| p.into_inner()).insert(def, info);
+        let mut infos = PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner());
+        if infos.get(&def).is_some_and(|(g, _)| *g == gen) {
+            infos.insert(def, (gen, info));
+        }
     });
     None
 }

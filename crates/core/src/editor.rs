@@ -104,10 +104,10 @@ unsafe fn comp_of(names: &mut HashMap<usize, String>, (def, pos, rot, body, mirr
 /// Components (in `Model::comps` order), body pointers, component pointers.
 pub unsafe fn vehicle_comps(vehicle: usize) -> Option<(Vec<Comp>, Vec<usize>, Vec<usize>)> {
     let (raw, bodies, ptrs) = read_vehicle_raw(vehicle)?;
-    let mut game = GAME.lock().unwrap_or_else(|p| p.into_inner());
+    let mut names = HashMap::new();
     let mut comps = Vec::with_capacity(raw.len());
     for (r, &ptr) in raw.into_iter().zip(&ptrs) {
-        comps.push(comp_of(&mut game.names, r, ptr)?);
+        comps.push(comp_of(&mut names, r, ptr)?);
     }
     Some((comps, bodies, ptrs))
 }
@@ -190,12 +190,10 @@ pub unsafe fn def_string(def: usize, off: usize) -> Option<String> {
     std::str::from_utf8(bytes).ok().map(str::to_string)
 }
 
-struct GameThread {
-    last_hash: u64,
-    names: HashMap<usize, String>,
-}
-
-static GAME: std::sync::LazyLock<Mutex<GameThread>> = std::sync::LazyLock::new(|| Mutex::new(GameThread { last_hash: 0, names: HashMap::new() }));
+/// Hash of the last workbench snapshot (`on_tick`). Definition names are cached only per snapshot
+/// or vehicle read: Stormworks frees and re-allocates every `ComponentDef` on world load, reusing
+/// addresses from the previous world, so a process-wide `def* -> name` map mislabels parts.
+static LAST_HASH: AtomicU64 = AtomicU64::new(0);
 
 fn mul4(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     std::array::from_fn(|k| (0..4).map(|j| a[k / 4 * 4 + j] * b[j * 4 + k % 4]).sum())
@@ -323,14 +321,14 @@ pub unsafe fn on_tick(editor: usize) {
     // New parts (paste, undo) and marks the game moved count as changes too.
     ptrs.iter().for_each(|&p| mix(p as u64));
     mix(crate::marks::GEN.load(Ordering::Relaxed));
-    let mut game = GAME.lock().unwrap_or_else(|p| p.into_inner());
-    if h == game.last_hash {
+    if h == LAST_HASH.load(Ordering::Relaxed) {
         return;
     }
+    let mut names = HashMap::new();
     let mut comps = Vec::with_capacity(raw.len());
     for (r, &ptr) in raw.into_iter().zip(&ptrs) {
         let def = r.0;
-        let Some(c) = comp_of(&mut game.names, r, ptr) else {
+        let Some(c) = comp_of(&mut names, r, ptr) else {
             if REJECTS.fetch_add(1, Ordering::Relaxed) < 3 {
                 // Evidence for re-checking OFF_DEF_NAME after a game update.
                 let dump = |o: usize| {
@@ -346,8 +344,7 @@ pub unsafe fn on_tick(editor: usize) {
         };
         comps.push(c);
     }
-    game.last_hash = h;
-    drop(game);
+    LAST_HASH.store(h, Ordering::Relaxed);
     let gen = SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
     if gen <= 3 || gen % 100 == 0 {
         let sample: Vec<String> = comps.iter().take(4).map(|c| format!("{}@{:?}", c.def, c.pos)).collect();
