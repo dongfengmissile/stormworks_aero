@@ -873,6 +873,7 @@ pub(crate) fn poll_host_link() {
     if link.role != role {
         HOST_KNOWN.store(false, Ordering::Relaxed);
         if !matches!(role, Role::Client(_)) {
+            NET_STREAM.lock().unwrap_or_else(|p| p.into_inner()).clear();
             NET_FLEX.lock().unwrap_or_else(|p| p.into_inner()).clear();
         }
         link.hellos = 0;
@@ -1237,10 +1238,12 @@ fn flex_stream_sample(
     match idx {
         Some(i) => {
             let a = &q[i];
-            if a.0.abs_diff(want) > 25 || a.1.len() != n_active {
+            // Host sends resting wings every FLEX_REST_MS (500 ms = ~30 ticks); tolerate 60 ticks
+            // (1.0 s) so resting wings never fall back to local simulation between rest heartbeats.
+            if a.0.abs_diff(want) > 60 || a.1.len() != n_active {
                 return None;
             }
-            if let Some(b) = q.get(i + 1).filter(|b| b.1.len() == n_active && b.0 > a.0 && b.0 - a.0 <= 25) {
+            if let Some(b) = q.get(i + 1).filter(|b| b.1.len() == n_active && b.0 > a.0 && b.0 - a.0 <= 45) {
                 let t = (want - a.0) as f32 / (b.0 - a.0) as f32;
                 let out = a
                     .1
@@ -1260,7 +1263,7 @@ fn flex_stream_sample(
         }
         None => {
             let first = q.front()?;
-            (first.0.abs_diff(want) <= 25 && first.1.len() == n_active).then(|| first.1.clone())
+            (first.0.abs_diff(want) <= 60 && first.1.len() == n_active).then(|| first.1.clone())
         }
     }
 }
@@ -1268,6 +1271,9 @@ fn flex_stream_sample(
 /// This game is a multiplayer client: the host flies the vehicles, bodies here only follow its poses.
 pub(crate) fn net_client() -> bool {
     let base = MODULE_BASE.load(Ordering::Relaxed);
+    if base == 0 || !ptr_ok(base + RVA_NET_IS_MULTIPLAYER, 2) {
+        return false;
+    }
     unsafe { *((base + RVA_NET_IS_MULTIPLAYER) as *const u8) != 0 && *((base + RVA_NET_IS_AUTHORITATIVE) as *const u8) == 0 }
 }
 
@@ -1576,6 +1582,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
         crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
         crate::paint::publish_flex(HashMap::new());
+        crate::paint::on_world_reset();
         FORCED_WATCH.store(0, Ordering::Relaxed);
         crate::rotor::blur::on_world_reset();
         crate::rotor::hubdraw::on_world_reset();
@@ -1761,6 +1768,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.built = Arc::default();
                 craft.stall.clear();
                 craft.flex.clear();
+                craft.flex_prebend_coll = false;
                 craft.warned = false;
                 spawn_build(lib.clone(), comps, marked, key, craft.built.clone(), id);
             }

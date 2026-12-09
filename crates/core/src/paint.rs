@@ -16,12 +16,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 use crate::logging::log_line;
-use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
+use crate::memory::{read_u32_at, read_usize_at, readable, RegionCacheScope, PTR_MIN};
 use crate::voxel::{colour_runs, groups, triangle_voxels, Group};
 
 pub type ChunkDraw = unsafe extern "system" fn(
@@ -126,13 +126,16 @@ pub unsafe fn install_flex() {
         log_line(&format!("depth_chunk_draw_item prologue mismatch at {depth_at:#x}; shadow pass unbent"));
     }
     let dyn_at = base + crate::offsets::RVA_BODY_DRAW_DYNAMIC;
-    if crate::hook::verify(dyn_at, &crate::offsets::BODY_DRAW_DYNAMIC_PROLOGUE) {
+    let pipes_at = base + crate::offsets::RVA_BODY_DRAW_PIPES;
+    if crate::hook::verify(dyn_at, &crate::offsets::BODY_DRAW_DYNAMIC_PROLOGUE)
+        && crate::hook::verify(pipes_at, &crate::offsets::BODY_DRAW_PIPES_PROLOGUE)
+    {
         match crate::hook::install("body dynamic mesh flex", dyn_at, &[], body_draw_dynamic_detour as *mut std::ffi::c_void, &ORIGINAL_BODY_DRAW) {
             Ok(()) => log_line(&format!("body dynamic mesh flex hook installed ({dyn_at:#x})")),
             Err(e) => log_line(&e),
         }
     } else {
-        log_line(&format!("body_draw_dynamic prologue mismatch at {dyn_at:#x}; moving meshes unbent"));
+        log_line(&format!("body_draw_dynamic/pipes prologue mismatch at {dyn_at:#x}/{pipes_at:#x}; moving meshes unbent"));
     }
     let wheel_at = base + crate::offsets::RVA_WHEEL_TICK;
     if crate::hook::verify(wheel_at, &crate::offsets::WHEEL_TICK_PROLOGUE) {
@@ -577,6 +580,7 @@ pub unsafe extern "system" fn depth_draw_detour(a1: usize, mesh: usize, first: u
     let flex_slot = usize::from(in_editor);
     let flex_vis_dyn = flex_slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
     let flex_vis_any = flex_vis_dyn || FLEX_STATIC_ACTIVE.load(Ordering::Relaxed);
+    let _ = std::panic::catch_unwind(|| sync_flex_world());
     if !crate::unload::STOP.load(Ordering::Relaxed) && mesh >= PTR_MIN && flex_vis_any && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed) {
         if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| prepare_flex(flex_slot, mesh, first, count, flex_vis_dyn)) {
             if let Some(sh) = shadow {
@@ -639,8 +643,9 @@ pub unsafe extern "system" fn chunk_draw_detour(
     let flex_vis_any = flex_vis_dyn || FLEX_STATIC_ACTIVE.load(Ordering::Relaxed);
     let flex_enabled = !crate::unload::STOP.load(Ordering::Relaxed) && flex_vis_any && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed);
     if !flex_enabled {
-        clear_flex_cache();
+        let _ = std::panic::catch_unwind(|| clear_flex_cache());
     } else if mesh >= PTR_MIN {
+        let _ = std::panic::catch_unwind(|| sync_flex_world());
         if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| prepare_flex(flex_slot, mesh, first, count, flex_vis_dyn)) {
             if let Some(sh) = shadow {
                 for (k, slot) in mesh_copy.iter_mut().enumerate() {
@@ -914,7 +919,16 @@ static FLEX_VISUAL: AtomicBool = AtomicBool::new(true);
 /// Host-authoritative physics toggle: whether wheel raycasts follow dynamic wing flex (else static pre-bend only).
 static FLEX_WHEEL_DYNAMIC: AtomicBool = AtomicBool::new(true);
 static FLEX_VERSION: AtomicU64 = AtomicU64::new(0);
+static FLEX_WORLD_GEN: AtomicU64 = AtomicU64::new(0);
 static FLEX_IBO_BITS: [[AtomicU64; 64]; 2] = [[const { AtomicU64::new(0) }; 64], [const { AtomicU64::new(0) }; 64]];
+/// Bullet `btCompoundShape` pointers whose child transforms already received static wing pre-bend.
+static PREBENT_COMPOUNDS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Default::default);
+
+/// World reload / scene swap: invalidate cached GPU shadow VBOs and pre-bent collision records.
+pub fn on_world_reset() {
+    FLEX_WORLD_GEN.fetch_add(1, Ordering::Relaxed);
+    PREBENT_COMPOUNDS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
 
 /// Set whether dynamic flight wing-flex visuals are rendered (Display setting; never changes physics).
 pub fn set_flex_visual(on: bool) {
@@ -937,6 +951,7 @@ pub fn publish_workbench_flex(body_flex: HashMap<usize, FlexBody>) {
 }
 
 fn publish_flex_slot(slot: usize, body_flex: HashMap<usize, FlexBody>) {
+    let _cache = RegionCacheScope::new();
     let mut map: HashMap<u32, FlexBody> = HashMap::new();
     let mut by_body: HashMap<usize, FlexBody> = HashMap::new();
     let mut by_phys: HashMap<usize, FlexBody> = HashMap::new();
@@ -1021,6 +1036,17 @@ struct ShadowMesh {
 thread_local! {
     /// Keyed by `(mesh_ptr, orig_vbo)` so recycled GL IDs never alias across meshes.
     static SHADOW_CACHE: RefCell<HashMap<(usize, u32), ShadowMesh>> = RefCell::new(HashMap::new());
+    static TLS_FLEX_WORLD_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+unsafe fn sync_flex_world() {
+    let gen = FLEX_WORLD_GEN.load(Ordering::Relaxed);
+    TLS_FLEX_WORLD_GEN.with(|g| {
+        if g.get() != gen {
+            g.set(gen);
+            clear_flex_cache();
+        }
+    });
 }
 
 unsafe fn delete_shadow(gl: &Gl, sm: &ShadowMesh) {
@@ -1203,6 +1229,33 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
     if !FLEX_ACTIVE[slot].load(Ordering::Relaxed) || (!vis_dyn && !FLEX_STATIC_ACTIVE.load(Ordering::Relaxed)) {
         return orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10);
     }
+    let mut drew = false;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        body_draw_dynamic_inner(orig, body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10, slot, vis_dyn, &mut drew)
+    })) {
+        Ok(r) => r,
+        Err(_) if !drew => orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10),
+        Err(_) => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn body_draw_dynamic_inner(
+    orig: BodyDrawDynamic,
+    body: usize,
+    queue: usize,
+    mat_cur: *const [f64; 16],
+    mat_prev: *const [f64; 16],
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
+    slot: usize,
+    vis_dyn: bool,
+    drew: &mut bool,
+) -> usize {
     let fb = FLEX_STATE[slot]
         .lock()
         .ok()
@@ -1233,12 +1286,15 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
         }
     });
     if !has_wing_bend {
+        *drew = true;
         return orig(body, queue, &cur_base.0, &prev_base.0, a5, a6, a7, a8, a9, a10);
     }
 
+    let _cache = RegionCacheScope::new();
     // Body with flexing wings: run pipes/ropes helper, then per-component dynamic draw with local flex.
     let pipes_addr = crate::state::MODULE_BASE.load(Ordering::SeqCst) + crate::offsets::RVA_BODY_DRAW_PIPES;
     let draw_pipes: BodyDrawPipes = std::mem::transmute(pipes_addr);
+    *drew = true;
     draw_pipes(body, queue, &cur_base.0, &prev_base.0);
 
     let Some(comps) = crate::editor::ring(body + crate::offsets::OFF_BODY_DYNAMIC_COMPONENTS, 1 << 20) else {
@@ -1258,8 +1314,15 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
         if vtbl < PTR_MIN || !readable(vtbl + 0x460, 0x20) {
             continue;
         }
-        let has_draw: unsafe extern "system" fn(usize) -> u8 = std::mem::transmute(read_usize_at(vtbl + 0x460));
-        let lod_skip: unsafe extern "system" fn(usize) -> u8 = std::mem::transmute(read_usize_at(vtbl + 0x468));
+        let has_draw_ptr = read_usize_at(vtbl + 0x460);
+        let lod_skip_ptr = read_usize_at(vtbl + 0x468);
+        let comp_draw_ptr = read_usize_at(vtbl + 0x470);
+        let extra_draw_ptr = read_usize_at(vtbl + 0x478);
+        if has_draw_ptr < PTR_MIN || lod_skip_ptr < PTR_MIN {
+            continue;
+        }
+        let has_draw: unsafe extern "system" fn(usize) -> u8 = std::mem::transmute(has_draw_ptr);
+        let lod_skip: unsafe extern "system" fn(usize) -> u8 = std::mem::transmute(lod_skip_ptr);
         let pos = [
             read_u32_at(comp + crate::offsets::OFF_COMP_POS) as i32,
             read_u32_at(comp + crate::offsets::OFF_COMP_POS + 4) as i32,
@@ -1268,7 +1331,7 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
         let p = [pos[0] as f32 * 0.25, pos[1] as f32 * 0.25, pos[2] as f32 * 0.25];
         let wing = find_component_wing(pos, p, &fb.wings).map(|wi| &fb.wings[wi]);
 
-        if has_draw(comp) != 0 && ((a7 as u8) != 0 || lod_skip(comp) == 0) {
+        if comp_draw_ptr >= PTR_MIN && has_draw(comp) != 0 && ((a7 as u8) != 0 || lod_skip(comp) == 0) {
             let r = |k: usize| read_u32_at(comp + crate::offsets::OFF_COMP_ROT + k * 4) as i32 as f64;
             let local: [f64; 16] = [
                 r(0), r(1), r(2), 0.0,
@@ -1292,7 +1355,7 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
                 }
                 None => (AlignedMat4(mul_row4(&local, &cur_base.0)), AlignedMat4(mul_row4(&local, &prev_base.0))),
             };
-            let comp_draw: ClassDraw = std::mem::transmute(read_usize_at(vtbl + 0x470));
+            let comp_draw: ClassDraw = std::mem::transmute(comp_draw_ptr);
             comp_draw(
                 comp,
                 queue,
@@ -1306,8 +1369,8 @@ pub unsafe extern "system" fn body_draw_dynamic_detour(
                 a10,
             );
         }
-        if (a6 as u8) != 0 {
-            let extra_draw: unsafe extern "system" fn(usize, usize, *const [f64; 16]) = std::mem::transmute(read_usize_at(vtbl + 0x478));
+        if (a6 as u8) != 0 && extra_draw_ptr >= PTR_MIN {
+            let extra_draw: unsafe extern "system" fn(usize, usize, *const [f64; 16]) = std::mem::transmute(extra_draw_ptr);
             let extra_m = AlignedMat4(match wing {
                 Some(w) => {
                     let (th, ta) = if vis_dyn { (w.tip_h, w.tip_alpha) } else { (w.static_h, 0.0) };
@@ -1404,54 +1467,55 @@ pub unsafe extern "system" fn wheel_tick_detour(
         || comp < PTR_MIN
         || phys_obj < PTR_MIN
         || body_origin.is_null()
-        || !readable(body_origin as usize, 12)
-        || !readable(comp, 0x30)
-        || !readable(phys_obj + crate::offsets::OFF_OBJ_WORLD, 128)
     {
         return orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
     }
-    let fb = FLEX_STATE[0]
-        .lock()
-        .ok()
-        .and_then(|s| s.by_phys.as_ref()?.get(&phys_obj).cloned());
-    let Some(fb) = fb else {
-        return orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
-    };
+    let adjusted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _cache = RegionCacheScope::new();
+        if !readable(body_origin as usize, 12) || !readable(comp, 0x30) || !readable(phys_obj + crate::offsets::OFF_OBJ_WORLD, 128) {
+            return None;
+        }
+        let fb = FLEX_STATE[0]
+            .lock()
+            .ok()
+            .and_then(|s| s.by_phys.as_ref()?.get(&phys_obj).cloned())?;
 
-    let dyn_wheel = FLEX_WHEEL_DYNAMIC.load(Ordering::Relaxed);
-    let pos = [
-        read_u32_at(comp + crate::offsets::OFF_COMP_POS) as i32,
-        read_u32_at(comp + crate::offsets::OFF_COMP_POS + 4) as i32,
-        read_u32_at(comp + crate::offsets::OFF_COMP_POS + 8) as i32,
-    ];
-    let p = [pos[0] as f32 * 0.25, pos[1] as f32 * 0.25, pos[2] as f32 * 0.25];
-    let wing_m = find_component_wing(pos, p, &fb.wings).and_then(|wi| {
-        let w = &fb.wings[wi];
-        let (th, ta) = if dyn_wheel { (w.tip_h, w.tip_alpha) } else { (w.static_h, 0.0) };
-        (th.abs() > 1e-4 || ta.abs() > 1e-4).then(|| wing_local_flex_mat(w, p, th, ta))
-    });
-    let ride_m = (if dyn_wheel { fb.ride } else { fb.static_ride }).map(|r| r.map(|v| v as f64));
-    let flex_grid = match (wing_m, ride_m) {
-        (Some(wm), Some(rm)) => Some(mul_row4(&wm, &rm)),
-        (Some(wm), None) => Some(wm),
-        (None, Some(rm)) => Some(rm),
-        (None, None) => None,
-    };
-    let Some(flex_grid) = flex_grid else {
-        return orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
-    };
+        let dyn_wheel = FLEX_WHEEL_DYNAMIC.load(Ordering::Relaxed);
+        let pos = [
+            read_u32_at(comp + crate::offsets::OFF_COMP_POS) as i32,
+            read_u32_at(comp + crate::offsets::OFF_COMP_POS + 4) as i32,
+            read_u32_at(comp + crate::offsets::OFF_COMP_POS + 8) as i32,
+        ];
+        let p = [pos[0] as f32 * 0.25, pos[1] as f32 * 0.25, pos[2] as f32 * 0.25];
+        let wing_m = find_component_wing(pos, p, &fb.wings).and_then(|wi| {
+            let w = &fb.wings[wi];
+            let (th, ta) = if dyn_wheel { (w.tip_h, w.tip_alpha) } else { (w.static_h, 0.0) };
+            (th.abs() > 1e-4 || ta.abs() > 1e-4).then(|| wing_local_flex_mat(w, p, th, ta))
+        });
+        let ride_m = (if dyn_wheel { fb.ride } else { fb.static_ride }).map(|r| r.map(|v| v as f64));
+        let flex_grid = match (wing_m, ride_m) {
+            (Some(wm), Some(rm)) => Some(mul_row4(&wm, &rm)),
+            (Some(wm), None) => Some(wm),
+            (None, Some(rm)) => Some(rm),
+            (None, None) => None,
+        }?;
 
-    let o_f32 = [body_origin.read_unaligned(), body_origin.add(1).read_unaligned(), body_origin.add(2).read_unaligned()];
-    let o = [o_f32[0] as f64, o_f32[1] as f64, o_f32[2] as f64];
-    let world_ptr = (phys_obj + crate::offsets::OFF_OBJ_WORLD) as *mut [f64; 16];
-    let orig_world = world_ptr.read_unaligned();
-    let flex_world = mul_row4(&grid_flex_to_com(&flex_grid, o), &orig_world);
-    if !flex_world.iter().all(|v| v.is_finite()) {
-        return orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
+        let o_f32 = [body_origin.read_unaligned(), body_origin.add(1).read_unaligned(), body_origin.add(2).read_unaligned()];
+        let o = [o_f32[0] as f64, o_f32[1] as f64, o_f32[2] as f64];
+        let world_ptr = (phys_obj + crate::offsets::OFF_OBJ_WORLD) as *mut [f64; 16];
+        let orig_world = world_ptr.read_unaligned();
+        let flex_world = mul_row4(&grid_flex_to_com(&flex_grid, o), &orig_world);
+        flex_world.iter().all(|v| v.is_finite()).then_some((world_ptr, orig_world, flex_world))
+    }))
+    .ok()
+    .flatten();
+    if let Some((world_ptr, orig_world, flex_world)) = adjusted {
+        let _guard = WorldMatGuard { at: world_ptr, orig: orig_world };
+        world_ptr.write_unaligned(flex_world);
+        orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25)
+    } else {
+        orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25)
     }
-    let _guard = WorldMatGuard { at: world_ptr, orig: orig_world };
-    world_ptr.write_unaligned(flex_world);
-    orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25)
 }
 
 /// Apply static wing pre-bend ONCE to each body's Bullet `btCompoundShape` child transforms
@@ -1459,7 +1523,12 @@ pub unsafe extern "system" fn wheel_tick_detour(
 /// drawn, then rebuild Bullet's `m_dynamicAabbTree` + local AABBs via `setLocalScaling(1, 1, 1)`.
 /// Returns the number of Bullet child shapes deformed.
 pub unsafe fn apply_static_prebend_collision(body_flex: &HashMap<usize, FlexBody>) -> usize {
+    let _cache = RegionCacheScope::new();
     let expected_vt = crate::state::MODULE_BASE.load(Ordering::SeqCst) + crate::offsets::RVA_BT_COMPOUND_SHAPE_VTABLE;
+    let mut prebent = PREBENT_COMPOUNDS.lock().unwrap_or_else(|p| p.into_inner());
+    if prebent.len() > 4096 {
+        prebent.clear();
+    }
     let mut total_moved = 0usize;
     for (&body, fb) in body_flex {
         if body < PTR_MIN || (fb.wings.is_empty() && fb.ride.is_none()) {
@@ -1473,7 +1542,7 @@ pub unsafe fn apply_static_prebend_collision(body_flex: &HashMap<usize, FlexBody
             continue;
         }
         let compound = read_usize_at(obj + crate::offsets::OFF_OBJ_COMPOUND_SHAPE);
-        if compound < PTR_MIN || !readable(compound, 0xC0) || read_usize_at(compound) != expected_vt {
+        if compound < PTR_MIN || !readable(compound, 0xC0) || read_usize_at(compound) != expected_vt || prebent.contains(&compound) {
             continue;
         }
         let n_children = read_u32_at(compound + 0x24) as i32;
@@ -1519,10 +1588,14 @@ pub unsafe fn apply_static_prebend_collision(body_flex: &HashMap<usize, FlexBody
         }
         if body_moved > 0 && readable(expected_vt + 0x28, 8) {
             // Rebuild every child's AABB, the btDbvt dynamic AABB tree, and compound local AABB.
-            let set_scaling: unsafe extern "system" fn(usize, *const f64) = std::mem::transmute(read_usize_at(expected_vt + 0x28));
-            let one = AlignedVec4([1.0, 1.0, 1.0, 0.0]);
-            set_scaling(compound, one.0.as_ptr());
-            total_moved += body_moved;
+            let set_scaling_ptr = read_usize_at(expected_vt + 0x28);
+            if set_scaling_ptr >= PTR_MIN {
+                let set_scaling: unsafe extern "system" fn(usize, *const f64) = std::mem::transmute(set_scaling_ptr);
+                let one = AlignedVec4([1.0, 1.0, 1.0, 0.0]);
+                set_scaling(compound, one.0.as_ptr());
+                prebent.insert(compound);
+                total_moved += body_moved;
+            }
         }
     }
     total_moved
@@ -1873,6 +1946,9 @@ unsafe fn rebuild_shadow(gl: &Gl, sm: &mut ShadowMesh, wings: &[FlexWing], geom_
 /// Returns `Some((optional_shadow_draw, optional_ride_mat4))` when this chunk has active wing flex.
 /// Never modifies Stormworks' own VBO, IBO, or mesh struct.
 unsafe fn prepare_flex(slot: usize, mesh: usize, first: u32, count: u32, dynamic: bool) -> Option<(Option<ShadowDraw>, Option<[f32; 16]>)> {
+    if !readable(mesh, 112) {
+        return None;
+    }
     let ibo = read_u32_at(mesh + MESH_IBO);
     let orig_vbo = read_u32_at(mesh + MESH_VBO);
     if orig_vbo == 0 || ibo == 0 {

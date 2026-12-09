@@ -2174,8 +2174,6 @@ impl Overlay {
             return;
         };
         let stiff = crate::game::flight::wing_flex_stiffness();
-        let states = m.flex_static_states(self.flex_load_g as f64, stiff);
-        let lbs = m.workbench_live_bodies();
         let key = (
             Arc::as_ptr(&m) as usize,
             self.flex_load_g.to_bits(),
@@ -2183,7 +2181,13 @@ impl Overlay {
             (self.des.flex_prebend as f32).to_bits(),
             self.mech_posed,
         );
-        if self.flex_pub_key != Some(key) {
+        let need_pub = self.flex_pub_key != Some(key);
+        if !need_pub && !self.flex_show_conn {
+            return;
+        }
+        let states = m.flex_static_states(self.flex_load_g as f64, stiff);
+        let lbs = m.workbench_live_bodies();
+        if need_pub {
             self.flex_pub_key = Some(key);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hash::hash(&key, &mut h);
@@ -2224,8 +2228,7 @@ impl Overlay {
             let deformed = deform_preview_faces(&m, &self.faces, &states, &lbs);
             view::render(&deformed, &|i| color(i), &self.cam, VIEW_W, VIEW_H)
         } else {
-            let faces = self.faces.clone();
-            view::render(&faces, &|i| color(i), &self.cam, VIEW_W, VIEW_H)
+            view::render(&self.faces, &|i| color(i), &self.cam, VIEW_W, VIEW_H)
         };
         self.img = Some(img);
         self.upload = true;
