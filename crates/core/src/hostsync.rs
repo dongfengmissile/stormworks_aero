@@ -32,7 +32,6 @@ const HELLO: u8 = 1;
 const STATE: u8 = 2;
 const MOTION: u8 = 3;
 const GLOAD: u8 = 4;
-const FLEX: u8 = 5;
 /// Hello every second until the host answers (it may still be loading the world), then rarely: a
 /// host that restarted its plugin has forgotten who said hello.
 const HELLO_FAST_MS: u64 = 1000;
@@ -212,49 +211,6 @@ pub fn parse_gload(m: &[u8]) -> Option<Vec<GState>> {
     })
 }
 
-/// One active wing's live aeroelastic state as a host sends it: tip bending (m), tip twist (rad),
-/// flutter index (`u8` in 0.01 steps, 0..=2.55), and strain (`u8` in 0.01 steps, 0..=2.55).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FlexSample {
-    pub tip_h: f32,
-    pub tip_alpha: f32,
-    pub flutter: u8,
-    pub strain: u8,
-}
-
-/// One vehicle's live wing flex states in active-wing order.
-pub fn flex_frame(vehicle: u32, wings: &[FlexSample]) -> Vec<u8> {
-    let n = wings.len().min(u16::MAX as usize);
-    let mut p = Vec::with_capacity(6 + 10 * n);
-    p.extend_from_slice(&vehicle.to_le_bytes());
-    p.extend_from_slice(&(n as u16).to_le_bytes());
-    for w in &wings[..n] {
-        p.extend_from_slice(&w.tip_h.to_le_bytes());
-        p.extend_from_slice(&w.tip_alpha.to_le_bytes());
-        p.extend_from_slice(&[w.flutter, w.strain]);
-    }
-    frame(FLEX, &p)
-}
-
-/// `flex_frame`'s vehicle id and per-wing states; None for malformed or non-finite samples.
-pub fn parse_flex(m: &[u8]) -> Option<(u32, Vec<FlexSample>)> {
-    let Some((FLEX, [a, b, c, d, n0, n1, rest @ ..])) = parse(m) else { return None };
-    let n = u16::from_le_bytes([*n0, *n1]) as usize;
-    if rest.len() != 10 * n {
-        return None;
-    }
-    let mut out = Vec::with_capacity(n);
-    for ch in rest.chunks_exact(10) {
-        let tip_h = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-        let tip_alpha = f32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
-        if !tip_h.is_finite() || !tip_alpha.is_finite() {
-            return None;
-        }
-        out.push(FlexSample { tip_h, tip_alpha, flutter: ch[8], strain: ch[9] });
-    }
-    Some((u32::from_le_bytes([*a, *b, *c, *d]), out))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,19 +339,5 @@ mod tests {
         assert!(parse_gload(&m[..m.len() - 1]).is_none());
         assert!(parse_gload(&motion_frame(1, &[])).is_none());
         assert!(parse_motion(&m).is_none());
-    }
-
-    #[test]
-    fn flex_round_trip() {
-        let f = [
-            FlexSample { tip_h: 0.235, tip_alpha: -0.042, flutter: 120, strain: 85 },
-            FlexSample { tip_h: -0.11, tip_alpha: 0.015, flutter: 0, strain: 12 },
-        ];
-        let m = flex_frame(42, &f);
-        assert_eq!(parse_flex(&m).unwrap(), (42, f.to_vec()));
-        assert_eq!(parse_flex(&flex_frame(7, &[])).unwrap(), (7, vec![]));
-        assert!(parse_flex(&m[..m.len() - 1]).is_none());
-        assert!(parse_flex(&motion_frame(42, &[])).is_none());
-        assert!(parse_flex(&flex_frame(1, &[FlexSample { tip_h: f32::NAN, tip_alpha: 0.0, flutter: 0, strain: 0 }])).is_none());
     }
 }

@@ -442,10 +442,6 @@ pub(crate) struct VehicleDebug {
     pub arrows: Vec<Arrow>,
     pub stalled: usize,
     pub panels: usize,
-    pub flex_tip_m: f64,
-    pub flex_twist_deg: f64,
-    pub flex_flutter: f64,
-    pub flex_strain: f64,
     pub props: Vec<PropDebug>,
 }
 
@@ -629,11 +625,6 @@ struct Craft {
     built: Built,
     designations: String,
     stall: Vec<f64>,
-    flex: Vec<crate::physics::flex::WingFlexState>,
-    /// Low-pass filtered world acceleration for wing-flex inertial G-load (removes 60 Hz solver jitter).
-    flex_accel: V3,
-    /// True once static pre-bend collision deformation has been applied to Bullet compound shapes on spawn.
-    flex_prebend_coll: bool,
     /// Thrust estimate: vehicle CoM velocity and our applied air force last tick, filtered thrust.
     prev_vel: Option<V3>,
     prev_aero: V3,
@@ -644,8 +635,6 @@ struct Craft {
     prev_com: Option<V3>,
     /// Host: when its motion last went to clients (`editor::now_ms`).
     stream_ms: u64,
-    /// Host: when its live wing flex last went to clients (`editor::now_ms`).
-    flex_stream_ms: u64,
     dt: f64,
     /// Main body's centre of mass when forces were last applied: unchanged = no step since.
     last_com: [f64; 3],
@@ -726,24 +715,10 @@ pub(crate) fn g_force_intensity() -> f32 {
     let slot = if HOST_KNOWN.load(Ordering::Relaxed) && net_client() { &HOST_GFORCE_INTENSITY } else { &G_FORCE_INTENSITY };
     f32::from_bits(slot.load(Ordering::Relaxed)).clamp(0.25, 3.0)
 }
-/// Visual wing flexibility and aeroelastic flutter (local Display toggle; never changes physics).
-pub(crate) static WING_FLEX: AtomicBool = AtomicBool::new(true);
-/// Feed wing elastic twist, plunge damping, sweep washout, and flutter back into aerodynamics (host-authoritative).
-pub(crate) static WING_FLEX_AERO: AtomicBool = AtomicBool::new(true);
-/// Global wing stiffness multiplier stored as f32 bits (default 1.0, range 0.1..10.0; host-authoritative).
-pub(crate) static WING_FLEX_STIFFNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
-/// Multiplayer client: the host's wing stiffness multiplier, as it last sent it.
-static HOST_FLEX_STIFFNESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
-
-pub(crate) fn wing_flex_stiffness() -> f64 {
-    let slot = if HOST_KNOWN.load(Ordering::Relaxed) && net_client() { &HOST_FLEX_STIFFNESS } else { &WING_FLEX_STIFFNESS };
-    f32::from_bits(slot.load(Ordering::Relaxed)).clamp(0.1, 10.0) as f64
-}
 
 /// Flight settings a host sends its clients: flight model, addon vehicles, propellers, vortex ring
-/// state, ground effect, jet tweaks, g-force effects, aeroelastic force feedback (indices below),
-/// plus g-force intensity and wing stiffness multipliers.
-const HOST_SETTINGS: usize = 8;
+/// state, ground effect, jet tweaks, g-force effects (indices below), plus g-force intensity.
+const HOST_SETTINGS: usize = 7;
 /// Settings an older host sends; the rest read as off from it.
 const HOST_SETTINGS_V1: usize = 6;
 pub(crate) const S_FLY: usize = 0;
@@ -753,31 +728,28 @@ pub(crate) const S_VRS: usize = 3;
 pub(crate) const S_GROUND: usize = 4;
 pub(crate) const S_JET: usize = 5;
 pub(crate) const S_GFORCE: usize = 6;
-pub(crate) const S_FLEX_AERO: usize = 7;
 /// Multiplayer client: the host's flight settings, as it last sent them.
 static HOST: [AtomicBool; HOST_SETTINGS] = [const { AtomicBool::new(false) }; HOST_SETTINGS];
 static HOST_KNOWN: AtomicBool = AtomicBool::new(false);
 
 fn own_setting(i: usize) -> &'static AtomicBool {
-    [&ENABLED, &ADDON_VEHICLES, &PROPS, &VRS, &GROUND, &JET_RAM, &G_FORCE, &WING_FLEX_AERO][i]
+    [&ENABLED, &ADDON_VEHICLES, &PROPS, &VRS, &GROUND, &JET_RAM, &G_FORCE][i]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct HostSettings {
     flags: [bool; HOST_SETTINGS],
     g_force_intensity: f32,
-    wing_flex_stiffness: f32,
 }
 
 /// This game's own flight settings as a host sends them: `0`/`1` per boolean setting, plus
-/// `;g=<f32>;k=<f32>` when G-force intensity or wing stiffness differs from 1.0x (keeping the
-/// default payload purely `0`/`1` for backwards compatibility with older clients).
+/// `;g=<f32>` when G-force intensity differs from 1.0x (keeping the default payload purely `0`/`1`
+/// for backwards compatibility with older clients).
 fn host_state() -> Vec<u8> {
     let mut out: Vec<u8> = (0..HOST_SETTINGS).map(|i| if own_setting(i).load(Ordering::Relaxed) { b'1' } else { b'0' }).collect();
     let g = f32::from_bits(G_FORCE_INTENSITY.load(Ordering::Relaxed)).clamp(0.25, 3.0);
-    let k = f32::from_bits(WING_FLEX_STIFFNESS.load(Ordering::Relaxed)).clamp(0.1, 10.0);
-    if (g - 1.0).abs() >= 1e-3 || (k - 1.0).abs() >= 1e-3 {
-        out.extend_from_slice(format!(";g={g:.3};k={k:.3}").as_bytes());
+    if (g - 1.0).abs() >= 1e-3 {
+        out.extend_from_slice(format!(";g={g:.3}").as_bytes());
     }
     out
 }
@@ -793,19 +765,17 @@ fn parse_host_state(s: &[u8]) -> Option<HostSettings> {
         return None;
     }
     let flags = std::array::from_fn(|i| bits.get(i) == Some(&b'1'));
-    let (mut g_force_intensity, mut wing_flex_stiffness) = (1.0f32, 1.0f32);
+    let mut g_force_intensity = 1.0f32;
     if !rest.is_empty() {
         let text = std::str::from_utf8(rest).ok()?;
         for part in text.split(';') {
             let (k, v) = part.split_once('=')?;
-            match k {
-                "g" => g_force_intensity = v.parse::<f32>().ok().filter(|x| x.is_finite())?.clamp(0.25, 3.0),
-                "k" => wing_flex_stiffness = v.parse::<f32>().ok().filter(|x| x.is_finite())?.clamp(0.1, 10.0),
-                _ => {}
+            if k == "g" {
+                g_force_intensity = v.parse::<f32>().ok().filter(|x| x.is_finite())?.clamp(0.25, 3.0);
             }
         }
     }
-    Some(HostSettings { flags, g_force_intensity, wing_flex_stiffness })
+    Some(HostSettings { flags, g_force_intensity })
 }
 
 /// The flight setting in force: on a multiplayer client the host's (once it sent them; a host
@@ -832,12 +802,10 @@ fn note_host_settings(h: HostSettings) {
     let mut changed = !HOST_KNOWN.swap(true, Ordering::Relaxed);
     changed |= HOST.iter().zip(h.flags).fold(false, |c, (a, v)| c | (a.swap(v, Ordering::Relaxed) != v));
     changed |= HOST_GFORCE_INTENSITY.swap(h.g_force_intensity.to_bits(), Ordering::Relaxed) != h.g_force_intensity.to_bits();
-    changed |= HOST_FLEX_STIFFNESS.swap(h.wing_flex_stiffness.to_bits(), Ordering::Relaxed) != h.wing_flex_stiffness.to_bits();
     if changed {
-        let names = ["flight model", "addon and mission vehicles", "propellers", "vortex ring state", "ground effect", "jet tweaks", "g-force effects", "aeroelastic feedback"];
+        let names = ["flight model", "addon and mission vehicles", "propellers", "vortex ring state", "ground effect", "jet tweaks", "g-force effects"];
         let mut list: Vec<String> = names.iter().zip(h.flags).map(|(n, v)| format!("{n} {}", if v { "on" } else { "off" })).collect();
         list.push(format!("g-force intensity {:.2}x", h.g_force_intensity));
-        list.push(format!("wing stiffness {:.2}x", h.wing_flex_stiffness));
         log_line(&format!("flight: the host's settings: {}", list.join(", ")));
     }
 }
@@ -874,7 +842,6 @@ pub(crate) fn poll_host_link() {
         HOST_KNOWN.store(false, Ordering::Relaxed);
         if !matches!(role, Role::Client(_)) {
             NET_STREAM.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            NET_FLEX.lock().unwrap_or_else(|p| p.into_inner()).clear();
         }
         link.hellos = 0;
         log_line(&match role {
@@ -885,9 +852,8 @@ pub(crate) fn poll_host_link() {
         link.role = role;
     }
     let state = host_state();
-    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::pilot::gload::CAP_GLOAD, CAP_FLEX]);
+    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::pilot::gload::CAP_GLOAD]);
     let motion = if role == Role::Host { link.sync.clients_with(CAP_MOTION) } else { Vec::new() };
-    let flex_clients = if role == Role::Host { link.sync.clients_with(CAP_FLEX) } else { Vec::new() };
     for c in &p.new_clients {
         log_line(&format!(
             "host link: client {c} has the plugin; flight settings sent{}",
@@ -895,7 +861,6 @@ pub(crate) fn poll_host_link() {
         ));
     }
     *MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()) = motion;
-    *FLEX_TO.lock().unwrap_or_else(|p| p.into_inner()) = flex_clients;
     *crate::pilot::gload::SEND_TO.lock().unwrap_or_else(|p| p.into_inner()) = if role == Role::Host { link.sync.clients_with(crate::pilot::gload::CAP_GLOAD) } else { Vec::new() };
     if p.broadcast > 0 {
         log_line(&format!("host link: flight settings changed, sent to {} clients", p.broadcast));
@@ -1183,91 +1148,6 @@ fn from_body(v: &[f32], rot: &[V3; 3]) -> V3 {
     rot[0] * v[0] as f64 + rot[1] * v[1] as f64 + rot[2] * v[2] as f64
 }
 
-/// The host's live wing-flex stream (`hostsync::flex_frame`) on its own unreliable channel ("SWAH").
-const FLEX_CHANNEL: i32 = 0x5357_4148;
-/// Hello capability: this client takes the live wing-flex stream.
-const CAP_FLEX: u8 = b'F';
-/// Host: clients that take the live wing-flex stream (from `poll_host_link`).
-static FLEX_TO: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// Host: flexing wings are sent at ~30 Hz (33 ms); flat/resting wings every 500 ms.
-const FLEX_MS: u64 = 33;
-const FLEX_REST_MS: u64 = 500;
-/// Net client, per vehicle id: the host's active wing-flex states as they arrived (`STEP`).
-static NET_FLEX: LazyLock<Mutex<HashMap<u32, std::collections::VecDeque<(u64, Vec<stormworks_core::hostsync::FlexSample>)>>>> = LazyLock::new(Default::default);
-
-/// Net client: drain wing-flex messages from the host.
-fn drain_flex(step: u64) {
-    use stormworks_core::hostsync::{parse_flex, Role, Transport};
-    let mut streams = NET_FLEX.lock().unwrap_or_else(|p| p.into_inner());
-    let Role::Client(host) = stormworks_core::steamnet::role() else {
-        streams.clear();
-        return;
-    };
-    for (from, m) in stormworks_core::steamnet::Channel(FLEX_CHANNEL).receive() {
-        if from != host {
-            continue;
-        }
-        if let Some((id, wings)) = parse_flex(&m) {
-            let q = streams.entry(id).or_default();
-            q.push_back((step, wings));
-            if q.len() > 400 {
-                q.pop_front();
-            }
-        }
-    }
-    streams.retain(|_, q| {
-        while q.front().is_some_and(|s| s.0 + MOTION_KEEP < step) {
-            q.pop_front();
-        }
-        !q.is_empty()
-    });
-}
-
-/// Net client: time-aligned host wing-flex states for vehicle `id` at `step - delay`, linearly
-/// interpolated between bracketing arrival frames for smooth 60 Hz playback.
-fn flex_stream_sample(
-    streams: &HashMap<u32, std::collections::VecDeque<(u64, Vec<stormworks_core::hostsync::FlexSample>)>>,
-    id: u32,
-    step: u64,
-    delay: u64,
-    n_active: usize,
-) -> Option<Vec<stormworks_core::hostsync::FlexSample>> {
-    let q = streams.get(&id)?;
-    let want = step.saturating_sub(delay);
-    let idx = q.iter().rposition(|s| s.0 <= want);
-    match idx {
-        Some(i) => {
-            let a = &q[i];
-            // Host sends resting wings every FLEX_REST_MS (500 ms = ~30 ticks); tolerate 60 ticks
-            // (1.0 s) so resting wings never fall back to local simulation between rest heartbeats.
-            if a.0.abs_diff(want) > 60 || a.1.len() != n_active {
-                return None;
-            }
-            if let Some(b) = q.get(i + 1).filter(|b| b.1.len() == n_active && b.0 > a.0 && b.0 - a.0 <= 45) {
-                let t = (want - a.0) as f32 / (b.0 - a.0) as f32;
-                let out = a
-                    .1
-                    .iter()
-                    .zip(&b.1)
-                    .map(|(x, y)| stormworks_core::hostsync::FlexSample {
-                        tip_h: x.tip_h + (y.tip_h - x.tip_h) * t,
-                        tip_alpha: x.tip_alpha + (y.tip_alpha - x.tip_alpha) * t,
-                        flutter: x.flutter.max(y.flutter),
-                        strain: x.strain.max(y.strain),
-                    })
-                    .collect();
-                Some(out)
-            } else {
-                Some(a.1.clone())
-            }
-        }
-        None => {
-            let first = q.front()?;
-            (first.0.abs_diff(want) <= 60 && first.1.len() == n_active).then(|| first.1.clone())
-        }
-    }
-}
-
 /// This game is a multiplayer client: the host flies the vehicles, bodies here only follow its poses.
 pub(crate) fn net_client() -> bool {
     let base = MODULE_BASE.load(Ordering::Relaxed);
@@ -1503,36 +1383,6 @@ fn spawn_build(lib: Arc<Mutex<Library>>, comps: Vec<Comp>, marked: Option<Design
                     m.mass,
                     if name.is_empty() { "none (vanilla wings only)".into() } else { name.clone() }
                 ));
-                #[cfg(feature = "logging")]
-                {
-                    let flex_info: Vec<String> = m
-                        .panels
-                        .iter()
-                        .zip(&m.flex_specs)
-                        .enumerate()
-                        .filter(|(_, (_, s))| s.active)
-                        .map(|(i, (p, s))| {
-                            format!(
-                                "P{i}(b={},span={:.1}/{:.1}m,ar={:.1},k_h={:.0},k_a={:.0})",
-                                m.panel_body(p),
-                                s.span,
-                                s.visual_span,
-                                p.ar,
-                                s.k_hh,
-                                s.k_aa
-                            )
-                        })
-                        .collect();
-                    if !flex_info.is_empty() {
-                        log_line(&format!(
-                            "flight: vehicle {id}: flex {} active, {} followers, {} rides: {}",
-                            flex_info.len(),
-                            m.flex_followers.len(),
-                            m.flex_rides.len(),
-                            flex_info.join(" ")
-                        ));
-                    }
-                }
                 MODELS.fetch_add(1, Ordering::Relaxed);
                 *out.lock().unwrap_or_else(|p| p.into_inner()) = Some((key, Arc::new(m), main, name));
             }
@@ -1578,11 +1428,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         ROTOR_POSES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         BUILT_HISTORY.lock().unwrap_or_else(|p| p.into_inner()).clear();
         NET_STREAM.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        NET_FLEX.lock().unwrap_or_else(|p| p.into_inner()).clear();
         DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
         crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        crate::paint::publish_flex(HashMap::new());
-        crate::paint::on_world_reset();
         FORCED_WATCH.store(0, Ordering::Relaxed);
         crate::rotor::blur::on_world_reset();
         crate::rotor::hubdraw::on_world_reset();
@@ -1592,7 +1439,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
         crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        crate::paint::publish_flex(HashMap::new());
         return;
     };
     let lib = st
@@ -1614,21 +1460,13 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let mut net = std::mem::take(&mut st.net);
     if client {
         drain_motion(step);
-        drain_flex(step);
     }
     let streams = NET_STREAM.lock().unwrap_or_else(|p| p.into_inner());
-    let flex_streams = NET_FLEX.lock().unwrap_or_else(|p| p.into_inner());
-    // Host: clients to stream vehicle motion and live wing flex to, those with an active session.
+    // Host: clients to stream vehicle motion to, those the game still has a session with.
     let motion_to: Vec<u64> = if client {
         Vec::new()
     } else {
         let to = MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        to.into_iter().filter(|&c| stormworks_core::steamnet::connected(c)).collect()
-    };
-    let flex_to: Vec<u64> = if client {
-        Vec::new()
-    } else {
-        let to = FLEX_TO.lock().unwrap_or_else(|p| p.into_inner()).clone();
         to.into_iter().filter(|&c| stormworks_core::steamnet::connected(c)).collect()
     };
     let now_ms = crate::game::editor::now_ms();
@@ -1650,13 +1488,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let mut stalled: HashMap<usize, HashSet<[i32; 3]>> = HashMap::new();
     // Stalled moving meshes (missile fins, vanilla control surfaces): component pointer -> red.
     let mut stalled_parts: HashMap<usize, u32> = HashMap::new();
-    // Live wing-flex descriptors per body pointer (shadow VBO wings + child sub-grid ride matrices).
-    let mut flex_visual: HashMap<usize, stormworks_core::paint::FlexBody> = HashMap::new();
-    let flex_visual_on = WING_FLEX.load(Ordering::Relaxed);
-    let flex_aero_on = on(S_FLEX_AERO);
-    let flex_stiff = wing_flex_stiffness();
-    crate::paint::set_flex_visual(flex_visual_on);
-    crate::paint::set_flex_wheel_dynamic(flex_aero_on);
     let mut stepped = false;
     for rec in records {
         if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
@@ -1684,16 +1515,12 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             built: Arc::default(),
             designations: String::new(),
             stall: Vec::new(),
-            flex: Vec::new(),
-            flex_accel: V3::ZERO,
-            flex_prebend_coll: false,
             prev_vel: None,
             prev_aero: V3::ZERO,
             thrust: 0.0,
             in_debug_range: false,
             prev_com: None,
             stream_ms: 0,
-            flex_stream_ms: 0,
             dt: 1.0 / 60.0,
             last_com: [f64::NAN; 3],
             warned: false,
@@ -1767,8 +1594,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.comp_ptrs = ptrs;
                 craft.built = Arc::default();
                 craft.stall.clear();
-                craft.flex.clear();
-                craft.flex_prebend_coll = false;
                 craft.warned = false;
                 spawn_build(lib.clone(), comps, marked, key, craft.built.clone(), id);
             }
@@ -1782,7 +1607,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         }
         // Live state of every body; a body that is not simulated keeps its index but no forces.
         let mut live: Vec<Option<(LiveBody, usize, f64)>> = bodies.iter().map(|&b| live_body(b, client)).collect();
-        let client_delay = if client {
+        if client {
             // The drawn pose glides toward the last pose the host sent and Bullet's velocity is
             // zero: the host's own motion (its stream, from when the drawn pose shows), else the
             // motion between the last two poses it sent.
@@ -1801,35 +1626,31 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     (lb.vel, lb.omega) = (from_body(&m[..3], &lb.rot), from_body(&m[3..], &lb.rot));
                 }
             }
-            delay
-        } else {
-            if !motion_to.is_empty() {
-                // Host: this vehicle's motion to the clients that take it (`stream_sample`).
-                let moving = live.iter().flatten().any(|(lb, _, _)| lb.vel.len() > 0.3 || lb.omega.len() > 0.05);
-                if now_ms.saturating_sub(craft.stream_ms) >= if moving { MOTION_MS } else { MOTION_REST_MS } {
-                    craft.stream_ms = now_ms;
-                    let per_body: Vec<[f32; 6]> = live
-                        .iter()
-                        .map(|l| match l {
-                            Some((lb, _, _)) => {
-                                let (v, w) = (to_body(lb.vel, &lb.rot), to_body(lb.omega, &lb.rot));
-                                [v[0], v[1], v[2], w[0], w[1], w[2]]
-                            }
-                            None => [f32::NAN; 6],
-                        })
-                        .collect();
-                    let msg = stormworks_core::hostsync::motion_frame(id, &per_body);
-                    for &c in &motion_to {
-                        let r = stormworks_core::steamnet::Channel(MOTION_CHANNEL).send_unreliable(c, &msg);
-                        static FAILS: AtomicU64 = AtomicU64::new(0);
-                        if r != 1 && FAILS.fetch_add(1, Ordering::Relaxed) % 500 == 0 {
-                            log_line(&format!("host motion: send to {c} failed (EResult {r}; logged every 500th)"));
+        } else if !motion_to.is_empty() {
+            // Host: this vehicle's motion to the clients that take it (`stream_sample`).
+            let moving = live.iter().flatten().any(|(lb, _, _)| lb.vel.len() > 0.3 || lb.omega.len() > 0.05);
+            if now_ms.saturating_sub(craft.stream_ms) >= if moving { MOTION_MS } else { MOTION_REST_MS } {
+                craft.stream_ms = now_ms;
+                let per_body: Vec<[f32; 6]> = live
+                    .iter()
+                    .map(|l| match l {
+                        Some((lb, _, _)) => {
+                            let (v, w) = (to_body(lb.vel, &lb.rot), to_body(lb.omega, &lb.rot));
+                            [v[0], v[1], v[2], w[0], w[1], w[2]]
                         }
+                        None => [f32::NAN; 6],
+                    })
+                    .collect();
+                let msg = stormworks_core::hostsync::motion_frame(id, &per_body);
+                for &c in &motion_to {
+                    let r = stormworks_core::steamnet::Channel(MOTION_CHANNEL).send_unreliable(c, &msg);
+                    static FAILS: AtomicU64 = AtomicU64::new(0);
+                    if r != 1 && FAILS.fetch_add(1, Ordering::Relaxed) % 500 == 0 {
+                        log_line(&format!("host motion: send to {c} failed (EResult {r}; logged every 500th)"));
                     }
                 }
             }
-            0
-        };
+        }
         // A sleeping body (parked and left alone) steps no physics, but its rotors are still drawn
         // flown: their last pose kept, or a stopped rotor's, so the mast tilt and the blades' bend
         // stay when the player walks off. Before (2026-12) both ended 30 ticks after it fell asleep.
@@ -1894,9 +1715,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         if craft.stall.len() != model.panels.len() {
             craft.stall = model.fresh_stall();
         }
-        if craft.flex.len() != model.panels.len() {
-            craft.flex = model.fresh_flex();
-        }
         let filler = mb;
         let lbs: Vec<LiveBody> = live.iter().map(|l| l.map_or(filler, |x| x.0)).collect();
         let total_mass: f64 = live.iter().flatten().map(|l| l.2).sum();
@@ -1911,108 +1729,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         } else {
             (Vec::new(), None)
         };
-        let mut deflect: Vec<f64> =
+        let deflect: Vec<f64> =
             model.fin_live.iter().map(|f| f.and_then(|f| Some(f.sign * live_angle(*craft.comp_ptrs.get(f.comp)?, f.src)?)).unwrap_or(0.0)).collect();
-        // Apply static per-vehicle wing pre-bend ONCE to each body's Bullet compound collision
-        // shape on spawn (independent of the local Display flex toggle so physics stays consistent).
-        let n_active_wings = model.flex_specs.iter().filter(|s| s.active).count();
-        let has_prebend = model.flex_specs.iter().any(|s| s.active && s.prebend_h.abs() > 1e-4);
-        if !craft.flex_prebend_coll {
-            craft.flex_prebend_coll = true;
-            if has_prebend {
-                let rest_flex = model.fresh_flex();
-                let prebend_map: HashMap<usize, stormworks_core::paint::FlexBody> = model
-                    .flex_visual_bodies(&lbs, &rest_flex, craft.key)
-                    .into_iter()
-                    .filter_map(|(b_idx, fb)| bodies.get(b_idx).map(|&b_ptr| (b_ptr, fb)))
-                    .collect();
-                let _moved = crate::paint::apply_static_prebend_collision(&prebend_map);
-                #[cfg(feature = "logging")]
-                if _moved > 0 {
-                    log_line(&format!("flight: vehicle {id}: pre-bent {_moved} Bullet collision shapes"));
-                }
-            }
-        }
-        let run_flex_sim = n_active_wings > 0 && (flex_aero_on || flex_visual_on || (!client && !flex_to.is_empty()));
-        if run_flex_sim {
-            let synced_client = if client {
-                flex_stream_sample(&flex_streams, id, step, client_delay, n_active_wings).map(|samples| {
-                    let mut si = 0usize;
-                    for (spec, st) in model.flex_specs.iter().zip(&mut craft.flex) {
-                        if !spec.active {
-                            continue;
-                        }
-                        let s = samples[si];
-                        si += 1;
-                        st.prev_q = st.q;
-                        st.q[0] = s.tip_h as f64;
-                        st.q[1] = s.tip_alpha as f64;
-                        st.flutter = s.flutter as f64 * 0.01;
-                        st.strain = s.strain as f64 * 0.01;
-                    }
-                }).is_some()
-            } else {
-                false
-            };
-            if !synced_client {
-                let dt_flex = craft.dt.clamp(1.0 / 240.0, 0.05);
-                let raw_acc = craft.prev_vel.map_or(V3::ZERO, |pv| (mb.vel - pv) * (1.0 / dt_flex));
-                let acc_len = raw_acc.len();
-                let clamped_acc = if acc_len.is_finite() && acc_len > 150.0 {
-                    raw_acc * (150.0 / acc_len)
-                } else if acc_len.is_finite() {
-                    raw_acc
-                } else {
-                    V3::ZERO
-                };
-                // Low-pass filter (tau = 0.06 s) so 60 Hz rigid-body solver jitter never drives high-Hz buzz.
-                let acc_alpha = (dt_flex / 0.06).clamp(0.05, 1.0);
-                craft.flex_accel = craft.flex_accel + (clamped_acc - craft.flex_accel) * acc_alpha;
-                let accel_world = craft.flex_accel;
-                let flex_defl = model.step_flex(&lbs, main, dt_flex, accel_world, &craft.stall, &deflect, &mut craft.flex, flex_stiff);
-                if flex_aero_on {
-                    for (d, fd) in deflect.iter_mut().zip(flex_defl) {
-                        *d += fd;
-                    }
-                }
-            }
-            if !client && !flex_to.is_empty() {
-                let active_motion = model
-                    .flex_specs
-                    .iter()
-                    .zip(&craft.flex)
-                    .filter(|(sp, _)| sp.active)
-                    .any(|(_, st)| st.q[0].abs() > 5e-4 || st.q[1].abs() > 5e-4 || (st.q[0] - st.prev_q[0]).abs() > 2e-4);
-                if now_ms.saturating_sub(craft.flex_stream_ms) >= if active_motion { FLEX_MS } else { FLEX_REST_MS } {
-                    craft.flex_stream_ms = now_ms;
-                    let samples: Vec<stormworks_core::hostsync::FlexSample> = model
-                        .flex_specs
-                        .iter()
-                        .zip(&craft.flex)
-                        .filter(|(sp, _)| sp.active)
-                        .map(|(_, st)| stormworks_core::hostsync::FlexSample {
-                            tip_h: st.q[0] as f32,
-                            tip_alpha: st.q[1] as f32,
-                            flutter: (st.flutter.clamp(0.0, 2.55) * 100.0).round() as u8,
-                            strain: (st.strain.clamp(0.0, 2.55) * 100.0).round() as u8,
-                        })
-                        .collect();
-                    let msg = stormworks_core::hostsync::flex_frame(id, &samples);
-                    for &c in &flex_to {
-                        let _ = stormworks_core::steamnet::Channel(FLEX_CHANNEL).send_unreliable(c, &msg);
-                    }
-                }
-            }
-        } else if craft.flex.iter().any(|f| f.q[0].abs() > 1e-6 || f.q[1].abs() > 1e-6) {
-            craft.flex.iter_mut().for_each(|f| f.reset());
-        }
-        if n_active_wings > 0 && (flex_visual_on || flex_aero_on || has_prebend) {
-            for (b_idx, fb) in model.flex_visual_bodies(&lbs, &craft.flex, craft.key) {
-                if let Some(&b_ptr) = bodies.get(b_idx) {
-                    flex_visual.insert(b_ptr, fb);
-                }
-            }
-        }
         // Propeller slipstreams, from each one's inflow as of the last tick.
         craft.prop_v.resize(model.props.len(), 0.0);
         craft.prop_ring.resize(model.props.len(), 0.0);
@@ -2311,19 +2029,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 stalled.entry(body).or_default().extend(p.cells.iter().map(|&c| model.grid.cell(c)));
             }
             let mut d = flight_data(id, &craft.designations, &model, &lbs, &bodies, main, &forces[..n_aero], &craft.stall, weight_mass);
-            for (spec, st) in model.flex_specs.iter().zip(&craft.flex) {
-                if spec.active {
-                    if st.q[0].abs() > d.flex_tip_m.abs() {
-                        d.flex_tip_m = st.q[0];
-                    }
-                    let tw = st.q[1].to_degrees();
-                    if tw.abs() > d.flex_twist_deg.abs() {
-                        d.flex_twist_deg = tw;
-                    }
-                    d.flex_flutter = d.flex_flutter.max(st.flutter);
-                    d.flex_strain = d.flex_strain.max(st.strain);
-                }
-            }
             let nose = mb.dir_to_world(v3(1.0, 0.0, 0.0));
             let (mut ef, mut ecalls, mut bits, mut wp, mut w) = live
                 .iter()
@@ -2443,9 +2148,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     if stepped || !want_debug || st.crafts.is_empty() {
         crate::paint::publish(stalled);
         crate::paint::publish_flight_tint(std::mem::take(&mut stalled_parts));
-    }
-    if stepped || st.crafts.is_empty() {
-        crate::paint::publish_flex(flex_visual);
     }
     spawned_rows(scene);
     crate::game::watch::publish_rows();
@@ -2640,10 +2342,6 @@ fn flight_data(
         arrows,
         stalled: stall.iter().filter(|&&s| s > 0.5).count(),
         panels: m.panels.len(),
-        flex_tip_m: 0.0,
-        flex_twist_deg: 0.0,
-        flex_flutter: 0.0,
-        flex_strain: 0.0,
         props: Vec::new(),
     }
 }
@@ -2656,53 +2354,25 @@ mod tests {
     fn host_state_parses_legacy_and_extended_floats() {
         // Legacy v1 (6 flags) and v2 (7 flags): missing flags default false, floats default 1.0.
         let v1 = parse_host_state(b"101011").unwrap();
-        assert_eq!(v1.flags, [true, false, true, false, true, true, false, false]);
-        assert_eq!((v1.g_force_intensity, v1.wing_flex_stiffness), (1.0, 1.0));
+        assert_eq!(v1.flags, [true, false, true, false, true, true, false]);
+        assert_eq!(v1.g_force_intensity, 1.0);
 
         let v2 = parse_host_state(b"1110111").unwrap();
-        assert_eq!(v2.flags, [true, true, true, false, true, true, true, false]);
-        assert_eq!((v2.g_force_intensity, v2.wing_flex_stiffness), (1.0, 1.0));
+        assert_eq!(v2.flags, [true, true, true, false, true, true, true]);
+        assert_eq!(v2.g_force_intensity, 1.0);
 
-        // Current 8-flag default payload (no float suffix when both are 1.0).
-        let v3_def = parse_host_state(b"11101111").unwrap();
-        assert!(v3_def.flags[S_FLEX_AERO]);
-        assert_eq!((v3_def.g_force_intensity, v3_def.wing_flex_stiffness), (1.0, 1.0));
-
-        // Extended float payload + forward-compatible unknown key + clamping.
-        let ext = parse_host_state(b"11111110;g=1.750;k=0.350;future=99").unwrap();
-        assert!(!ext.flags[S_FLEX_AERO]);
+        // Extended float payload + forward-compatible extra flags/unknown keys + clamping.
+        let ext = parse_host_state(b"11111110;g=1.750;future=99").unwrap();
         assert!((ext.g_force_intensity - 1.75).abs() < 1e-6);
-        assert!((ext.wing_flex_stiffness - 0.35).abs() < 1e-6);
 
-        let clamped = parse_host_state(b"11111111;g=99.0;k=0.01").unwrap();
+        let clamped = parse_host_state(b"1111111;g=99.0").unwrap();
         assert_eq!(clamped.g_force_intensity, 3.0);
-        assert_eq!(clamped.wing_flex_stiffness, 0.1);
 
         // Malformed inputs are rejected.
         assert!(parse_host_state(b"10101").is_none());
         assert!(parse_host_state(b"101012").is_none());
-        assert!(parse_host_state(b"11111111;g=nan").is_none());
-        assert!(parse_host_state(b"11111111;bad").is_none());
-    }
-
-    #[test]
-    fn flex_stream_sample_interpolates_between_host_packets() {
-        use stormworks_core::hostsync::FlexSample;
-        let mut streams = HashMap::new();
-        let mut q = std::collections::VecDeque::new();
-        q.push_back((100, vec![FlexSample { tip_h: 0.10, tip_alpha: 0.02, flutter: 20, strain: 40 }]));
-        q.push_back((104, vec![FlexSample { tip_h: 0.30, tip_alpha: 0.06, flutter: 80, strain: 60 }]));
-        streams.insert(7u32, q);
-
-        // Midpoint want = 107 - 5 = 102 -> t = 0.5 between step 100 and 104.
-        let mid = flex_stream_sample(&streams, 7, 107, 5, 1).unwrap();
-        assert!((mid[0].tip_h - 0.20).abs() < 1e-6);
-        assert!((mid[0].tip_alpha - 0.04).abs() < 1e-6);
-        assert_eq!((mid[0].flutter, mid[0].strain), (80, 60));
-
-        // Wrong active-wing count or stale stream returns None.
-        assert!(flex_stream_sample(&streams, 7, 107, 5, 2).is_none());
-        assert!(flex_stream_sample(&streams, 7, 200, 5, 1).is_none());
+        assert!(parse_host_state(b"1111111;g=nan").is_none());
+        assert!(parse_host_state(b"1111111;bad").is_none());
     }
 }
 

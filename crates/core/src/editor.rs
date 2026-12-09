@@ -30,9 +30,6 @@ pub static WORLD_CLIP: Mutex<Option<[f64; 16]>> = Mutex::new(None);
 pub static PAINT: Mutex<Option<(u64, Vec<Arc<crate::paint::VoxelColours>>, Arc<Vec<([i32; 3], u32)>>)>> = Mutex::new(None);
 /// Paint key the tints were last resolved to component pointers for.
 static TINT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Workbench wing-flex preview, set by the overlay: `(key, body_idx -> FlexBody)`. None = off.
-pub static FLEX: Mutex<Option<(u64, HashMap<usize, crate::paint::FlexBody>)>> = Mutex::new(None);
-static FLEX_PUB_KEY: AtomicU64 = AtomicU64::new(0);
 
 /// Milliseconds (since bootstrap) of the last editor tick: the editor is open if recent.
 pub static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -292,25 +289,6 @@ pub unsafe fn on_tick(editor: usize) {
                 }
             }
             crate::paint::publish_bench_tint(t);
-        }
-        let flex = FLEX.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        match flex {
-            Some((key, by_idx)) => {
-                // Re-resolve when key changes or periodically so newly edited chunk IBOs pick it up.
-                if FLEX_PUB_KEY.swap(key, Ordering::Relaxed) != key || tick % 30 == 0 {
-                    let bodies = vehicle_bodies(read_usize_at(editor + OFF_EDITOR_VEHICLE)).unwrap_or_default();
-                    let by_ptr: HashMap<usize, crate::paint::FlexBody> = by_idx
-                        .into_iter()
-                        .filter_map(|(bi, fb)| bodies.get(bi).map(|&ptr| (ptr, fb)))
-                        .collect();
-                    crate::paint::publish_workbench_flex(by_ptr);
-                }
-            }
-            None => {
-                if FLEX_PUB_KEY.swap(0, Ordering::Relaxed) != 0 {
-                    crate::paint::publish_workbench_flex(HashMap::new());
-                }
-            }
         }
     }
     if !WANTED.load(Ordering::Relaxed) || tick % 10 != 0 {
