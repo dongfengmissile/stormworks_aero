@@ -1,0 +1,695 @@
+//! The workbench analysis window (F7), modelled on FAR's editor GUI: Sweep, Stability,
+//! Simulation, Area rule, plus a voxel view where wings and control roles are designated,
+//! propeller and rotor peaks, and settings.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use hudhook::imgui::{self, Condition, Context, Io, TextureId, Ui};
+use hudhook::{ImguiRenderLoop, MessageFilter, RenderContext};
+
+use crate::defs::Library;
+use crate::game::editor::{self, Snapshot};
+use crate::logging::log_line;
+use crate::math::V3;
+use crate::physics::model::{Coeffs, Designations, Model, Stability};
+use crate::gui::widgets::*;
+use crate::vehicle::Comp;
+use crate::gui::view::{self, Camera, Face, Image};
+
+const VIEW_W: usize = 760;
+const VIEW_H: usize = 460;
+
+mod analysis;
+mod flight_hud;
+mod vehicles;
+mod workbench;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tool {
+    Inspect,
+    Wing,
+    Role,
+    Foil,
+}
+
+impl Tool {
+    /// What the vehicle's colours show: 0 control roles, 1 aerofoils, 2 which wing (wing block tools).
+    fn colours(self) -> u8 {
+        match self {
+            Tool::Inspect | Tool::Role => 0,
+            Tool::Foil => 1,
+            Tool::Wing => 2,
+        }
+    }
+}
+
+struct PickCache {
+    /// Faces, camera and size it was rendered for.
+    key: (usize, [u64; 16], usize, usize),
+    /// Face index + 1 per pixel, and whether each face shows anywhere.
+    id: Vec<u32>,
+    visible: Vec<bool>,
+}
+
+struct Built {
+    model: Model,
+    faces: Vec<Face>,
+    /// Workbench snapshot the parts came from.
+    gen: u64,
+}
+
+struct Sweep {
+    mach_sweep: bool,
+    x: Vec<f64>,
+    up: Vec<Coeffs>,
+    down: Vec<Coeffs>,
+}
+
+pub(crate) struct Overlay {
+    open: bool,
+    lib: Arc<Mutex<Library>>,
+    status: String,
+
+    // Vehicle source.
+    snapshot: Option<Arc<Snapshot>>,
+    des: Designations,
+
+    // Model, built off the render thread.
+    model: Option<Arc<Model>>,
+    faces: Arc<Vec<Face>>,
+    model_dirty: bool,
+    /// The mechanisms plugin's marks generation last seen (None: not loaded), and when polled.
+    mech_gen: Option<u64>,
+    mech_polled: Option<std::time::Instant>,
+    /// The model was built at the workbench pose (`toolbar::POSE_ON`).
+    mech_posed: bool,
+    building: Arc<AtomicBool>,
+    built: Arc<Mutex<Option<Built>>>,
+
+    // Static analysis.
+    sweep_mach: bool,
+    aoa_lo: f32,
+    aoa_hi: f32,
+    mach_lo: f32,
+    mach_hi: f32,
+    npts: i32,
+    other_aoa: f32,
+    other_mach: f32,
+    alt: f32,
+    flap: usize,
+    pitch: f32,
+    sweep: Option<Sweep>,
+
+    // Stability.
+    st_alt: f32,
+    st_mach: f32,
+    st_flap: usize,
+    stab: Option<Stability>,
+
+    // Simulation.
+    sim_lateral: bool,
+    sim_x0: [f32; 4],
+    sim_end: f32,
+    sim_dt: f32,
+    sim: Option<(Vec<f64>, Vec<[f64; 4]>)>,
+
+    // Transonic.
+    show_area: bool,
+    show_curv: bool,
+    show_cp: bool,
+
+    /// Propellers tab, per `Model::props`: shaft RPS asked for, and its peak (rps, result).
+    prop_rps: Vec<f32>,
+    prop_peaks: Vec<Option<(f32, Option<(f64, f64, f64, f64)>)>>,
+    /// Per propeller: thrust (kN) at `CURVE_SPEEDS` at its best pitch, for (shaft RPS, pitch).
+    prop_curves: Vec<Option<(f32, f64, Vec<f64>)>>,
+
+    // Voxel view.
+    cam: Camera,
+    tool: Tool,
+    /// Wing number the block tools paint into (0: the plain wings), lit lighter.
+    target: u32,
+    /// A wing is selected (a click on it, or Ctrl + click for a new one): Mark blocks and Fill
+    /// body mark only then, so no wing is started by accident.
+    selected: bool,
+    /// A block of the selected wing (the one Shift + clicked, or the first marked into a new one),
+    /// so a plain wing among others can be told apart: lit lighter, its colour in the preview.
+    sel_pos: Option<[i32; 3]>,
+    /// The selected wing's `Model::wing_of` in the model last painted (`publish_paint`).
+    sel_wing: Option<usize>,
+    /// What a press under the mouse would do in Mark blocks / Fill body (`press`), for the hover
+    /// preview and its hint.
+    hover_press: Option<Press>,
+    /// Drag painting in progress: marking (or unmarking), and the last block it touched.
+    stroke: Option<(bool, u32)>,
+    /// The designations when the press that started the drag came (its undo step).
+    stroke_start: Designations,
+    /// Id render of the vehicle through the workbench camera (`pick_world`).
+    pick: Option<PickCache>,
+    /// The id render in progress on a worker thread (`pick_world`): its key, and the result.
+    pick_job: Option<((usize, [u64; 16], usize, usize), Arc<Mutex<Option<PickCache>>>)>,
+    /// `model::part_kind` per definition of the workbench parts, filled while the snapshot
+    /// arrives, so edits need no library lock (a model build holds it for tens of ms).
+    kinds: std::collections::HashMap<String, (bool, bool)>,
+    /// The camera last seen, and since when it has not moved.
+    pick_clip: Option<([f64; 16], std::time::Instant)>,
+    /// Hover preview: what it was worked out for, and the faces to light up.
+    hover_key: Option<(usize, Tool, usize, (bool, bool), usize, usize)>,
+    hover_faces: Vec<usize>,
+    role_pick: usize,
+    foil_pick: usize,
+    tex: Option<TextureId>,
+    img: Option<Image>,
+    upload: bool,
+    view_dirty: bool,
+    hover_face: Option<usize>,
+    /// Designations before each wing / role edit (Ctrl+Z).
+    undo: Vec<Designations>,
+    /// Designations undone, for redo (cleared by a new edit).
+    redo: Vec<Designations>,
+
+    /// Workbench vehicle painted by wing role / aerofoil (while in the Aero wings mode).
+    world: bool,
+    /// The game's "Aero wings" toolbar mode is on (picking on the real vehicle).
+    bench: bool,
+    /// What the published paint was computed from: (model, colouring, marked block count, wing being marked).
+    paint_key: Option<(usize, u8, usize, u32, bool, Option<[i32; 3]>)>,
+    /// Merge wings: the blocks and body of the wing chosen by the first click.
+    merge_from: Option<(std::collections::HashSet<[i32; 3]>, u32)>,
+    /// Snapshot `faces` were built from.
+    faces_gen: Option<u64>,
+    /// Flight data readout (F9).
+    flight_data: bool,
+    /// F8: the vehicle list (watch camera).
+    vehicles: bool,
+    /// F9: vehicle ids in the order their flight data is shown.
+    flight_order: Vec<u32>,
+    /// F8 list: rows of static vehicles (map scenery) left out.
+    hide_fixed: bool,
+    /// Frames left to keep the mouse from the game after the F8 list closed.
+    mouse_hold: u8,
+    /// Settings tab: Alt+Click numeric edit state for sliders.
+    gforce_slider: AltSliderState,
+}
+
+impl Overlay {
+    pub(crate) fn new(game: PathBuf, appdata: PathBuf) -> Self {
+        Overlay {
+            open: false,
+            lib: Arc::new(Mutex::new(Library::new(&game, &appdata))),
+            status: String::new(),
+            snapshot: None,
+            des: Designations::default(),
+            model: None,
+            faces: Arc::new(Vec::new()),
+            faces_gen: None,
+            merge_from: None,
+            model_dirty: false,
+            mech_gen: None,
+            mech_polled: None,
+            mech_posed: false,
+            building: Arc::new(AtomicBool::new(false)),
+            built: Arc::new(Mutex::new(None)),
+            sweep_mach: false,
+            aoa_lo: 0.0,
+            aoa_hi: 25.0,
+            mach_lo: 0.0,
+            mach_hi: 1.5,
+            npts: 100,
+            other_aoa: 2.0,
+            other_mach: 0.2,
+            alt: 0.0,
+            flap: 0,
+            pitch: 0.0,
+            sweep: None,
+            st_alt: 500.0,
+            st_mach: 0.2,
+            st_flap: 0,
+            stab: None,
+            sim_lateral: false,
+            sim_x0: [0.0, 0.0, 5.0, 0.0],
+            sim_end: 10.0,
+            sim_dt: 0.01,
+            sim: None,
+            show_area: true,
+            show_curv: true,
+            show_cp: false,
+            prop_rps: Vec::new(),
+            prop_peaks: Vec::new(),
+            prop_curves: Vec::new(),
+            cam: Camera { yaw: 0.6, pitch: 0.45, dist: 25.0, target: V3::ZERO },
+            tool: Tool::Inspect,
+            target: 0,
+            selected: false,
+            sel_pos: None,
+            sel_wing: None,
+            hover_press: None,
+            stroke: None,
+            stroke_start: Designations::default(),
+            pick: None,
+            pick_clip: None,
+            pick_job: None,
+            kinds: std::collections::HashMap::new(),
+            hover_key: None,
+            hover_faces: Vec::new(),
+            role_pick: 1,
+            foil_pick: 1,
+            tex: None,
+            img: None,
+            upload: false,
+            view_dirty: true,
+            hover_face: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            world: false,
+            paint_key: None,
+            bench: false,
+            flight_data: false,
+            vehicles: false,
+            flight_order: Vec::new(),
+            hide_fixed: true,
+            mouse_hold: 0,
+            gforce_slider: AltSliderState::default(),
+        }
+    }
+
+    /// Paint the workbench vehicle by wing role / aerofoil, or stop.
+    fn set_world(&mut self, on: bool) {
+        self.world = on;
+        self.paint_key = None;
+        if !on {
+            *editor::PAINT.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    /// Workbench: the designations live on the parts (saved in the vehicle file, carried by copy/paste).
+    fn store_marks(&self) {
+        if let Some(s) = &self.snapshot {
+            crate::marks::store(&self.des, &s.comps, &s.ptrs);
+        }
+    }
+
+    /// New workbench snapshot: the parts' marks are the designations.
+    fn sync_marks(&mut self) {
+        let Some(snap) = self.snapshot.clone() else {
+            return;
+        };
+        let mut d = crate::marks::designations(&snap.comps, &snap.ptrs).unwrap_or_default();
+        // An old vehicle's role-only sub-grids: their blocks marked, so the Wing tool reaches them
+        // (stored on the parts with the next edit).
+        if let Ok(mut lib) = self.lib.lock() {
+            for c in &snap.comps {
+                if !self.kinds.contains_key(&c.def) {
+                    self.kinds.insert(c.def.clone(), crate::physics::model::part_kind(&mut lib, &c.def));
+                }
+            }
+        }
+        let kinds = &self.kinds;
+        d.wings.extend(crate::physics::model::bare_role_blocks(&snap.comps, &d, &mut |k| kinds.get(k).copied().unwrap_or_default()));
+        if d != self.des {
+            self.des = d;
+            self.model_dirty = true;
+        }
+        // The selected wing is gone (unmarked, undone, another vehicle): nothing is selected.
+        if self.selected && !self.des.wings.iter().any(|p| self.des.splits.get(p).copied().unwrap_or(0) == self.target) {
+            (self.selected, self.target, self.sel_pos) = (false, 0, None);
+        }
+        if self.sel_pos.is_some_and(|p| !self.des.wings.contains(&p)) {
+            self.sel_pos = None;
+        }
+    }
+
+    fn designations_changed(&mut self) {
+        if let Some(snap) = &self.snapshot {
+            let kinds = &self.kinds;
+            crate::physics::model::drop_bare_roles(&snap.comps, &mut self.des, &mut |k| kinds.get(k).copied().unwrap_or_default());
+        }
+        self.model_dirty = true;
+        self.store_marks();
+        self.status = if crate::markhooks::HOOKED.load(Ordering::Relaxed) {
+            "marks are stored on the parts: save the vehicle to keep them".into()
+        } else {
+            "marks are kept for this session only (the game's save could not be hooked, see aero.log)".into()
+        };
+    }
+
+    fn current_comps(&self) -> Option<Vec<Comp>> {
+        self.snapshot.as_ref().map(|s| s.comps.clone())
+    }
+
+    /// Pick up finished builds and start a new one when the inputs changed.
+    fn pump_model(&mut self) {
+        let done = self.built.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(b) = done {
+            let first = self.model.is_none();
+            if first || self.cam.dist <= 0.0 {
+                self.frame_camera(&b.model);
+            }
+            let moved = self.model.as_ref().is_none_or(|m| m.poses != b.model.poses);
+            self.model = Some(Arc::new(b.model));
+            self.prop_peaks.clear();
+            self.prop_curves.clear();
+            // Faces follow the parts and the workbench pose alone: marking blocks keeps them, and the
+            // pick image with them (rendering it anew per marked block made drag marking stutter).
+            if self.faces_gen != Some(b.gen) || self.faces.len() != b.faces.len() || moved {
+                self.faces = Arc::new(b.faces);
+                self.faces_gen = Some(b.gen);
+            }
+            self.view_dirty = true;
+            self.sweep = None;
+            self.stab = None;
+            self.sim = None;
+        }
+        let latest = editor::LATEST.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if latest.as_ref().map(|s| s.gen) != self.snapshot.as_ref().map(|s| s.gen) {
+            self.snapshot = latest;
+            self.model_dirty = true;
+            self.sync_marks();
+        }
+        // Joint settings changed in the mechanisms plugin (or it was loaded or unloaded).
+        if self.mech_polled.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(250)) {
+            self.mech_polled = Some(std::time::Instant::now());
+            let g = crate::game::mechlink::gen();
+            // Workbench Pose: the mechanisms plugin draws it while the Aero wings mode is on.
+            let posed = crate::gui::toolbar::POSE_ON.load(Ordering::Relaxed);
+            let can = crate::game::mechlink::show_pose(posed && crate::gui::toolbar::active());
+            crate::gui::toolbar::POSE_AVAILABLE.store(can, Ordering::Relaxed);
+            if g != self.mech_gen || posed != self.mech_posed {
+                (self.mech_gen, self.mech_posed) = (g, posed);
+                self.model_dirty = true;
+            }
+        }
+        if !self.model_dirty || self.building.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(comps) = self.current_comps() else {
+            return;
+        };
+        self.model_dirty = false;
+        self.building.store(true, Ordering::Release);
+        let (lib, des, building, built) = (self.lib.clone(), self.des.clone(), self.building.clone(), self.built.clone());
+        let posed = self.mech_posed;
+        let gen = self.snapshot.as_ref().map_or(0, |s| s.gen as u64);
+        let ptrs = self.snapshot.as_ref().map(|s| s.ptrs.clone()).unwrap_or_default();
+        let _ = std::thread::Builder::new().name("aero-build".into()).spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _fault = crate::fault::enter(crate::fault::stage::ANALYSIS);
+                let mut lib = lib.lock().unwrap_or_else(|p| p.into_inner());
+                let t = std::time::Instant::now();
+                // At the workbench joint settings the mechanisms plugin holds while Workbench Pose
+                // is on (the game's view shows them then); as built otherwise.
+                let joints = if posed { crate::game::mechlink::joints(&comps, &ptrs) } else { None };
+                let model = Model::build(comps, &mut lib, &des);
+                let model = match &joints {
+                    Some(js) => model.posed(js, &mut lib),
+                    None => model,
+                };
+                let mut faces = view::faces(&model.grid);
+                // Workbench pose: each face where its body is turned to (`Model::posed`).
+                for f in &mut faces {
+                    if let Some(t) = model.poses.get(model.comps[f.comp as usize].body as usize) {
+                        f.poly.iter_mut().for_each(|p| *p = t.apply(*p));
+                        f.normal = t.dir(f.normal);
+                    }
+                }
+                log_line(&format!(
+                    "model: {} comps, {} voxels, {} panels, {} faces, missing defs {:?}, {}, {} ms",
+                    model.comps.len(),
+                    model.grid.count_filled(),
+                    model.panels.len(),
+                    faces.len(),
+                    model.grid.missing,
+                    match &joints {
+                        None => "as built (Workbench Pose off or mechanisms plugin not loaded)".to_string(),
+                        Some(_) => format!("{} of {} bodies posed", model.poses.iter().filter(|p| **p != crate::pose::Pose::IDENTITY).count(), model.poses.len()),
+                    },
+                    t.elapsed().as_millis()
+                ));
+                Built { model, faces, gen }
+            }));
+            match result {
+                Ok(b) => *built.lock().unwrap_or_else(|p| p.into_inner()) = Some(b),
+                Err(_) => log_line("model build panicked"),
+            }
+            building.store(false, Ordering::Release);
+        });
+    }
+
+    fn frame_camera(&mut self, m: &Model) {
+        let g = &m.grid;
+        let lo = crate::physics::body::aero_pos(g.min);
+        let hi = crate::physics::body::aero_pos([g.min[0] + g.dims[0] as i32, g.min[1] + g.dims[1] as i32, g.min[2] + g.dims[2] as i32]);
+        let size = (hi - lo).len();
+        self.cam.target = (lo + hi) * 0.5;
+        self.cam.dist = size * 1.4;
+    }
+
+    /// Vehicle stats on one line, then anything that needs attention.
+    fn header(&mut self, ui: &Ui) {
+        if !editor::editor_active() {
+            ui.text_colored(WARN, "Open a vehicle in the workbench to analyse it.");
+        }
+        match &self.model {
+            Some(m) => {
+                let items = [
+                    ("Mass", format!("{:.0} kg", m.mass)),
+                    ("Wing area", format!("{:.2} m²", m.s_ref)),
+                    ("MAC", format!("{:.2} m", m.mac_ref)),
+                    ("Span", format!("{:.2} m", m.b_ref)),
+                    ("Panels", m.panels.len().to_string()),
+                    ("Parts", m.comps.len().to_string()),
+                ];
+                for (i, (k, v)) in items.iter().enumerate() {
+                    if i > 0 {
+                        ui.same_line_with_spacing(0.0, 22.0);
+                    }
+                    ui.text_colored(DIM, k);
+                    ui.same_line_with_spacing(0.0, 6.0);
+                    ui.text(v);
+                }
+                if m.panels.is_empty() {
+                    ui.text_colored(WARN, "No wings marked");
+                    if ui.is_item_hovered() {
+                        hover_tip(ui, "Mark wing blocks using the Aero Wings toolbar tool. Without marked wings, reference area and length use the fuselage.");
+                    }
+                }
+                if !m.grid.missing.is_empty() {
+                    ui.text_colored(WARN, format!("Unknown parts, counted as one block each: {}", m.grid.missing.join(", ")));
+                }
+            }
+            None if self.building.load(Ordering::Relaxed) => ui.text_colored(DIM, "Building model..."),
+            None => ui.text_colored(DIM, "No vehicle"),
+        }
+        if !self.status.is_empty() {
+            ui.text_colored(DIM, &self.status);
+        }
+        ui.dummy([0.0, 2.0]);
+    }
+
+
+    fn push_undo(&mut self, before: Designations) {
+        self.redo.clear();
+        self.undo.push(before);
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+    }
+
+    fn undo_designation(&mut self) {
+        match self.undo.pop() {
+            Some(d) => {
+                self.redo.push(std::mem::replace(&mut self.des, d));
+                self.designations_changed();
+            }
+            None => self.status = "nothing to undo".into(),
+        }
+    }
+
+    fn redo_designation(&mut self) {
+        match self.redo.pop() {
+            Some(d) => {
+                self.undo.push(std::mem::replace(&mut self.des, d));
+                self.designations_changed();
+            }
+            None => self.status = "nothing to redo".into(),
+        }
+    }
+}
+
+/// What a press does in Mark blocks and Fill body (`Overlay::press`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    /// Mark into this wing (and select it).
+    Mark(u32),
+    /// Select this wing.
+    Select(u32),
+    /// Nothing: no wing is selected.
+    Nothing,
+    /// Nothing: Shift + click on a block of no wing.
+    NotWing,
+}
+
+/// Logs (rate-limited) when the guarded scope took over 4 ms: where a slow frame goes.
+struct SlowLog(&'static str, std::time::Instant);
+
+impl Drop for SlowLog {
+    fn drop(&mut self) {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ms = self.1.elapsed().as_secs_f64() * 1e3;
+        let now = crate::game::editor::now_ms();
+        if ms > 4.0 && now.saturating_sub(LAST.load(Ordering::Relaxed)) > 1000 {
+            LAST.store(now, Ordering::Relaxed);
+            log_line(&format!("slow: {} took {ms:.1} ms", self.0));
+        }
+    }
+}
+
+impl ImguiRenderLoop for Overlay {
+    fn initialize<'a>(&'a mut self, ctx: &mut Context, render_context: &'a mut dyn RenderContext) {
+        stormworks_core::unload::note_window();
+        ctx.set_ini_filename(None);
+        let blank = vec![0u8; VIEW_W * VIEW_H * 4];
+        match render_context.load_texture(&blank, VIEW_W as u32, VIEW_H as u32) {
+            Ok(t) => self.tex = Some(t),
+            Err(e) => log_line(&format!("voxel view texture failed: {e:?}")),
+        }
+        log_line("overlay initialised (F7 toggles the aero analysis window)");
+    }
+
+    fn before_render<'a>(&'a mut self, _ctx: &mut Context, render_context: &'a mut dyn RenderContext) {
+        if self.upload {
+            self.upload = false;
+            if let (Some(tex), Some(img)) = (self.tex, self.img.as_ref()) {
+                if let Err(e) = render_context.replace_texture(tex, &img.rgba, img.w as u32, img.h as u32) {
+                    log_line(&format!("voxel view upload failed: {e:?}"));
+                }
+            }
+        }
+    }
+
+    fn render(&mut self, ui: &mut Ui) {
+        #[cfg(feature = "logging")]
+        crate::hang::FRAMES.fetch_add(1, Ordering::Relaxed);
+        // A panic here would unwind into the game's wglSwapBuffers and abort it.
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui))).is_ok();
+        if !ok {
+            self.open = false;
+            self.set_world(false);
+            editor::WANTED.store(false, Ordering::Relaxed);
+            log_line("overlay frame panicked; window closed (see the PANIC line above)");
+        }
+    }
+
+    fn message_filter(&self, io: &Io) -> MessageFilter {
+        self.filter(io)
+    }
+}
+
+impl Overlay {
+    fn frame(&mut self, ui: &Ui) {
+        let _fault = crate::fault::enter(crate::fault::stage::OVERLAY_RENDER);
+        crate::paint::new_frame();
+        crate::gui::toolbar::upload_icons();
+        // imgui-rs builds the draw-list slice from a null pointer when a frame draws nothing,
+        // which panics under debug assertions (and is UB anyway): always emit one invisible quad.
+        ui.get_foreground_draw_list().add_rect([-4.0, -4.0], [-3.0, -3.0], [0.0, 0.0, 0.0, 0.01]).filled(true).build();
+        if crate::settings::ANALYSIS_KEY.pressed(ui) {
+            self.open = !self.open;
+        }
+        if crate::settings::FLIGHT_DATA_KEY.pressed(ui) {
+            self.flight_data = !self.flight_data;
+        }
+        crate::game::flight::DEBUG_WANTED.store(self.flight_data, Ordering::Relaxed);
+        if crate::settings::VEHICLES_KEY.pressed(ui) {
+            self.vehicles = !self.vehicles;
+        }
+        if self.vehicles {
+            self.draw_vehicle_list(ui);
+        }
+        crate::game::watch::FREE_CURSOR.store(self.vehicles, Ordering::Relaxed);
+        // A couple of frames more without mouse input after closing: the game's last cursor
+        // position is stale and the first move would jerk the view.
+        self.mouse_hold = if self.vehicles { 2 } else { self.mouse_hold.saturating_sub(1) };
+        if self.flight_data {
+            self.draw_flight_data(ui);
+            flight_hud::draw_force_arrows(ui);
+        }
+        editor::WANTED.store(self.open || self.world, Ordering::Relaxed);
+        if self.open || self.world {
+            self.pump_model();
+        }
+        self.bench_mode(ui);
+        if self.world {
+            self.publish_paint();
+        }
+        if !self.open {
+            return;
+        }
+        let mut open = self.open;
+        ui.window("Aero analysis##aero").size([840.0, 700.0], Condition::FirstUseEver).opened(&mut open).build(|| {
+            if crate::settings::UNDO_KEY.pressed(ui) && ui.is_window_focused_with_flags(imgui::WindowFocusedFlags::ROOT_AND_CHILD_WINDOWS) {
+                self.undo_designation();
+            }
+            self.header(ui);
+            if let Some(_bar) = ui.tab_bar("##aero_tabs") {
+                if let Some(m) = self.model.clone() {
+                    if let Some(_t) = ui.tab_item("Sweep") {
+                        ui.dummy([0.0, 4.0]);
+                        self.tab_static(ui, &m);
+                    }
+                    if let Some(_t) = ui.tab_item("Stability") {
+                        ui.dummy([0.0, 4.0]);
+                        self.tab_stability(ui, &m);
+                    }
+                    if let Some(_t) = ui.tab_item("Simulation") {
+                        ui.dummy([0.0, 4.0]);
+                        self.tab_sim(ui);
+                    }
+                    if let Some(_t) = ui.tab_item("Area rule") {
+                        ui.dummy([0.0, 4.0]);
+                        self.tab_transonic(ui, &m);
+                    }
+                    if let Some(_t) = ui.tab_item("Wings") {
+                        ui.dummy([0.0, 4.0]);
+                        self.tab_voxels(ui, &m);
+                    }
+                    if !m.props.is_empty() {
+                        if let Some(_t) = ui.tab_item("Rotors") {
+                            ui.dummy([0.0, 4.0]);
+                            self.tab_props(ui, &m);
+                        }
+                    }
+                }
+                if let Some(_t) = ui.tab_item("Settings") {
+                    ui.dummy([0.0, 4.0]);
+                    self.tab_settings(ui);
+                }
+            }
+        });
+        self.open = open;
+        self.refresh_view();
+    }
+
+    fn filter(&self, io: &Io) -> MessageFilter {
+        let mut f = MessageFilter::empty();
+        // The F8 list owns the mouse while open (the view must not turn under the cursor);
+        // keys still go to the game.
+        if self.vehicles || self.mouse_hold > 0 {
+            f |= MessageFilter::InputMouse | MessageFilter::InputRaw;
+        }
+        if !self.open && !self.bench {
+            return f;
+        }
+        if io.want_capture_mouse {
+            f |= MessageFilter::InputMouse | MessageFilter::InputRaw;
+        }
+        // While the window has focus the workbench gets no keys (Ctrl+Z here must not undo a
+        // build step too); click outside the window to give the keyboard back to the game.
+        if io.want_text_input || io.want_capture_keyboard {
+            f |= MessageFilter::InputKeyboard | MessageFilter::InputRaw;
+        }
+        f
+    }
+}
