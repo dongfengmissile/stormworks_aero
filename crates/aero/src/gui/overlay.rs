@@ -1810,20 +1810,12 @@ impl Overlay {
         if let Some(_t) = table(ui, "##flight_g_slider", &SETTING_SLIDER_COLS) {
             let g_en = fly.0 && host && on(setting(S_GFORCE));
             let mut g_int = crate::game::flight::g_force_intensity();
-            let gp = crate::pilot::gforce::Params::default().scaled(g_int);
-            let g_tip = format!(
-                "Scales G-force thresholds, endurance, and blackout severity (Alt+Click to type).\n\
-                Grey-out: +{:.1} G | Blackout: +{:.1} G | G-LOC: +{:.1} G\n\
-                Red-out: -{:.1} to -{:.1} G | Reserve: {:.1} s | Out: {:.1} s\n\
-                Damage: >{:.1} G ({:.1} hp/s)",
-                gp.grey, gp.black, gp.gloc, gp.red_start, gp.red_full, gp.reserve_s, gp.out_s, gp.dmg_gz_start, gp.dmg_rate
-            );
             let (chg, commit) = setting_slider_row(
                 ui,
                 2,
                 "G-force intensity",
                 "##gforce_int",
-                &g_tip,
+                "",
                 g_en,
                 &mut self.gforce_slider,
                 &mut g_int,

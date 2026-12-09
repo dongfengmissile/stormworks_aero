@@ -453,10 +453,14 @@ unsafe extern "system" fn detach_detour(a1: usize, a2: usize, peer: usize, char_
 type KeyEvent = unsafe extern "system" fn(usize, usize, usize, usize, usize, i32, i32) -> usize;
 static O_KEY_EVENT: OnceLock<KeyEvent> = OnceLock::new();
 
-/// `sim_on_key_event(.., action, state)`: this machine's player presses nothing while out cold.
+/// `sim_on_key_event` action id for `action_map` (`c_event_logic_to_game_toggle_map`).
+const ACTION_TOGGLE_MAP: i32 = 0x6F;
+
+/// `sim_on_key_event(.., action, state)`: this machine's player presses nothing while out cold,
+/// except toggling the map.
 unsafe extern "system" fn key_event_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, action: i32, state: i32) -> usize {
     let Some(&orig) = O_KEY_EVENT.get() else { return 0 };
-    if state != 0 && LOCAL_OUT.load(Ordering::Relaxed) && now_ms().saturating_sub(LOCAL_OUT_MS.load(Ordering::Relaxed)) <= STALE_MS {
+    if state != 0 && action != ACTION_TOGGLE_MAP && LOCAL_OUT.load(Ordering::Relaxed) && now_ms().saturating_sub(LOCAL_OUT_MS.load(Ordering::Relaxed)) <= STALE_MS {
         return 0;
     }
     orig(s, a2, a3, a4, a5, action, state)
@@ -523,9 +527,10 @@ unsafe fn edit_view(view: usize) {
     }
     let dark = if v.out { 1.0 } else { v.dark };
     // Shader: clarity = 1 - clamp(d² - thr, 0, 1)·strength, d² = 0 at the centre, ~1 at the
-    // sides' middle. Tunnel vision closes in from the edges; all black from about dark 0.85.
+    // sides' middle. Tunnel vision closes in from the edges, capping at 80% black (20% visible)
+    // at full blackout / G-LOC so the player can still dimly see.
     let (thr, strength, rgba) = if dark >= v.red {
-        (1.0 - 1.6 * dark, 0.1 + 3.9 * dark, [0u8, 0, 0, 255])
+        (1.0 - 2.0 * dark, 0.1 + 0.7 * dark, [0u8, 0, 0, 255])
     } else {
         // Redout: a red veil over the whole view, thickest at the edges.
         (0.6 - 1.6 * v.red, 0.1 + 0.8 * v.red, [190u8, 0, 0, 255])

@@ -26,9 +26,13 @@ pub(crate) type Deriv = (&'static str, f64, i32, &'static str, &'static str);
 
 /// A tooltip wrapped to a readable width (imgui tooltips are one line per paragraph otherwise).
 pub(crate) fn hover_tip(ui: &Ui, text: impl AsRef<str>) {
+    let text = text.as_ref();
+    if text.is_empty() {
+        return;
+    }
     ui.tooltip(|| {
         let _wrap = ui.push_text_wrap_pos_with_pos(ui.current_font_size() * 30.0);
-        ui.text(text.as_ref());
+        ui.text(text);
     });
 }
 
