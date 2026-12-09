@@ -282,6 +282,7 @@ unsafe fn install_paint_hook() {
     }
     let _ = crate::paint::FLIGHT_SHOWN.set(|| crate::game::flight::DEBUG_WANTED.load(Ordering::Relaxed) && crate::game::flight::setting(crate::game::flight::S_FLY).load(Ordering::Relaxed));
     crate::paint::install();
+    crate::paint::install_flex();
 }
 
 /// Rotor blur: the three pushes first (they route tagged items), the draw last, all or nothing,

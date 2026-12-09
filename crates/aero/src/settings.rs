@@ -4,7 +4,17 @@
 
 /// The file's text for these (name, value) settings.
 pub fn encode(flags: &[(&str, bool)]) -> String {
-    let attrs: String = flags.iter().map(|(n, v)| format!(" {n}=\"{v}\"")).collect();
+    encode_all(flags, &[])
+}
+
+/// The file's text for boolean flags plus float settings.
+pub fn encode_all(flags: &[(&str, bool)], floats: &[(&str, f32)]) -> String {
+    let mut attrs: String = flags.iter().map(|(n, v)| format!(" {n}=\"{v}\"")).collect();
+    for (n, v) in floats {
+        if v.is_finite() {
+            attrs.push_str(&format!(" {n}=\"{v:.3}\""));
+        }
+    }
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<aero{attrs}/>\n")
 }
 
@@ -12,6 +22,11 @@ pub fn encode(flags: &[(&str, bool)]) -> String {
 /// an older or newer plugin's file): the setting keeps its default.
 pub fn decode(text: &str, name: &str) -> Option<bool> {
     crate::xml::tags(text).find(|t| t.name == "aero" && !t.close)?.get(name)?.trim().parse().ok()
+}
+
+/// One float setting from the file's text.
+pub fn decode_f32(text: &str, name: &str) -> Option<f32> {
+    crate::xml::tags(text).find(|t| t.name == "aero" && !t.close)?.get(name)?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 #[cfg(windows)]
@@ -150,6 +165,13 @@ mod file {
         ]
     }
 
+    fn floats() -> [(&'static str, &'static std::sync::atomic::AtomicU32, f32, f32); 2] {
+        [
+            ("wing_flex_stiffness", &crate::game::flight::WING_FLEX_STIFFNESS, 0.1, 10.0),
+            ("g_force_intensity", &crate::game::flight::G_FORCE_INTENSITY, 0.25, 3.0),
+        ]
+    }
+
     fn path() -> Option<std::path::PathBuf> {
         let dir = &crate::game::flight::PATHS.get()?.1;
         dir.is_dir().then(|| dir.join("aero.xml"))
@@ -167,6 +189,11 @@ mod file {
                 flag.store(v, Ordering::Relaxed);
             }
         }
+        for (name, slot, lo, hi) in floats() {
+            if let Some(v) = super::decode_f32(&text, name) {
+                slot.store(v.clamp(lo, hi).to_bits(), Ordering::Relaxed);
+            }
+        }
         log_line(&format!("settings read from aero.xml: {}", text.lines().last().unwrap_or_default()));
     }
 
@@ -177,7 +204,8 @@ mod file {
             return; // the manager reads the flags back through swml_get
         }
         let Some(p) = path() else { return };
-        let text = super::encode(&flags().map(|(n, f)| (n, f.load(Ordering::Relaxed))));
+        let fl: Vec<(&str, f32)> = floats().iter().map(|(n, s, lo, hi)| (*n, f32::from_bits(s.load(Ordering::Relaxed)).clamp(*lo, *hi))).collect();
+        let text = super::encode_all(&flags().map(|(n, f)| (n, f.load(Ordering::Relaxed))), &fl);
         let tmp = p.with_extension("xml.tmp");
         if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &p)) {
             log_line(&format!("settings not saved to {}: {e}", p.display()));
@@ -200,5 +228,9 @@ mod tests {
         assert_eq!(decode("<aero flight_model=\"maybe\"/>", "flight_model"), None);
         assert_eq!(decode("", "flight_model"), None);
         assert_eq!(decode("<aero flight_model=\"fal", "flight_model"), None);
+        let with_f = encode_all(&[("flight_model", true)], &[("wing_flex_stiffness", 0.36), ("g_force_intensity", 1.5)]);
+        assert_eq!(decode_f32(&with_f, "wing_flex_stiffness"), Some(0.36));
+        assert_eq!(decode_f32(&with_f, "g_force_intensity"), Some(1.5));
+        assert_eq!(decode_f32(&with_f, "missing"), None);
     }
 }

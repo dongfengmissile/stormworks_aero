@@ -629,6 +629,8 @@ struct Craft {
     flex: Vec<crate::physics::flex::WingFlexState>,
     /// Low-pass filtered world acceleration for wing-flex inertial G-load (removes 60 Hz solver jitter).
     flex_accel: V3,
+    /// True once static pre-bend collision deformation has been applied to Bullet compound shapes on spawn.
+    flex_prebend_coll: bool,
     /// Thrust estimate: vehicle CoM velocity and our applied air force last tick, filtered thrust.
     prev_vel: Option<V3>,
     prev_aero: V3,
@@ -710,6 +712,12 @@ pub(crate) static JET_RAM: AtomicBool = AtomicBool::new(true);
 pub(crate) static ADDON_VEHICLES: AtomicBool = AtomicBool::new(true);
 /// G-force effects on seated players: vision, G-LOC, g damage (`gload`).
 pub(crate) static G_FORCE: AtomicBool = AtomicBool::new(true);
+/// G-force intensity multiplier stored as f32 bits (default 1.0, range 0.25..3.0).
+pub(crate) static G_FORCE_INTENSITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000);
+
+pub(crate) fn g_force_intensity() -> f32 {
+    f32::from_bits(G_FORCE_INTENSITY.load(Ordering::Relaxed)).clamp(0.25, 3.0)
+}
 /// Visual wing flexibility and aeroelastic flutter (shadow VBO bending + twist + sub-grid riding).
 pub(crate) static WING_FLEX: AtomicBool = AtomicBool::new(true);
 /// Feed wing elastic twist, plunge damping, sweep washout, and flutter back into aerodynamics.
@@ -1500,6 +1508,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             stall: Vec::new(),
             flex: Vec::new(),
             flex_accel: V3::ZERO,
+            flex_prebend_coll: false,
             prev_vel: None,
             prev_aero: V3::ZERO,
             thrust: 0.0,
@@ -1725,6 +1734,24 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         let mut deflect: Vec<f64> =
             model.fin_live.iter().map(|f| f.and_then(|f| Some(f.sign * live_angle(*craft.comp_ptrs.get(f.comp)?, f.src)?)).unwrap_or(0.0)).collect();
         if flex_on {
+            // Apply static per-vehicle wing pre-bend ONCE to each body's Bullet compound collision
+            // shape on spawn (never mutated dynamically at 60 Hz during active bending/flutter).
+            if !craft.flex_prebend_coll {
+                craft.flex_prebend_coll = true;
+                if model.flex_specs.iter().any(|s| s.active && s.prebend_h.abs() > 1e-4) {
+                    let rest_flex = model.fresh_flex();
+                    let prebend_map: HashMap<usize, stormworks_core::paint::FlexBody> = model
+                        .flex_visual_bodies(&lbs, &rest_flex, craft.key)
+                        .into_iter()
+                        .filter_map(|(b_idx, fb)| bodies.get(b_idx).map(|&b_ptr| (b_ptr, fb)))
+                        .collect();
+                    let _moved = crate::paint::apply_static_prebend_collision(&prebend_map);
+                    #[cfg(feature = "logging")]
+                    if _moved > 0 {
+                        log_line(&format!("flight: vehicle {id}: pre-bent {_moved} Bullet collision shapes"));
+                    }
+                }
+            }
             let dt_flex = craft.dt.clamp(1.0 / 240.0, 0.05);
             let raw_acc = craft.prev_vel.map_or(V3::ZERO, |pv| (mb.vel - pv) * (1.0 / dt_flex));
             let acc_len = raw_acc.len();

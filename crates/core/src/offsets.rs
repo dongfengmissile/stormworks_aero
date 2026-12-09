@@ -27,6 +27,8 @@ pub const OFF_EDITOR_VEHICLE: usize = 0x13C8;
 /// Ring buffers `{T** items; u32 mod; u32 offset; u32 count}`: element i = items[(i+offset)%mod].
 pub const OFF_VEHICLE_BODIES: usize = 0x00;
 pub const OFF_BODY_COMPONENTS: usize = 0x3F0;
+/// Dynamic-draw components ring (`body_draw_dynamic` 0x4A9350 loops over this, not `0x3F0`).
+pub const OFF_BODY_DYNAMIC_COMPONENTS: usize = 0x408;
 pub const OFF_COMP_POS: usize = 0x18; // int3 voxel position
 pub const OFF_COMP_ROT: usize = 0x30; // int[9] row-major voxel rotation
 pub const OFF_COMP_DEF: usize = 0x58; // c_scene_tile_definition* (a mirror variant)
@@ -220,6 +222,15 @@ pub const OFF_RUDDER_ANGLE: usize = 0x274;
 pub const GAME_AIR_FORCE_RETURNS: [usize; 2] = [0x003e_3840, 0x0043_cdaa];
 
 pub const OFF_BODY_PHYS_OBJ: usize = 0x718; // mm_physics_scene_object*
+pub const OFF_OBJ_COMPOUND_SHAPE: usize = 0x160; // btCompoundShape* on mm_physics_scene_object_compound_shape
+pub const RVA_BT_COMPOUND_SHAPE_VTABLE: usize = 0x00ae_5d28;
+/// `advanced_wheel_tick(comp, a2, a3, a4, phys_obj, body_origin, dt, physics_scene, ...)`:
+/// raycasts suspension and applies tire forces using `phys_obj + OFF_OBJ_WORLD`.
+pub const RVA_WHEEL_TICK: usize = 0x003a_ca40;
+pub const WHEEL_TICK_PROLOGUE: [u8; 32] = [
+    0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10, 0x48, 0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d,
+    0xa8, 0xd8, 0xfb, 0xff, 0xff, 0x48,
+];
 pub const OFF_BODY_ORIGIN: usize = 0x720; // f32x3: world = (voxel·0.25 − origin)·M
 pub const OFF_BODY_NO_FORCE: usize = 0x1478; // u8: vanilla skips force flush when set
 pub const OFF_BODY_WIND: usize = 0x14D0; // f32x3 wind velocity, world, this tick
@@ -360,6 +371,15 @@ pub const OFF_SETTINGS_AIR_DENSITY: usize = 0xC4; // f32 sea-level air density (
 pub const RVA_CHUNK_DRAW: usize = 0x0068_0c00;
 /// `depth_chunk_draw_item(bindset, mesh, first, count, mat_world)`: shadow-map depth pass for 232-byte items.
 pub const RVA_DEPTH_DRAW: usize = 0x0092_b1f0;
+/// `body_draw_dynamic(body, queue, mat_cur_f64, mat_prev_f64, a5, a6, a7, a8, a9, a10)`:
+/// queues every dynamic component mesh (wheel tires, props, rudders, lights, doors, etc.) on `body`.
+pub const RVA_BODY_DRAW_DYNAMIC: usize = 0x004a_9350;
+/// Helper called at the top of `body_draw_dynamic` for ropes/pipes/decals on `body`.
+pub const RVA_BODY_DRAW_PIPES: usize = 0x004a_96d0;
+pub const BODY_DRAW_DYNAMIC_PROLOGUE: [u8; 28] = [
+    0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0x48, 0xfe, 0xff, 0xff, 0x48, 0x81, 0xec, 0x80, 0x02,
+    0x00, 0x00,
+];
 /// Class draws of moving component meshes (vtable +0x470, game thread; `[fin-paint RE]`):
 /// `(comp, queue, matA, matB, a5, a6, a7, a8 override flag, a9, a10 colour)`. With a8 != 0 the
 /// mesh's three paint colours are a10 instead of `comp+0x60..0x68`; the items reach

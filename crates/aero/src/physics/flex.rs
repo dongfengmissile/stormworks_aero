@@ -112,6 +112,10 @@ pub struct WingFlexSpec {
     pub m_dd: f64,
     /// Thin-airfoil camber zero-lift pitching moment coefficient (`C_m0 ≈ -0.22 * cl0`).
     pub cm0: f64,
+    /// Panel's 1G aerodynamic lift share (N) for static load previews in the editor.
+    pub lift_share: f64,
+    /// Static per-vehicle wing pre-bend tip displacement (m along `+e_n` at 0G rest; negative = droop).
+    pub prebend_h: f64,
 }
 
 impl Default for WingFlexSpec {
@@ -147,6 +151,8 @@ impl Default for WingFlexSpec {
             lco_h_frac: 0.025,
             m_dd: 0.80,
             cm0: 0.0,
+            lift_share: 0.0,
+            prebend_h: 0.0,
         }
     }
 }
@@ -377,9 +383,52 @@ impl WingFlexSpec {
             lco_h_frac,
             m_dd: (af.kappa - af.t_c).clamp(0.65, 0.92),
             cm0: -0.22 * af.cl0,
+            lift_share,
+            prebend_h: 0.0,
         };
         spec.fit_swept_ea(grid, panel.cells.iter().copied());
         spec
+    }
+
+    /// Static equilibrium elastic state under a steady `load_g` (e.g. 0G parked, 1G cruise, 5G turn)
+    /// for editor visual previews, solving the exact same nonlinear stiffening curve as `step`.
+    pub fn static_state(&self, load_g: f64, stiffness_scale: f64) -> WingFlexState {
+        let mut st = WingFlexState::default();
+        if !self.active || !load_g.is_finite() || load_g.abs() < 1e-6 {
+            return st;
+        }
+        let horiz = self.e_n.z.abs();
+        if horiz < 0.25 {
+            return st;
+        }
+        let k_scale = stiffness_scale.clamp(0.1, 10.0);
+        let solve_nl = |force: f64, k0: f64, lim: f64, hard_cap: f64| -> f64 {
+            let k0 = k0.max(1.0);
+            let lim = lim.max(1e-4);
+            let mut q = (force / k0).clamp(-hard_cap, hard_cap);
+            for _ in 0..10 {
+                let r = q.abs() / lim;
+                let ex = (r - 0.7).max(0.0);
+                let f_int = k0 * q * (1.0 + 2.5 * ex * ex);
+                let k_tan = if ex > 0.0 { k0 * (1.0 + 2.5 * ex * ex + 5.0 * ex * r) } else { k0 };
+                let dq = (force - f_int) / k_tan.max(1.0);
+                q = (q + dq).clamp(-hard_cap, hard_cap);
+                if dq.abs() < 1e-9 {
+                    break;
+                }
+            }
+            q
+        };
+        // Generalized 1G lift (∫φ_h dη = 0.4) minus inertial wing self-weight relief.
+        let f_h = (0.4 * self.lift_share - self.m_g_h * 9.81) * load_g * horiz;
+        let q_h = solve_nl(f_h, self.k_hh * k_scale, self.h_soft_limit, 1.55 * self.h_soft_limit);
+        // Torsion from quarter-chord lift acting ahead of elastic axis (∫η dη = 0.5).
+        let f_a = 0.5 * self.lift_share * load_g * horiz * self.e_ac;
+        let q_a = solve_nl(f_a, self.k_aa * k_scale, self.a_soft_limit, 1.45 * self.a_soft_limit);
+        st.q = [q_h, q_a];
+        st.prev_q = [q_h, q_a];
+        st.strain = (q_h.abs() / self.h_soft_limit.max(1e-4)).max(q_a.abs() / self.a_soft_limit.max(1e-4));
+        st
     }
 
     /// Fit the swept 40%-chord elastic axis `ea_u(s) = ea_u - (s - s_root) * ea_sweep` across all
@@ -856,6 +905,8 @@ mod tests {
             lco_h_frac: 0.04,
             m_dd: 0.80,
             cm0: 0.0,
+            lift_share: 10000.0,
+            prebend_h: 0.0,
         }
     }
 
@@ -1285,5 +1336,24 @@ mod tests {
         }
         assert!(hi > spec.h_soft_limit, "overload should enter nonlinear regime: hi={hi}");
         assert!(hi - lo < 0.01, "implicit nonlinear spring must not bounce at high Hz: lo={lo}, hi={hi}");
+    }
+
+    #[test]
+    fn static_state_scales_with_load_stiffness_and_orientation() {
+        let mut spec = test_wing(5.0, 1.5, 4.0e4, 2.0e5, 30.0, 0.1, -0.2, 0.3);
+        spec.lift_share = 50_000.0;
+        spec.h_soft_limit = 0.40;
+        let s0 = spec.static_state(0.0, 1.0);
+        assert_eq!(s0.q, [0.0, 0.0]);
+        let s1 = spec.static_state(1.0, 1.0);
+        let s5 = spec.static_state(5.0, 1.0);
+        let s5_stiff = spec.static_state(5.0, 2.0);
+        let s_neg = spec.static_state(-2.0, 1.0);
+        assert!(s1.q[0] > 0.05 && s5.q[0] > s1.q[0], "higher G must bend more: s1={}, s5={}", s1.q[0], s5.q[0]);
+        assert!(s5_stiff.q[0] < s5.q[0], "higher stiffness must bend less: stiff={}, base={}", s5_stiff.q[0], s5.q[0]);
+        assert!(s_neg.q[0] < 0.0, "negative G must bend downward: {}", s_neg.q[0]);
+        // Vertical fin ignores symmetric G-load preview.
+        spec.e_n = v3(0.0, 1.0, 0.0);
+        assert_eq!(spec.static_state(5.0, 1.0).q, [0.0, 0.0]);
     }
 }

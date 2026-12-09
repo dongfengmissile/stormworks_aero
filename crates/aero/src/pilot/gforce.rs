@@ -80,6 +80,53 @@ impl Default for Params {
     }
 }
 
+impl Params {
+    /// Scale pilot G-force intensity (`1.0` = default, higher = lower G thresholds, shorter
+    /// endurance, stronger blackout/damage; lower = more forgiving).
+    pub fn scaled(&self, intensity: f32) -> Self {
+        let s = intensity.clamp(0.25, 3.0);
+        if (s - 1.0).abs() < 1e-4 {
+            return *self;
+        }
+        let inv = 1.0 / s;
+        let sqrt_s = s.sqrt();
+        // Keep +Gz thresholds safely above 1G standing still, preserving grey < black < gloc order.
+        let grey = (self.grey * inv).max(1.5);
+        let black = (self.black * inv).max(grey + 0.3);
+        let gloc = (self.gloc * inv).max(black + 0.3);
+        let red_start = (self.red_start * inv).max(0.5);
+        let red_full = (self.red_full * inv).max(red_start + 0.3);
+        let red_gloc = (self.red_gloc * inv).max(red_full + 0.3);
+        let dmg_gz_start = (self.dmg_gz_start * inv).max(gloc + 0.5);
+        let dmg_gz_full = (self.dmg_gz_full * inv).max(dmg_gz_start + 1.0);
+        let dmg_gx_start = (self.dmg_gx_start * inv).max(2.0);
+        let dmg_gx_full = (self.dmg_gx_full * inv).max(dmg_gx_start + 1.0);
+        Self {
+            grey,
+            black,
+            gloc,
+            reserve_s: self.reserve_s / sqrt_s,
+            reserve_floor_s: self.reserve_floor_s / sqrt_s,
+            floor_over: self.floor_over * inv,
+            slow_onset_bonus: self.slow_onset_bonus * inv,
+            push_pull_penalty: self.push_pull_penalty * inv,
+            red_start,
+            red_full,
+            red_gloc,
+            gx_fwd_grey: (self.gx_fwd_grey * inv).max(2.0),
+            gx_brake_grey: (self.gx_brake_grey * inv).max(1.5),
+            out_s: self.out_s * sqrt_s,
+            recover_s: self.recover_s * sqrt_s,
+            dmg_gz_start,
+            dmg_gz_full,
+            dmg_gx_start,
+            dmg_gx_full,
+            dmg_rate: self.dmg_rate * s,
+            ..*self
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Awake,
@@ -254,6 +301,18 @@ mod tests {
     use super::*;
 
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn intensity_scales_thresholds_and_endurance() {
+        let base = Params::default();
+        assert_eq!(base.scaled(1.0).grey, base.grey);
+        let hard = base.scaled(2.0);
+        let easy = base.scaled(0.5);
+        assert!(hard.grey < base.grey && base.grey < easy.grey);
+        assert!(hard.reserve_s < base.reserve_s && base.reserve_s < easy.reserve_s);
+        assert!(hard.dmg_rate > base.dmg_rate && base.dmg_rate > easy.dmg_rate);
+        assert!(hard.grey > 1.0 && hard.black > hard.grey && hard.gloc > hard.black);
+    }
 
     fn run(p: &Params, pilot: &mut Pilot, gz: f32, gx: f32, secs: f32) -> Output {
         let mut o = Output::default();

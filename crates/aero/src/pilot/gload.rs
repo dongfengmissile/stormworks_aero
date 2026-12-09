@@ -300,7 +300,7 @@ unsafe fn host_tick(host: &mut Host, scene: usize, local_id: Option<u32>, hostin
     let Some(chars) = ring(scene + OFF_SCENE_CHARACTERS, 1 << 16) else { return };
     host.tick += 1;
     let tick = host.tick;
-    let p = *PARAMS;
+    let p = PARAMS.scaled(crate::game::flight::g_force_intensity());
     for d in chars {
         let player = player_of(d);
         if player == 0 || !ptr_ok(d + OFF_D_CHAR_ID, 4) {

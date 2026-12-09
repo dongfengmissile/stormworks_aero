@@ -85,6 +85,8 @@ pub struct Designations {
     pub stiffness: HashMap<[i32; 3], f64>,
     /// Rotor lag damping by position, x the hub's own (`lag::Params`).
     pub lag_damping: HashMap<[i32; 3], f64>,
+    /// Static vehicle-wide wing pre-bend ratio at 0G (fraction of full wing span; negative = droop).
+    pub flex_prebend: f64,
 }
 
 /// Whole wings: union of panels with face-adjacent cells (a wing and the surfaces hinged on it).
@@ -1671,6 +1673,10 @@ impl Model {
                 }
             }
             flex_specs[pi].fit_swept_ea(&grid, all_cells);
+            if des.flex_prebend.abs() >= 0.0005 && flex_specs[pi].e_n.z.abs() >= 0.35 {
+                let vspan = flex_specs[pi].visual_span.max(flex_specs[pi].span);
+                flex_specs[pi].prebend_h = des.flex_prebend.clamp(-0.20, 0.20) * vspan * flex_specs[pi].e_n.z.abs();
+            }
         }
 
         // 2. Discover sub-grids that ride rigidly on a flexing parent wing (pylons, tanks, pods,
@@ -2043,6 +2049,114 @@ impl Model {
         vec![crate::physics::flex::WingFlexState::default(); self.panels.len()]
     }
 
+    /// Static equilibrium wing-flex states for editor visual previews at `load_g` and `stiffness_scale`.
+    pub fn flex_static_states(&self, load_g: f64, stiffness_scale: f64) -> Vec<crate::physics::flex::WingFlexState> {
+        self.flex_specs.iter().map(|spec| spec.static_state(load_g, stiffness_scale)).collect()
+    }
+
+    /// Per-body `LiveBody` transforms for the workbench (identity as built, or from `self.poses`
+    /// when Mechanisms Workbench Pose is active), so `flex_visual_bodies` works identically in the editor.
+    pub fn workbench_live_bodies(&self) -> Vec<LiveBody> {
+        let n = crate::pose::body_count(&self.comps).max(self.poses.len()).max(1);
+        (0..n)
+            .map(|b| {
+                let pose = self.poses.get(b).copied().unwrap_or(crate::pose::Pose::IDENTITY);
+                let [r0, r1, r2, sh] = crate::pose::grid_move(&pose);
+                let rot = [v3(r0[0], r0[1], r0[2]), v3(r1[0], r1[1], r1[2]), v3(r2[0], r2[1], r2[2])];
+                let trans = v3(sh[0], sh[1], sh[2]);
+                LiveBody { origin: V3::ZERO, rot, trans, com: trans, vel: V3::ZERO, omega: V3::ZERO, wind: V3::ZERO }
+            })
+            .collect()
+    }
+
+    /// Transform a body-local aero-frame point `p_local` (on `body_idx`, optionally on `panel_idx`)
+    /// through wing flex `flex` (including static `prebend_h`) and workbench pose `lbs` into final
+    /// posed+deformed aero coordinates (metres).
+    pub fn deform_preview_point(
+        &self,
+        body_idx: usize,
+        panel_opt: Option<usize>,
+        p_local: V3,
+        flex: &[crate::physics::flex::WingFlexState],
+        lbs: &[LiveBody],
+    ) -> V3 {
+        let pose_apply = |b: usize, p: V3| self.poses.get(b).map_or(p, |t| t.apply(p));
+        let world_to_posed_aero = |w: V3| grid_to_aero(w);
+
+        // 1. Rigidly ridden sub-grid (pylon, tank, landing gear, pod).
+        if let Some(r) = self.flex_rides.iter().find(|r| r.child_body == body_idx) {
+            if let (Some(lb_p), Some(lb_c), Some(spec), Some(st)) = (
+                lbs.get(r.parent_body),
+                lbs.get(r.child_body),
+                self.flex_specs.get(r.parent_panel),
+                flex.get(r.parent_panel),
+            ) {
+                let total_h = spec.prebend_h + st.q[0];
+                if spec.active && (total_h.abs() > 1e-6 || st.q[1].abs() > 1e-6) {
+                    let vspan = spec.visual_span.max(spec.span).max(0.25);
+                    let eta = ((r.anchor_aero.dot(spec.e_s) - spec.s_root) / vspan).clamp(0.0, 1.0);
+                    if eta > 1e-3 {
+                        let (anchor_def, _) = crate::physics::flex::deform_aero_point(spec, total_h, st.q[1], r.anchor_aero, spec.e_n);
+                        let disp_a = anchor_def - r.anchor_aero;
+                        let (st_t, ct_t) = (eta * st.q[1]).sin_cos();
+                        let (sb, cb) = (crate::physics::flex::cantilever_dphi(eta) * total_h / vspan).atan().sin_cos();
+                        let w = lb_c.to_world(p_local);
+                        let p_a = grid_to_aero(lb_p.world_to_grid(w));
+                        let d = p_a - r.anchor_aero;
+                        let (du, dn, ds) = (d.dot(spec.e_u), d.dot(spec.e_n), d.dot(spec.e_s));
+                        let du1 = du * ct_t - dn * st_t;
+                        let dn1 = du * st_t + dn * ct_t;
+                        let ds2 = ds * cb - dn1 * sb;
+                        let dn2 = ds * sb + dn1 * cb;
+                        let p_a2 = r.anchor_aero + disp_a + spec.e_u * du1 + spec.e_n * dn2 + spec.e_s * ds2;
+                        return world_to_posed_aero(lb_p.to_world(p_a2));
+                    }
+                }
+            }
+            return pose_apply(body_idx, p_local);
+        }
+
+        // 2. Active primary flexing wing panel.
+        if let Some(pi) = panel_opt {
+            if let (Some(spec), Some(st)) = (self.flex_specs.get(pi), flex.get(pi)) {
+                if spec.active {
+                    let total_h = spec.prebend_h + st.q[0];
+                    if total_h.abs() > 1e-6 || st.q[1].abs() > 1e-6 {
+                        let (p_def, _) = crate::physics::flex::deform_aero_point(spec, total_h, st.q[1], p_local, spec.e_n);
+                        return pose_apply(body_idx, p_def);
+                    }
+                    return pose_apply(body_idx, p_local);
+                }
+            }
+        }
+
+        // 3. Continuous follower (outboard wingtip sub-grid or control surface / secondary strip).
+        let follower = panel_opt
+            .and_then(|pi| self.flex_followers.iter().find(|fl| fl.child_panel == pi))
+            .or_else(|| self.flex_followers.iter().find(|fl| fl.whole_body && fl.child_body == body_idx));
+        if let Some(fl) = follower {
+            if let (Some(lb_p), Some(lb_c), Some(spec), Some(st)) = (
+                lbs.get(fl.parent_body),
+                lbs.get(fl.child_body),
+                self.flex_specs.get(fl.parent_panel),
+                flex.get(fl.parent_panel),
+            ) {
+                let total_h = spec.prebend_h + st.q[0];
+                if spec.active && (total_h.abs() > 1e-6 || st.q[1].abs() > 1e-6) {
+                    let p_in_parent = if fl.child_body == fl.parent_body {
+                        p_local
+                    } else {
+                        grid_to_aero(lb_p.world_to_grid(lb_c.to_world(p_local)))
+                    };
+                    let (p_def, _) = crate::physics::flex::deform_aero_point(spec, total_h, st.q[1], p_in_parent, spec.e_n);
+                    return world_to_posed_aero(lb_p.to_world(p_def));
+                }
+            }
+        }
+
+        pose_apply(body_idx, p_local)
+    }
+
     /// Advance all flexible wing panels by `dt` (s) using live body motion, airspeed, stall,
     /// aft control deflections, and main-body world acceleration (`accel_world`, m/s², +y up).
     /// Returns per-panel `deflect` delta (`-n_sign * delta_aoa`) ready to add into `live_forces`.
@@ -2169,9 +2283,9 @@ impl Model {
                 bb_max,
                 voxels: self.flex_voxels[i].clone(),
                 whole_body: false,
-                prev_tip_h: st.prev_q[0] as f32,
+                prev_tip_h: (spec.prebend_h + st.prev_q[0]) as f32,
                 prev_tip_alpha: st.prev_q[1] as f32,
-                tip_h: st.q[0] as f32,
+                tip_h: (spec.prebend_h + st.q[0]) as f32,
                 tip_alpha: st.q[1] as f32,
             });
         }
@@ -2220,9 +2334,9 @@ impl Model {
                 bb_max,
                 voxels: self.flex_voxels[fl.child_panel].clone(),
                 whole_body: fl.whole_body,
-                prev_tip_h: st.prev_q[0] as f32,
+                prev_tip_h: (spec.prebend_h + st.prev_q[0]) as f32,
                 prev_tip_alpha: st.prev_q[1] as f32,
-                tip_h: st.q[0] as f32,
+                tip_h: (spec.prebend_h + st.q[0]) as f32,
                 tip_alpha: st.q[1] as f32,
             });
         }
@@ -2239,8 +2353,10 @@ impl Model {
             ) else {
                 continue;
             };
+            let prev_h = spec.prebend_h + st.prev_q[0];
+            let cur_h = spec.prebend_h + st.q[0];
             if !spec.active
-                || (st.q[0].abs() < 1e-5 && st.q[1].abs() < 1e-5 && st.prev_q[0].abs() < 1e-5 && st.prev_q[1].abs() < 1e-5)
+                || (cur_h.abs() < 1e-5 && st.q[1].abs() < 1e-5 && prev_h.abs() < 1e-5 && st.prev_q[1].abs() < 1e-5)
             {
                 continue;
             }
@@ -2285,7 +2401,7 @@ impl Model {
                     o.x as f32, o.y as f32, o.z as f32, 1.0,
                 ]
             };
-            rides_by_body.insert(r.child_body, (build_ride(st.prev_q[0], st.prev_q[1]), build_ride(st.q[0], st.q[1])));
+            rides_by_body.insert(r.child_body, (build_ride(prev_h, st.prev_q[1]), build_ride(cur_h, st.q[1])));
         }
 
         let mut all_bodies: HashSet<usize> = wings_by_body.keys().copied().collect();

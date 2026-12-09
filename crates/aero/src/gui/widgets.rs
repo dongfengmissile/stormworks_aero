@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use imgui::{TableColumnFlags, TableColumnSetup, TableFlags, TableRowFlags, Ui};
+use imgui::{Key, MouseButton, SliderFlags, TableColumnFlags, TableColumnSetup, TableFlags, TableRowFlags, Ui};
 
 pub(crate) const CL_COLOR: [f32; 4] = [0.30, 0.80, 0.95, 1.0];
 pub(crate) const CD_COLOR: [f32; 4] = [0.95, 0.40, 0.35, 1.0];
@@ -19,7 +19,9 @@ pub(crate) const FIELD_X: f32 = 92.0;
 pub(crate) const PLOT_PAD_L: f32 = 44.0;
 pub(crate) const PLOT_PAD_R: f32 = 14.0;
 /// Settings tab columns: the setting, its value for all vehicles, the workbench vehicle's own.
-pub(crate) const SETTING_COLS: [(&str, f32); 3] = [("", 360.0), ("All vehicles", 100.0), ("This vehicle", 150.0)];
+pub(crate) const SETTING_COLS: [(&str, f32); 3] = [("", 300.0), ("All vehicles", 120.0), ("This vehicle", 200.0)];
+/// Aligned 2-column table for settings slider rows (name on the left, wide slider on the right).
+pub(crate) const SETTING_SLIDER_COLS: [(&str, f32); 2] = [("", 300.0), ("", 328.0)];
 pub(crate) type Deriv = (&'static str, f64, i32, &'static str, &'static str);
 
 /// A tooltip wrapped to a readable width (imgui tooltips are one line per paragraph otherwise).
@@ -89,6 +91,136 @@ pub(crate) fn setting_row(ui: &Ui, depth: u8, name: &str, tip: &str, flag: &Atom
         }
     }
     changed
+}
+
+/// State for a slider that switches into a direct numeric input box on Alt+Click.
+#[derive(Default)]
+pub(crate) struct AltSliderState {
+    editing: bool,
+    focus: bool,
+    buf: f32,
+}
+
+/// Wide f32 slider with optional logarithmic scaling and Alt+Click direct numeric entry.
+/// Returns `(changed, committed)`: `changed` is true on live drags or commits; `committed` is
+/// true once when a drag finishes or a typed number is accepted (good for saving / undo).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alt_slider_f32(
+    ui: &Ui,
+    state: &mut AltSliderState,
+    label: &str,
+    v: &mut f32,
+    min: f32,
+    max: f32,
+    display_fmt: &str,
+    input_fmt: &str,
+    width: f32,
+    logarithmic: bool,
+    tip: &str,
+) -> (bool, bool) {
+    let _w = ui.push_item_width(width);
+    if state.editing {
+        if state.focus {
+            ui.set_keyboard_focus_here();
+            state.focus = false;
+        }
+        let enter = ui
+            .input_float(format!("{label}##alt_in"), &mut state.buf)
+            .display_format(input_fmt)
+            .enter_returns_true(true)
+            .build();
+        if ui.is_item_hovered() {
+            hover_tip(ui, "Type a value and press Enter (Esc to cancel).");
+        }
+        if ui.is_key_pressed(Key::Escape) {
+            state.editing = false;
+            return (false, false);
+        }
+        if enter || ui.is_item_deactivated() {
+            state.editing = false;
+            if state.buf.is_finite() {
+                let next = state.buf.clamp(min, max);
+                let diff = (next - *v).abs() > 1e-6;
+                *v = next;
+                return (diff, diff);
+            }
+        }
+        return (false, false);
+    }
+    let before = *v;
+    let mut cfg = ui.slider_config(label, min, max).display_format(display_fmt);
+    if logarithmic {
+        cfg = cfg.flags(SliderFlags::LOGARITHMIC);
+    }
+    let mut changed = cfg.build(v);
+    let mut committed = ui.is_item_deactivated_after_edit();
+    if ui.is_item_hovered() {
+        hover_tip(ui, tip);
+        if ui.io().key_alt && ui.is_mouse_clicked(MouseButton::Left) {
+            // Keep the existing value intact instead of jumping to the Alt+Click position.
+            *v = before;
+            state.buf = before;
+            state.editing = true;
+            state.focus = true;
+            changed = false;
+            committed = false;
+        }
+    }
+    if changed {
+        *v = v.clamp(min, max);
+    }
+    (changed, committed)
+}
+
+/// Settings-table slider row matching `setting_row`: indented name on the left, wide Alt+Click
+/// slider + Reset button aligned on the right (inside a `SETTING_SLIDER_COLS` table).
+/// Returns `(changed_live, committed)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn setting_slider_row(
+    ui: &Ui,
+    depth: u8,
+    name: &str,
+    id: &str,
+    tip: &str,
+    enabled: bool,
+    state: &mut AltSliderState,
+    v: &mut f32,
+    min: f32,
+    max: f32,
+    default_val: f32,
+    display_fmt: &str,
+    input_fmt: &str,
+    logarithmic: bool,
+) -> (bool, bool) {
+    ui.table_next_row();
+    ui.table_set_column_index(0);
+    let x = ui.cursor_pos()[0] + 14.0 * depth as f32;
+    ui.set_cursor_pos([x, ui.cursor_pos()[1]]);
+    ui.align_text_to_frame_padding();
+    if enabled {
+        ui.text(name);
+    } else {
+        ui.text_colored(DIM, name);
+    }
+    if ui.is_item_hovered() {
+        hover_tip(ui, tip);
+    }
+    ui.table_set_column_index(1);
+    let _d = ui.begin_disabled(!enabled);
+    let slider_w = (ui.content_region_avail()[0] - 52.0).max(180.0);
+    let (mut chg, mut commit) = alt_slider_f32(ui, state, id, v, min, max, display_fmt, input_fmt, slider_w, logarithmic, tip);
+    ui.same_line_with_spacing(0.0, 6.0);
+    if ui.small_button(format!("Reset##{id}_rst")) {
+        if (*v - default_val).abs() > 1e-6 {
+            *v = default_val;
+            chg = true;
+            commit = true;
+        }
+    }
+    if ui.is_item_hovered() {
+        hover_tip(ui, format!("Reset to {default_val:.2}x."));
+    }
+    (chg, commit)
 }
 
 /// Hairline from the last item to the pane's right edge.
