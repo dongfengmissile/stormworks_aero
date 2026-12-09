@@ -33,13 +33,13 @@ jobs:
             features: ""
     env:
       # The overlay compiles Dear ImGui (C++) and links libstdc++ / winpthreads statically
-      # (.cargo/config.toml): use the posix-thread mingw toolchain, like a typical local mingw.
-      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc-posix
+      # (.cargo/config.toml): use the posix-thread mingw toolchain with lld (--icf=safe).
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: mingw-lld-gcc
       CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc-posix
       CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++-posix
       AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
       CFLAGS_x86_64_pc_windows_gnu: -ffunction-sections -fdata-sections
-      CXXFLAGS_x86_64_pc_windows_gnu: -ffunction-sections -fdata-sections
+      CXXFLAGS_x86_64_pc_windows_gnu: -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti -Os
     steps:
       - uses: actions/checkout@v6
 
@@ -53,14 +53,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/mingw-debs
-          # Bump v1 to force a refresh.
-          key: mingw-debs-${{ steps.image.outputs.os }}-v1
+          # Bump v2 to force a refresh.
+          key: mingw-debs-${{ steps.image.outputs.os }}-v2
 
       - name: Install Windows cross compiler and Rust
         timeout-minutes: 10
         env:
-          # Only the posix-thread compilers (the meta packages also pull the win32-thread set).
-          PKGS: gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+          # Only the posix-thread compilers (the meta packages also pull the win32-thread set) + lld for ICF.
+          PKGS: gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix lld
         run: |
           if [ "${{ steps.mingw-cache.outputs.cache-hit }}" != "true" ] || ! sudo dpkg -i ~/mingw-debs/*.deb; then
             # Cache miss or stale cache (runner image changed): download into our own folder, then install normally.
@@ -70,6 +70,9 @@ jobs:
             sudo rm -rf ~/mingw-debs/partial ~/mingw-debs/lock
             sudo apt-get install --yes --no-install-recommends --fix-broken $PKGS
           fi
+          sudo ln -sf /usr/bin/ld.lld /usr/bin/x86_64-w64-mingw32-ld.lld
+          printf '#!/bin/sh\nexec x86_64-w64-mingw32-gcc-posix -fuse-ld=lld -Wl,--icf=safe "$@"\n' | sudo tee /usr/local/bin/mingw-lld-gcc >/dev/null
+          sudo chmod +x /usr/local/bin/mingw-lld-gcc
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
 
       # Keeps the downloaded crates and their compiled output between runs (Dear ImGui's C++ included).
