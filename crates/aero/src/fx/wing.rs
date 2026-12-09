@@ -303,7 +303,7 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
         }
     };
     for (j, p) in m.panels.iter().enumerate() {
-        if p.cells.is_empty() || !(p.b > 0.0) || !(p.area > 0.0) || !main.contains(&j) || behind(j) {
+        if p.cells.is_empty() || !(p.b > 0.0) || !(p.area > 0.0) || !main.contains(&j) || behind(j) || matches!(p.role, crate::physics::wing::Role::Pitch | crate::physics::wing::Role::Yaw) {
             continue;
         }
         let bi = m.panel_body(p).min(bodies.len() - 1);

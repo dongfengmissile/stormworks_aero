@@ -230,7 +230,20 @@ pub fn free_tips(panels: &[Panel], wing_of: &[usize], body_of: &dyn Fn(usize) ->
             ends.iter().any(|o| {
                 let d = o.2 - e.2;
                 let along = d.dot(span(e.1));
-                along > 0.5 && span(o.1).dot(span(e.1)) > 0.7 && (d - span(e.1) * along).len() < (0.5 * along).max(1.5).max(1.2 * wing_chord(e.0).max(wing_chord(o.0)))
+                if !(along > 0.5 && span(o.1).dot(span(e.1)) > 0.7) {
+                    return false;
+                }
+                if e.0 == o.0 {
+                    return (d - span(e.1) * along).len() < (0.5 * along).max(1.5).max(1.2 * wing_chord(e.0));
+                }
+                if panels[e.1].fwd.iter().any(|&(k, w)| w > 0.1 && wing_of.get(k).copied().unwrap_or(k) == o.0) {
+                    return true;
+                }
+                if matches!(panels[e.1].role, crate::physics::wing::Role::Pitch | crate::physics::wing::Role::Yaw) {
+                    return false;
+                }
+                (d - span(e.1) * along).len() < (0.5 * along).max(1.5)
+                    || panels.iter().enumerate().any(|(q, pq)| wing_of.get(q).copied().unwrap_or(q) == o.0 && (panel_ends(pq).0 - e.2).len() < wing_chord(e.0).max(1.5))
             })
         })
         .collect();
