@@ -43,6 +43,24 @@ pub type ChunkDraw = unsafe extern "system" fn(
     u8,         // wireframe pass
 );
 pub static ORIGINAL: OnceLock<ChunkDraw> = OnceLock::new();
+/// Optional pre-draw chunk mesh/matrix transform registered by a plugin (e.g. aero wing flex).
+/// Returns `(mesh, first, count, m, mp, mn, skip_workbench_paint)`.
+pub type ChunkTransform = unsafe fn(
+    bool,
+    usize,
+    u32,
+    u32,
+    *const f32,
+    *const f32,
+    *const f32,
+    &mut [u32; 28],
+    &mut [f32; 16],
+    &mut [f32; 16],
+    &mut [f32; 16],
+) -> (usize, u32, u32, *const f32, *const f32, *const f32, bool);
+pub static CHUNK_TRANSFORM: OnceLock<ChunkTransform> = OnceLock::new();
+/// Optional once-per-presented-frame hook invoked by `new_frame()`.
+pub static ON_NEW_FRAME: OnceLock<fn()> = OnceLock::new();
 /// Whether flight paint shows now (the aero plugin: its flight model on and F9 open).
 pub static FLIGHT_SHOWN: OnceLock<fn() -> bool> = OnceLock::new();
 
@@ -80,12 +98,12 @@ pub type VoxelColours = HashMap<[i32; 3], u32>;
 pub fn rgba(c: [u8; 3]) -> u32 {
     c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16 | 0xFF00_0000
 }
-const MESH_VBO: usize = 0x60;
-const MESH_IBO: usize = 0x64;
+pub const MESH_VBO: usize = 0x60;
+pub const MESH_IBO: usize = 0x64;
 // Logged in game: +0x54 = 28 (stride), +0x58 = vertex count, +0x5C = index count (multiple of 3).
-const MESH_STRIDE: usize = 0x54;
-const MESH_VCOUNT: usize = 0x58;
-const MESH_ICOUNT: usize = 0x5C;
+pub const MESH_STRIDE: usize = 0x54;
+pub const MESH_VCOUNT: usize = 0x58;
+pub const MESH_ICOUNT: usize = 0x5C;
 const BODY_CHUNK_TABLES: [usize; 2] = [0x4e8, 0x530];
 const MAX_CHUNK_ITEMS: u32 = 8192;
 /// Extra draws per frame at most (each stalled run is one).
@@ -260,6 +278,9 @@ pub fn main_view(on: bool) {
 
 /// Once per presented frame (overlay render, before SwapBuffers).
 pub fn new_frame() {
+    if let Some(f) = ON_NEW_FRAME.get() {
+        f();
+    }
     FRAME_RUNS.store(0, Ordering::Relaxed);
     let frame = FRAME_REBUILD_US.swap(0, Ordering::Relaxed);
     RUNS_MAX_US.fetch_max(frame, Ordering::Relaxed);
@@ -286,7 +307,7 @@ unsafe fn ringvec_elems(base: usize, stride: usize) -> Vec<usize> {
 
 /// IBO ids of a body's chunk meshes (88-byte chunk entries, each a ringvec of 96-byte instances
 /// with geometry elements at +0/+0x10/+0x20; mesh = *(*element + 8)).
-unsafe fn body_ibos(body: usize) -> Vec<u32> {
+pub unsafe fn body_ibos(body: usize) -> Vec<u32> {
     let mut out = Vec::new();
     for table in BODY_CHUNK_TABLES {
         for entry in ringvec_elems(body + table, 88) {
@@ -375,7 +396,11 @@ pub fn publish_workbench(key: u64, colours: &HashMap<usize, Arc<VoxelColours>>) 
 
 pub struct Gl {
     pub bind_buffer: unsafe extern "system" fn(u32, u32),
-    get_buffer_sub_data: unsafe extern "system" fn(u32, isize, isize, *mut c_void),
+    pub gen_buffers: unsafe extern "system" fn(i32, *mut u32),
+    pub delete_buffers: unsafe extern "system" fn(i32, *const u32),
+    pub buffer_data: unsafe extern "system" fn(u32, isize, *const c_void, u32),
+    pub get_buffer_sub_data: unsafe extern "system" fn(u32, isize, isize, *mut c_void),
+    pub buffer_sub_data: unsafe extern "system" fn(u32, isize, isize, *const c_void),
     pub get_integerv: unsafe extern "system" fn(u32, *mut i32),
     multi_draw_elements: Option<MultiDrawElements>,
     depth_func: unsafe extern "system" fn(u32),
@@ -408,7 +433,11 @@ pub fn gl() -> Option<&'static Gl> {
         let sym = gl_proc;
         let gl = Gl {
             bind_buffer: std::mem::transmute::<usize, _>(sym(c"glBindBuffer")?),
+            gen_buffers: std::mem::transmute::<usize, _>(sym(c"glGenBuffers")?),
+            delete_buffers: std::mem::transmute::<usize, _>(sym(c"glDeleteBuffers")?),
+            buffer_data: std::mem::transmute::<usize, _>(sym(c"glBufferData")?),
             get_buffer_sub_data: std::mem::transmute::<usize, _>(sym(c"glGetBufferSubData")?),
+            buffer_sub_data: std::mem::transmute::<usize, _>(sym(c"glBufferSubData")?),
             get_integerv: std::mem::transmute::<usize, _>(sym(c"glGetIntegerv")?),
             multi_draw_elements: sym(c"glMultiDrawElements").map(|p| std::mem::transmute::<usize, MultiDrawElements>(p)),
             depth_func: std::mem::transmute::<usize, _>(sym(c"glDepthFunc")?),
@@ -507,9 +536,16 @@ pub unsafe extern "system" fn chunk_draw_detour(
         let c = c1 | 0xFF00_0000;
         return orig(a1, mesh, first, count, m, mp, mn, light, c, c, c, preview, 1, no_replace, a15, wire);
     }
+    let in_editor = crate::editor::editor_active();
+    let mut mesh_copy = [0u32; 28];
+    let (mut m_buf, mut mp_buf, mut mn_buf) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+    let (mesh_arg, first_arg, count_arg, m_arg, mp_arg, mn_arg, skip_bench) = match CHUNK_TRANSFORM.get() {
+        Some(f) => f(in_editor, mesh, first, count, m, mp, mn, &mut mesh_copy, &mut m_buf, &mut mp_buf, &mut mn_buf),
+        None => (mesh, first, count, m, mp, mn, false),
+    };
     // `wire` != 0 (the workbench block grid on): this call draws the triangles, then the same
     // triangles again as black lines. The paint below passes it on, so the lines stay on top.
-    orig(a1, mesh, first, count, m, mp, mn, light, c1, c2, c3, preview, force, no_replace, a15, wire);
+    orig(a1, mesh_arg, first_arg, count_arg, m_arg, mp_arg, mn_arg, light, c1, c2, c3, preview, force, no_replace, a15, wire);
     if mesh < PTR_MIN {
         return;
     }
@@ -520,9 +556,9 @@ pub unsafe extern "system" fn chunk_draw_detour(
     if !in_bench && !in_flight {
         return;
     }
-    // Workbench: any view of the editor vehicle's meshes. Flight: main view only, F9 open.
-    // The editor must still be ticking: its meshes' GL ids are recycled once it closes.
-    let bench = in_bench && WORKBENCH_ACTIVE.load(Ordering::Relaxed) && crate::editor::editor_active();
+    // Workbench: any view of the editor vehicle's meshes (paused when a chunk transform bends the mesh).
+    // Flight: main view only, F9 open. The editor must still be ticking: its meshes' GL ids are recycled once it closes.
+    let bench = in_bench && WORKBENCH_ACTIVE.load(Ordering::Relaxed) && in_editor && !skip_bench;
     let flight = in_flight
         && FLIGHT_ACTIVE.load(Ordering::Relaxed)
         && flight_shown()

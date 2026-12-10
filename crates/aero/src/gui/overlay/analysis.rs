@@ -497,7 +497,7 @@ impl Overlay {
         let host = !crate::game::flight::net_client();
         let on = |f: &AtomicBool| f.load(Ordering::Relaxed);
         // On a multiplayer client the rows show the host's settings (they arrive with its vehicles).
-        use crate::game::flight::{setting, S_ADDONS, S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS};
+        use crate::game::flight::{setting, S_ADDONS, S_FLEX_AERO, S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS};
         // What is in force for all vehicles, and for this one: a setting under one that is off does nothing.
         let fly = (hooked && on(setting(S_FLY)), hooked && self.des.sw.fly.unwrap_or(on(setting(S_FLY))));
         let props = (props_hooked && fly.0 && on(setting(S_PROPS)), props_hooked && fly.1 && self.des.sw.props.unwrap_or(on(setting(S_PROPS))));
@@ -551,6 +551,67 @@ impl Overlay {
             saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::game::hooks::JET_SMOKE, (true, false), None);
             saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails and wing condensation in humid air during high-G pulls or transonic flight.", &crate::fx::ENABLED, (true, false), None);
             saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
+            saved |= setting_row(
+                ui,
+                0,
+                "Wing flexibility & flutter",
+                "Visually bend and twist wings under lift, G-loads, touchdown bounce, and aeroelastic flutter. Visual only; does not change physics.",
+                &crate::game::flight::WING_FLEX,
+                (true, false),
+                None,
+            );
+            saved |= setting_row(
+                ui,
+                1,
+                "Aeroelastic force feedback",
+                "Feed wing elastic twist, sweep washout, aileron reversal and flutter into flight physics.",
+                setting(S_FLEX_AERO),
+                (fly.0 && host, false),
+                None,
+            );
+        }
+        if let Some(_t) = table(ui, "##display_sliders", &SETTING_SLIDER_COLS) {
+            let flex_en = fly.0 && host;
+            let mut k = crate::game::flight::wing_flex_stiffness() as f32;
+            let mut flex_tip = format!(
+                "Global wing structural stiffness multiplier (Alt+Click to type).\n\
+                Deflection: {:.0}% | Flutter speed: {:.0}%",
+                100.0 / k.max(0.1),
+                k.max(0.1).sqrt() * 100.0,
+            );
+            if let Some(m) = &self.model {
+                if m.flex_specs.iter().any(|sp| sp.active) {
+                    let s1 = m.flex_static_states(1.0, k as f64);
+                    let s5 = m.flex_static_states(5.0, k as f64);
+                    let max_cm = |st: &[crate::physics::flex::WingFlexState]| {
+                        m.flex_specs.iter().zip(st).filter(|(sp, _)| sp.active).map(|(_, s)| s.q[0].abs() * 100.0).fold(0.0f64, f64::max)
+                    };
+                    flex_tip.push_str(&format!("\nCurrent vehicle: {:.1} cm at 1G | {:.1} cm at 5G", max_cm(&s1), max_cm(&s5)));
+                }
+            }
+            let (chg, commit) = setting_slider_row(
+                ui,
+                1,
+                "Wing stiffness",
+                "##flex_k",
+                &flex_tip,
+                flex_en,
+                &mut self.stiff_slider,
+                &mut k,
+                0.1,
+                10.0,
+                1.0,
+                "%.2fx",
+                "%.2f",
+                true,
+            );
+            if chg && host {
+                crate::game::flight::WING_FLEX_STIFFNESS.store(k.clamp(0.1, 10.0).to_bits(), Ordering::Relaxed);
+                self.view_dirty = true;
+            }
+            if commit && host {
+                saved = true;
+            }
         }
 
         if saved {

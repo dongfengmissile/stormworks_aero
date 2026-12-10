@@ -21,6 +21,9 @@ pub mod physics;
 pub mod rotor;
 /// Visual aerodynamic effects (condensation, vapour, wakes) and their shaders.
 pub mod fx;
+/// In-game wing flexibility runtime: shadow VBO bending, dynamic component transforms, wheel/collision flex.
+#[cfg(windows)]
+pub(crate) mod flex;
 /// The seated player's g-tolerance and its in-game effects.
 pub mod pilot;
 /// In-game integration: hooks, the flight loop, editor tick, watch camera.

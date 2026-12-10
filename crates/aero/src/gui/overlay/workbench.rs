@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use hudhook::imgui::{self, MouseButton, Ui};
 
 use super::analysis::{left_pane, right_pane};
+use super::flex::{deform_preview_faces, draw_flex_overlay, flex_role_summary};
 use super::{Overlay, PickCache, Press, SlowLog, Tool, VIEW_H, VIEW_W};
 use crate::game::editor;
 use crate::gui::view::{self, Face};
@@ -21,14 +22,15 @@ impl Overlay {
     /// applied with the current tool.
     pub(super) fn bench_mode(&mut self, ui: &Ui) {
         let on = crate::gui::toolbar::active();
-        editor::PICK_WANTED.store(on, Ordering::Relaxed);
+        let live_flex = self.flex_bench_live && editor::editor_active();
+        editor::PICK_WANTED.store(on || live_flex, Ordering::Relaxed);
         if on != self.bench {
             self.bench = on;
             // The workbench paint is on exactly while the Aero wings mode is.
             self.set_world(on);
             if on {
                 let _ = crate::gui::toolbar::take_click(); // a press from before the mode
-            } else {
+            } else if !live_flex {
                 // The model's poll (`pump_model`) stops with the mode: the pose goes now.
                 let _ = crate::game::mechlink::show_pose(false);
             }
@@ -229,7 +231,13 @@ impl Overlay {
     }
 
     pub(super) fn tab_voxels(&mut self, ui: &Ui, m: &Arc<Model>) {
+        let stiff = crate::game::flight::wing_flex_stiffness();
+        let flex_states = m.flex_static_states(self.flex_load_g as f64, stiff);
+        let lbs = m.workbench_live_bodies();
+        let active_wings: Vec<usize> = (0..m.panels.len()).filter(|&i| m.flex_specs[i].active).collect();
+
         if let Some(_c) = left_pane(ui) {
+            self.draw_wing_flex_controls(ui, m, &flex_states, &active_wings);
             heading(ui, "Colours");
             for (name, c) in [
                 ("Body", [150u8, 150, 150]),
@@ -296,13 +304,16 @@ impl Overlay {
             self.view_dirty = true;
         }
 
-        // Markers: CoM (yellow) and aerodynamic centre (cyan).
+        // Markers: CoM (yellow), aerodynamic centre (cyan), and optional wing-flex connection overlay.
         let pr = self.cam.projection(VIEW_W, VIEW_H);
         let dl = ui.get_window_draw_list();
         let proj_f7 = |p: V3| -> Option<[f32; 2]> {
             let (x, y, z) = pr.project(p);
             (z > 0.0).then_some([origin[0] + x as f32 / VIEW_W as f32 * size[0], origin[1] + y as f32 / VIEW_H as f32 * size[1]])
         };
+        if self.flex_show_conn {
+            draw_flex_overlay(&dl, &proj_f7, m, &flex_states, &lbs, true);
+        }
         let marker = |p: V3, col: [f32; 4], label: &str| {
             if let Some(s) = proj_f7(p) {
                 dl.add_circle(s, 6.0, col).filled(true).build();
@@ -319,6 +330,7 @@ impl Overlay {
         // Hovered part.
         if let Some(f) = self.hover_face.and_then(|f| self.faces.get(f)) {
             let c = &m.comps[f.comp as usize];
+            let body = c.body as usize;
             let p_idx = face_panel(m, f);
             ui.text(format!("{}  {}, {}, {}  body {}", c.def, c.pos[0], c.pos[1], c.pos[2], c.body));
             if let Some(p) = p_idx.and_then(|p| m.panels.get(p)) {
@@ -337,6 +349,8 @@ impl Overlay {
                     ),
                 );
             }
+            let flex_note = flex_role_summary(m, body, p_idx, &flex_states);
+            ui.text_colored(flex_note.1, flex_note.0);
         }
     }
 
@@ -671,7 +685,7 @@ impl Overlay {
         let before = self.des.clone();
         let d = &mut self.des;
         (d.wings.clear(), d.splits.clear(), d.roles.clear(), d.foils.clear());
-        (d.default_foil, d.default_fin, self.target, self.selected, self.sel_pos) = (0, None, 0, false, None);
+        (d.default_foil, d.default_fin, d.flex_prebend, self.target, self.selected, self.sel_pos) = (0, None, 0.0, 0, false, None);
         if self.des != before {
             self.push_undo(before);
             self.designations_changed();
@@ -753,7 +767,18 @@ impl Overlay {
         self.view_dirty = false;
         let hover_comp = self.hover_face.and_then(|f| self.faces.get(f)).map(|f| f.comp);
         let color = |face: usize| self.face_color(&m, face, hover_comp);
-        self.img = Some(view::render(&self.faces, &|i| color(i), &self.cam, VIEW_W, VIEW_H));
+        let stiff = crate::game::flight::wing_flex_stiffness();
+        let has_deform = self.flex_load_g.abs() > 1e-4
+            || m.flex_specs.iter().any(|s| s.active && s.prebend_h.abs() > 1e-5);
+        let img = if has_deform {
+            let states = m.flex_static_states(self.flex_load_g as f64, stiff);
+            let lbs = m.workbench_live_bodies();
+            let deformed = deform_preview_faces(&m, &self.faces, &states, &lbs);
+            view::render(&deformed, &|i| color(i), &self.cam, VIEW_W, VIEW_H)
+        } else {
+            view::render(&self.faces, &|i| color(i), &self.cam, VIEW_W, VIEW_H)
+        };
+        self.img = Some(img);
         self.upload = true;
     }
 }
@@ -782,7 +807,7 @@ fn wing_blocks(m: &Model, f: &Face) -> Vec<[i32; 3]> {
 
 /// Lifting panel a view face belongs to: a missile fin's own solids (or, when its fins are not
 /// separate solids, the whole part) pick the fin panel; other faces their cell's panel.
-fn face_panel(m: &Model, f: &view::Face) -> Option<usize> {
+pub(super) fn face_panel(m: &Model, f: &view::Face) -> Option<usize> {
     if let Some(&(p, moving)) = m.fin_of.get(&f.comp) {
         if f.moving || !moving {
             return Some(p);

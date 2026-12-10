@@ -75,6 +75,10 @@ pub(crate) struct VehicleDebug {
     pub arrows: Vec<Arrow>,
     pub stalled: usize,
     pub panels: usize,
+    pub flex_tip_m: f64,
+    pub flex_twist_deg: f64,
+    pub flex_flutter: f64,
+    pub flex_strain: f64,
     pub props: Vec<PropDebug>,
 }
 
@@ -290,6 +294,10 @@ pub(super) fn flight_data(
         arrows,
         stalled: stall.iter().filter(|&&s| s > 0.5).count(),
         panels: m.panels.len(),
+        flex_tip_m: 0.0,
+        flex_twist_deg: 0.0,
+        flex_flutter: 0.0,
+        flex_strain: 0.0,
         props: Vec::new(),
     }
 }

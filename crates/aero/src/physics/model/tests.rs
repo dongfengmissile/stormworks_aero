@@ -433,3 +433,37 @@ fn atmosphere_curve() {
     assert_eq!(atmosphere(41_000.0).rho, 0.0);
     assert!((atmosphere(0.0).a - 340.3).abs() < 0.5);
 }
+
+#[test]
+#[ignore = "needs a saved vehicle; set AERO_VEHICLE=<name>"]
+fn inspect_vehicle_flex() {
+    use std::f64::consts::PI;
+    let (mut lib, appdata) = crate::defs::test_library();
+    let name = std::env::var("AERO_VEHICLE").unwrap_or_default();
+    let Ok(text) = std::fs::read_to_string(appdata.join(format!("data/vehicles/{name}.xml"))) else {
+        return;
+    };
+    let (comps, raw_marks) = crate::vehicle::parse_vehicle_xml_marked(&text);
+    let marks: Vec<crate::marks::Mark> = raw_marks.iter().map(|s| crate::marks::Mark::decode(s)).collect();
+    let des = crate::marks::to_designations(&comps, &marks).unwrap_or_default();
+    eprintln!(
+        "=== {name} DES === comps={} wings={} roles={} foils={} splits={}",
+        comps.len(), des.wings.len(), des.roles.len(), des.foils.len(), des.splits.len()
+    );
+    let m = Model::build(comps, &mut lib, &des);
+    eprintln!(
+        "=== {name} MODEL === mass={:.1} kg, s_ref={:.2} m2, b_ref={:.2} m, panels={}, rides={}, followers={}",
+        m.mass, m.s_ref, m.b_ref, m.panels.len(), m.flex_rides.len(), m.flex_followers.len()
+    );
+    for (i, (p, sp)) in m.panels.iter().zip(&m.flex_specs).enumerate() {
+        let b = m.panel_body(p);
+        let f_h = if sp.active { (sp.k_hh / sp.m_hh).sqrt() / (2.0 * PI) } else { 0.0 };
+        let f_a = if sp.active { (sp.k_aa / sp.m_aa).sqrt() / (2.0 * PI) } else { 0.0 };
+        let vd = sp.divergence_speed(1.225, 3.5);
+        eprintln!(
+            "P{i:02} body={b:2} w={:2} role={:?} active={} b={:.2} vspan={:.2} mac={:.2} A={:.2} ar={:.2} sweep={:.2} foil={} | ea_u={:.2} ea_sw={:.2} s_root={:.2} | k_hh={:.0} k_aa={:.0} V_D={:.0} f_h={:.1}Hz f_a={:.1}Hz",
+            m.wing_of[i], p.role, sp.active, p.b, sp.visual_span, p.mac, p.area, p.ar, p.tan_sweep, p.foil,
+            sp.ea_u, sp.ea_sweep, sp.s_root, sp.k_hh, sp.k_aa, vd, f_h, f_a
+        );
+    }
+}

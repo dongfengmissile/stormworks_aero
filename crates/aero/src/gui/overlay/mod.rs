@@ -22,6 +22,7 @@ const VIEW_W: usize = 760;
 const VIEW_H: usize = 460;
 
 mod analysis;
+mod flex;
 mod flight_hud;
 mod vehicles;
 mod workbench;
@@ -191,7 +192,17 @@ pub(crate) struct Overlay {
     /// Frames left to keep the mouse from the game after the F8 list closed.
     mouse_hold: u8,
     /// Settings tab: Alt+Click numeric edit state for sliders.
+    stiff_slider: AltSliderState,
     gforce_slider: AltSliderState,
+    /// Wings tab: wing-flex connection visualizer & live workbench bend preview.
+    flex_show_conn: bool,
+    flex_bench_live: bool,
+    flex_load_g: f32,
+    flex_load_slider: AltSliderState,
+    prebend_slider: AltSliderState,
+    prebend_before_drag: Option<Designations>,
+    /// Memoization key for published workbench flex preview: (model_ptr, load_g, stiff, prebend, posed).
+    flex_pub_key: Option<(usize, u32, u32, u32, bool)>,
 }
 
 impl Overlay {
@@ -271,7 +282,15 @@ impl Overlay {
             flight_order: Vec::new(),
             hide_fixed: true,
             mouse_hold: 0,
+            stiff_slider: AltSliderState::default(),
             gforce_slider: AltSliderState::default(),
+            flex_show_conn: true,
+            flex_bench_live: false,
+            flex_load_g: 0.0,
+            flex_load_slider: AltSliderState::default(),
+            prebend_slider: AltSliderState::default(),
+            prebend_before_drag: None,
+            flex_pub_key: None,
         }
     }
 
@@ -372,9 +391,9 @@ impl Overlay {
         if self.mech_polled.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(250)) {
             self.mech_polled = Some(std::time::Instant::now());
             let g = crate::game::mechlink::gen();
-            // Workbench Pose: the mechanisms plugin draws it while the Aero wings mode is on.
+            // Workbench Pose: the mechanisms plugin draws it while Aero wings mode or live flex preview is on.
             let posed = crate::gui::toolbar::POSE_ON.load(Ordering::Relaxed);
-            let can = crate::game::mechlink::show_pose(posed && crate::gui::toolbar::active());
+            let can = crate::game::mechlink::show_pose(posed && (crate::gui::toolbar::active() || self.flex_bench_live));
             crate::gui::toolbar::POSE_AVAILABLE.store(can, Ordering::Relaxed);
             if g != self.mech_gen || posed != self.mech_posed {
                 (self.mech_gen, self.mech_posed) = (g, posed);
@@ -576,6 +595,8 @@ impl ImguiRenderLoop for Overlay {
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui))).is_ok();
         if !ok {
             self.open = false;
+            self.flex_bench_live = false;
+            self.clear_workbench_flex();
             self.set_world(false);
             editor::WANTED.store(false, Ordering::Relaxed);
             log_line("overlay frame panicked; window closed (see the PANIC line above)");
@@ -616,14 +637,15 @@ impl Overlay {
             self.draw_flight_data(ui);
             flight_hud::draw_force_arrows(ui);
         }
-        editor::WANTED.store(self.open || self.world, Ordering::Relaxed);
-        if self.open || self.world {
+        editor::WANTED.store(self.open || self.world || self.flex_bench_live, Ordering::Relaxed);
+        if self.open || self.world || self.flex_bench_live {
             self.pump_model();
         }
         self.bench_mode(ui);
         if self.world {
             self.publish_paint();
         }
+        self.update_workbench_flex(ui);
         if !self.open {
             return;
         }

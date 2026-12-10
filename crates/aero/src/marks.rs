@@ -32,6 +32,8 @@ pub struct Mark {
     pub blade_stiffness: Option<f32>,
     /// Rotor lag damping, x the hub's own (`LAG_DAMPING_RANGE`).
     pub lag_damping: Option<f32>,
+    /// Static wing pre-bend ratio at 0G (`FLEX_PREBEND_RANGE`, fraction of wing span; negative = droop).
+    pub flex_prebend: Option<f32>,
     /// A player spawned the vehicle (set by the host on each body's first part as it spawns).
     /// Not a designation: a vehicle with only this still has its wings found automatically.
     pub player: bool,
@@ -48,6 +50,8 @@ pub const MAST_TILT_RANGE: (f32, f32) = (-20.0, 20.0);
 pub const BLADE_STIFFNESS_RANGE: (f32, f32) = (0.5, 2.0);
 /// Rotor lag damping multiplier range.
 pub const LAG_DAMPING_RANGE: (f32, f32) = (0.0, 2.0);
+/// Static wing pre-bend range (fraction of wing span at 0G; negative = droop, positive = upward arch).
+pub const FLEX_PREBEND_RANGE: (f32, f32) = (-0.20, 0.20);
 
 fn foil_id(i: usize) -> &'static str {
     AEROFOILS[i.min(AEROFOILS.len() - 1)].id
@@ -82,6 +86,7 @@ impl Mark {
         t.extend(self.hub.map(|h| format!("hub:{}", h.token())));
         t.extend(self.blade_stiffness.map(|b| format!("bs:{b:.2}")));
         t.extend(self.lag_damping.map(|d| format!("ld:{d:.2}")));
+        t.extend(self.flex_prebend.filter(|p| p.abs() >= 0.0005).map(|p| format!("fp:{p:.3}")));
         if self.player {
             t.push("pl".into());
         }
@@ -109,6 +114,7 @@ impl Mark {
                 Some(("bs", v)) => m.blade_stiffness = v.parse::<f32>().ok().filter(|b| b.is_finite()).map(|b| b.clamp(BLADE_STIFFNESS_RANGE.0, BLADE_STIFFNESS_RANGE.1)),
                 Some(("ld", v)) => m.lag_damping = v.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(LAG_DAMPING_RANGE.0, LAG_DAMPING_RANGE.1)),
                 Some(("bw", v)) => m.blade_width = v.parse::<f32>().ok().filter(|w| w.is_finite()).map(|w| w.clamp(BLADE_WIDTH_RANGE.0, BLADE_WIDTH_RANGE.1)),
+                Some(("fp", v)) => m.flex_prebend = v.parse::<f32>().ok().filter(|p| p.is_finite() && p.abs() >= 0.0005).map(|p| p.clamp(FLEX_PREBEND_RANGE.0, FLEX_PREBEND_RANGE.1)),
                 Some((k, v)) if m.sw.tokens().iter().any(|(t, _)| *t == k) => {
                     if let Some((_, slot)) = m.sw.tokens().into_iter().find(|(t, _)| *t == k) {
                         *slot = on_off(v);
@@ -154,6 +160,7 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
             hub: des.hubs.get(&c.pos).copied(),
             blade_stiffness: des.stiffness.get(&c.pos).map(|&b| b as f32),
             lag_damping: des.lag_damping.get(&c.pos).map(|&d| d as f32),
+            flex_prebend: (first && des.flex_prebend.abs() >= 0.0005).then_some((des.flex_prebend as f32).clamp(FLEX_PREBEND_RANGE.0, FLEX_PREBEND_RANGE.1)),
             player: false,
             other: Vec::new(),
         })
@@ -199,6 +206,7 @@ pub fn to_designations(comps: &[Comp], marks: &[Mark]) -> Option<Designations> {
     d.default_foil = marks.iter().find_map(|m| m.default_foil).unwrap_or(0);
     d.default_fin = marks.iter().find_map(|m| m.default_fin);
     d.sw = marks.iter().fold(Switches::default(), |a, m| a.or(m.sw));
+    d.flex_prebend = marks.iter().find_map(|m| m.flex_prebend).unwrap_or(0.0) as f64;
     Some(d)
 }
 
@@ -225,6 +233,7 @@ pub fn spread_settings(parts: &[(usize, u32)]) {
         d.default_foil = d.default_foil.or(m.default_foil);
         d.default_fin = d.default_fin.or(m.default_fin);
         d.sw = d.sw.or(m.sw);
+        d.flex_prebend = d.flex_prebend.or(m.flex_prebend);
     }
     if d.is_empty() {
         return;
@@ -232,7 +241,7 @@ pub fn spread_settings(parts: &[(usize, u32)]) {
     let mut seen = std::collections::HashSet::new();
     for (p, _) in parts.iter().filter(|(_, b)| seen.insert(*b)) {
         let mut m = t.get(p).map_or_else(Mark::default, |s| Mark::decode(s));
-        (m.default_foil, m.default_fin, m.sw) = (d.default_foil, d.default_fin, d.sw);
+        (m.default_foil, m.default_fin, m.sw, m.flex_prebend) = (d.default_foil, d.default_fin, d.sw, d.flex_prebend);
         t.insert(*p, m.encode());
     }
 }

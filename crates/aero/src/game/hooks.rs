@@ -23,6 +23,7 @@ unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, 
     let _ = std::panic::catch_unwind(|| crate::game::editor::on_tick(a1));
     let _ = std::panic::catch_unwind(|| crate::gui::toolbar::panel_rows_tick(a1));
     let _ = std::panic::catch_unwind(|| crate::rotor::coaxport::editor_tick(a1));
+    let _ = std::panic::catch_unwind(|| crate::flex::editor_tick(a1));
     let _ = std::panic::catch_unwind(|| stormworks_core::toolbar::on_tick(a1));
 }
 
@@ -289,6 +290,7 @@ unsafe fn install_paint_hook() {
     }
     let _ = crate::paint::FLIGHT_SHOWN.set(|| crate::game::flight::DEBUG_WANTED.load(Ordering::Relaxed) && crate::game::flight::setting(crate::game::flight::S_FLY).load(Ordering::Relaxed));
     crate::paint::install();
+    crate::flex::install();
 }
 
 /// Rotor blur: the three pushes first (they route tagged items), the draw last, all or nothing,

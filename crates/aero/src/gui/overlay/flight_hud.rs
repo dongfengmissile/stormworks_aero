@@ -113,8 +113,20 @@ fn flight_vehicle(ui: &Ui, n: usize, v: &crate::game::flight::VehicleDebug) {
     if let Some((h, phi)) = v.ground.filter(|g| g.1 < 0.99) {
         vehicle.push([("Ground effect", format!("{h:.1} m"), None), ("Induced drag", format!("×{phi:.2}"), None)]);
     }
+    if crate::game::flight::WING_FLEX.load(Ordering::Relaxed)
+        || crate::game::flight::setting(crate::game::flight::S_FLEX_AERO).load(Ordering::Relaxed)
+    {
+        let fl_col = if v.flex_flutter >= 1.0 { Some(BAD) } else if v.flex_strain >= 0.75 { Some(WARN) } else { None };
+        vehicle.push([
+            ("Wing flex", format!("{:+.3} m / {:+.1}°", v.flex_tip_m, v.flex_twist_deg), fl_col),
+            ("Strain", format!("{:.0}%", v.flex_strain * 100.0), fl_col),
+        ]);
+    }
     rows("##veh", &vehicle);
     ui.text_colored(DIM, format!("Thrust from {}", if v.thrust_source.is_empty() { "nothing" } else { &v.thrust_source }));
+    if v.flex_flutter >= 1.0 {
+        swatch(ui, BAD, &format!("Wing flutter (index {:.1})", v.flex_flutter));
+    }
     if v.stalled > 0 {
         swatch(ui, BAD, &format!("Stall: {} of {} panels", v.stalled, v.panels));
     }
