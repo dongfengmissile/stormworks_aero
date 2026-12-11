@@ -1,13 +1,13 @@
-//! Rotor blades to go with the heads (docs/HUB_MODELS.md, "Blades"): constant chord, a NACA
-//! section (symmetric 0012, or the Bo 105's cambered 23012), the flight model's twist, a root
-//! shaped as each head's reference holds it, a leading-edge abrasion strip, a trim tab and the
-//! part's own paint bands. Built in the game blade's mesh frame (scale 1: the span along −x, the
+//! Rotor blades to go with the heads (docs/HUB_MODELS.md, "Blades"): constant chord, a faceted
+//! aerofoil 12% thick (cambered as the Bo 105's 23012), the flight model's twist, a root shaped
+//! as each head's reference holds it in straight facets, and the propeller blades' flat-shaded
+//! low-poly look and palette. Built in the game blade's mesh frame (scale 1: the span along −x, the
 //! leading edge toward +z, y up, the pitch axis on x at the quarter chord), so it takes the game
 //! blade's place wherever that is drawn and bent (`bladebend`); the head's `Fit::blade_scale`
 //! draws it at the part's size and width.
 
 use super::m::*;
-use super::shape::{Rgba, DARK, STEEL};
+use super::shape::Rgba;
 use super::{Fit, Kit, Look};
 use crate::rotor::bladebend::{self, Mesh, Sub, Vert};
 
@@ -22,78 +22,27 @@ pub struct Grip {
     pub half_t: f64,
 }
 
-/// A game blade's paint: its body colour and the bands across its outer half (fractions of its
-/// tip radius, colour).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Paint {
-    pub body: Rgba,
-    pub bands: Vec<(f64, f64, Rgba)>,
-}
-
-/// The paint of a game blade mesh (scale 1).
-pub fn paint_of(m: &Mesh) -> Option<Paint> {
-    let span = bladebend::span_of(m)?;
-    let tip = span.root + span.len;
-    let mut body: Vec<(Rgba, f64)> = Vec::new();
-    let mut runs: Vec<(f64, f64, Rgba)> = Vec::new();
-    for t in m.indices.chunks_exact(3) {
-        let v: [&Vert; 3] = std::array::from_fn(|k| &m.verts[t[k] as usize]);
-        let p: [V3; 3] = std::array::from_fn(|k| v[k].pos.map(|c| c as f64));
-        let r = p.map(|q| span.sign * q[0]);
-        let (lo, hi) = (r.iter().copied().fold(f64::MAX, f64::min), r.iter().copied().fold(f64::MIN, f64::max));
-        let col = v[0].rgba;
-        // The body: the colour covering most of the blade at mid span.
-        if lo <= 0.55 * tip && hi >= 0.55 * tip {
-            let a = len(cross(sub(p[1], p[0]), sub(p[2], p[0])));
-            match body.iter_mut().find(|(c, _)| *c == col) {
-                Some(e) => e.1 += a,
-                None => body.push((col, a)),
-            }
-        }
-        if hi > 0.45 * tip {
-            runs.push((lo.max(0.45 * tip), hi, col));
-        }
-    }
-    let body = body.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map_or(DARK, |b| b.0);
-    runs.retain(|r| r.2 != body);
-    runs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut bands: Vec<(f64, f64, Rgba)> = Vec::new();
-    for (lo, hi, col) in runs {
-        match bands.iter_mut().find(|b| b.2 == col && lo <= b.1 + 1e-3 && hi >= b.0 - 1e-3) {
-            Some(b) => (b.0, b.1) = (b.0.min(lo), b.1.max(hi)),
-            None => bands.push((lo, hi, col)),
-        }
-    }
-    bands.retain(|b| b.1 - b.0 > 0.005 * tip);
-    // A band ending at the game blade's raked or rounded tip runs to the tip.
-    for b in &mut bands {
-        if b.1 > 0.985 * tip {
-            b.1 = tip;
-        }
-    }
-    Some(Paint { body, bands: bands.into_iter().map(|(lo, hi, c)| (lo / tip, hi / tip, c)).collect() })
-}
-
-/// The blade for a head, its chord, paint and submesh record from the part's game blade.
+/// The blade, its chord and submesh record from the part's game blade.
 pub fn build(kit: &Kit, game: &Mesh) -> Option<Mesh> {
     let span = bladebend::span_of(game)?;
     let (chord, _) = super::section(game, 0.75 * (span.root + span.len))?;
-    make(kit, chord, &paint_of(game)?, game.subs.first()?)
+    make(kit, chord, game.subs.first()?)
 }
 
-/// Contour stations, leading edge to trailing edge (fractions of the local chord); the abrasion
-/// strip covers the first three faces.
-const XI: [f64; 11] = [0.0, 0.012, 0.04, 0.1, 0.2, 0.3, 0.42, 0.55, 0.7, 0.85, 1.0];
-const STRIP: f64 = 0.1;
-/// Thickness over chord (NACA xx12).
-const TC: f64 = 0.12;
-/// Trim tab: span (fractions of R) and reach behind the trailing edge (chords).
-const TAB: (f64, f64, f64) = (0.62, 0.67, 0.07);
+/// The propeller blades' palette (Thales' propellers): dark faces, light edges and tip, orange
+/// tip bands.
+const BODY: Rgba = [85, 85, 85, 0xFF];
+const EDGE: Rgba = [200, 200, 200, 0xFF];
+const TIP: Rgba = [255, 125, 0, 0xFF];
+/// The orange bands, fractions of the tip radius.
+const BANDS: [(f64, f64); 2] = [(0.862, 0.897), (0.931, 1.0)];
 
-/// NACA 4-digit half thickness over its maximum (closed trailing edge).
-fn naca(x: f64) -> f64 {
-    (0.2969 * x.sqrt() - 0.126 * x - 0.3516 * x * x + 0.2843 * x.powi(3) - 0.1036 * x.powi(4)).max(0.0) / 0.1
-}
+/// Section corners per surface, leading edge to trailing edge: chord station, half thickness
+/// over the section's (aerofoil, root strap). Blunt leading and trailing edges and a crest at the
+/// quarter chord, flat faces between, as the propellers' low-poly aerofoil.
+const SEC: [(f64, f64, f64); 3] = [(0.0, 0.5, 0.75), (0.25, 1.0, 1.0), (1.0, 0.3, 0.75)];
+/// Thickness over chord: chunkier than a real blade's 12%, as the game's parts.
+const TC: f64 = 0.16;
 
 /// NACA 230 mean line (design lift 0.3), over the chord.
 fn mean_230(x: f64) -> f64 {
@@ -105,24 +54,18 @@ fn mean_230(x: f64) -> f64 {
     }
 }
 
-fn smooth(a: f64, b: f64, x: f64) -> f64 {
-    let t = ((x - a) / (b - a).max(1e-9)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 fn ramp(a: f64, b: f64, x: f64) -> f64 {
     ((x - a) / (b - a).max(1e-9)).clamp(0.0, 1.0)
 }
 
 /// One cross-section's shape: leading and trailing edge (z), half thickness, how far it is an
-/// aerofoil (0: the rounded strap the grip holds, 1: the aerofoil), and whether it is root fitting.
+/// aerofoil (0: the rounded strap the grip holds, 1: the aerofoil).
 #[derive(Clone, Copy, Debug)]
 struct Sec {
     le: f64,
     te: f64,
     h: f64,
     foil: f64,
-    fitting: bool,
 }
 
 /// The planform as each reference has it, part metres. `c` the chord.
@@ -131,11 +74,8 @@ struct Plan {
     g: Grip,
     c: f64,
     radius: f64,
-    /// Full chord from here; the abrasion strip from `strip`.
+    /// Full chord from here.
     full: f64,
-    strip: f64,
-    /// Hinged: where the trailing-edge pockets start on the bare spar.
-    pockets: f64,
 }
 
 impl Plan {
@@ -143,19 +83,15 @@ impl Plan {
         // The roots of neighbouring blades must not meet: full chord no nearer the shaft than
         // where the blades are 1.2 chords apart.
         let room = 1.2 * blades as f64 * c / std::f64::consts::TAU;
-        let (full, pockets) = match look {
-            // UH-1: full chord just past the grip's jaws, the root's trailing edge cut back
-            // straight to them (the drag brace runs from the grip to that edge).
-            Look::Teetering => ((g.x1 + 0.7 * c).max(room), 0.0),
-            // Puma / S-61: a bare spar from the fork, then the trailing-edge pockets.
-            Look::Hinged | Look::KamovLower | Look::KamovUpper => {
-                let p = (g.x1 + 0.5 * c).max(room - 0.3 * c);
-                (p + 0.3 * c, p)
-            }
+        let full = match look {
+            // UH-1: the trailing edge runs straight to a square shoulder at the grip's jaws.
+            Look::Teetering => (g.x1 + 0.1 * c).max(room),
+            // Puma / S-61: full chord as soon as the root leaves the fork.
+            Look::Hinged | Look::KamovLower | Look::KamovUpper => (g.x1 + 0.25 * c).max(room),
             // Bo 105: the root strap widens into the aerofoil over almost two chords.
-            Look::Hingeless => ((g.x1 + 1.8 * c).max(room), 0.0),
+            Look::Hingeless => (g.x1 + 1.8 * c).max(room),
         };
-        Plan { look, g, c, radius, full, strip: full + 0.5 * c, pockets }
+        Plan { look, g, c, radius, full }
     }
 
     fn at(&self, r: f64) -> Sec {
@@ -164,29 +100,25 @@ impl Plan {
         let h_foil = 0.5 * TC * c;
         let mut s = match self.look {
             Look::Teetering => Sec {
-                le: za - 0.1 * c * (1.0 - smooth(g.x0, g.x0 + 0.25 * c, r)),
+                le: za - 0.1 * c * (1.0 - ramp(g.x0, g.x0 + 0.25 * c, r)),
                 te: -g.half_w + (zt + g.half_w) * ramp(g.x1, self.full, r),
                 h: g.half_t + (h_foil - g.half_t) * ramp(g.x1, g.x1 + 0.3 * c, r),
                 foil: 1.0,
-                fitting: r < g.x1 + 0.5 * c,
             },
             Look::Hinged | Look::KamovLower | Look::KamovUpper => {
-                let out = smooth(g.x1, g.x1 + 0.25 * c, r);
-                let spar_te = za - 0.42 * c;
+                let out = ramp(g.x1, g.x1 + 0.25 * c, r);
                 Sec {
                     le: g.half_w + (za - g.half_w) * out,
-                    te: -g.half_w + (spar_te + g.half_w) * out + (zt - spar_te) * smooth(self.pockets, self.full, r),
+                    te: -g.half_w + (zt + g.half_w) * ramp(g.x1, self.full, r),
                     h: g.half_t + (h_foil - g.half_t) * out,
                     foil: out,
-                    fitting: r < g.x1 + 0.25 * c,
                 }
             }
             Look::Hingeless => Sec {
-                le: g.half_w + (za - g.half_w) * smooth(g.x1, g.x1 + 0.7 * c, r),
-                te: -g.half_w + (zt + g.half_w) * smooth(g.x1, self.full, r),
-                h: g.half_t + (h_foil - g.half_t) * smooth(g.x1, g.x1 + 1.2 * c, r),
-                foil: smooth(g.x1, g.x1 + 0.6 * c, r),
-                fitting: false,
+                le: g.half_w + (za - g.half_w) * ramp(g.x1, g.x1 + 0.6 * c, r),
+                te: -g.half_w + (zt + g.half_w) * ramp(g.x1, self.full, r),
+                h: g.half_t + (h_foil - g.half_t) * ramp(g.x1, g.x1 + 1.2 * c, r),
+                foil: ramp(g.x1, g.x1 + 0.6 * c, r),
             },
         };
         // Tip cap: the leading edge's corner rounded off.
@@ -195,17 +127,26 @@ impl Plan {
         s
     }
 
-    /// Section points (z, y) round the contour: upper trailing edge, leading edge, lower
-    /// trailing edge (`2 XI.len() − 1` points).
+    /// Where the root's straight facets meet (the ends of the ramps in `at`).
+    fn breaks(&self) -> Vec<f64> {
+        let (g, c) = (self.g, self.c);
+        match self.look {
+            Look::Teetering => vec![g.x0 + 0.25 * c, g.x1, g.x1 + 0.3 * c, self.full],
+            Look::Hinged | Look::KamovLower | Look::KamovUpper => vec![g.x1, g.x1 + 0.25 * c, self.full],
+            Look::Hingeless => vec![g.x1, g.x1 + 0.6 * c, g.x1 + 1.2 * c, self.full],
+        }
+    }
+
+    /// Section points (z, y) round the closed contour: upper surface trailing edge to leading
+    /// edge, then the lower surface back (`2 SEC.len()` points).
     fn contour(&self, r: f64) -> Vec<[f64; 2]> {
         let s = self.at(r);
         let chord = s.le - s.te;
-        let n = XI.len();
-        (0..2 * n - 1)
+        let n = SEC.len();
+        (0..2 * n)
             .map(|j| {
-                let (xi, up) = if j < n { (XI[n - 1 - j], 1.0) } else { (XI[j - n + 1], -1.0) };
-                let strap = (1.0 - (2.0 * xi - 1.0).abs().powi(6)).max(0.0).powf(1.0 / 6.0);
-                let t = s.h * (strap + (naca(xi) - strap) * s.foil);
+                let ((xi, foil, strap), up) = if j < n { (SEC[n - 1 - j], 1.0) } else { (SEC[j - n], -1.0) };
+                let t = s.h * (strap + (foil - strap) * s.foil);
                 let camber = if self.look == Look::Hingeless { s.foil * chord * mean_230(xi) } else { 0.0 };
                 [s.le - xi * chord, camber + up * t]
             })
@@ -214,7 +155,7 @@ impl Plan {
 }
 
 /// The blade, `chord` the game blade's at scale 1.
-pub fn make(kit: &Kit, chord: f64, paint: &Paint, sub0: &Sub) -> Option<Mesh> {
+pub fn make(kit: &Kit, chord: f64, sub0: &Sub) -> Option<Mesh> {
     let fit: &Fit = &kit.fit;
     let c = chord * fit.scale * fit.width;
     let r_tip = fit.radius;
@@ -223,18 +164,14 @@ pub fn make(kit: &Kit, chord: f64, paint: &Paint, sub0: &Sub) -> Option<Mesh> {
     // Twist as the flight model's, the root inside the grip untwisted (the grip turns by
     // `Fit::grip_pitch` more than the 0.75 R angle).
     let twist = |r: f64| crate::physics::prop::rotor_twist(r.max(fit.cut), r_tip, fit.root) - fit.grip_pitch();
-    let bands: Vec<(f64, f64, Rgba)> = paint.bands.iter().map(|&(a, b, col)| (a * r_tip, b * r_tip, col)).collect();
-    let tab = (TAB.0 * r_tip, TAB.1 * r_tip);
+    let bands = BANDS.map(|(a, b)| (a * r_tip, b * r_tip));
 
-    // Stations: close over the root, about R/32 along the span, and on every colour edge.
-    let mut st = Vec::new();
-    let root_end = plan.full + 0.3 * c;
-    let k = ((root_end - g.x0) / (0.08 * c).min(0.1 * fit.cut)).ceil().max(4.0) as usize;
-    st.extend((0..=k).map(|i| g.x0 + (root_end - g.x0) * i as f64 / k as f64));
-    let k = ((r_tip - root_end) / (r_tip / 32.0)).ceil().max(1.0) as usize;
-    st.extend((1..=k).map(|i| root_end + (r_tip - root_end) * i as f64 / k as f64));
-    st.extend([g.x1, plan.pockets, plan.strip, tab.0, tab.1, 0.75 * r_tip]);
-    st.extend((0..4).map(|i| r_tip - 0.15 * c * (1.0 - i as f64 / 4.0)));
+    // Stations: the root's corners, R/16 along the span (enough for the bend levels), the tip's
+    // chamfer and every colour edge.
+    let mut st = vec![g.x0, 0.75 * r_tip, r_tip - 0.15 * c];
+    st.extend(plan.breaks());
+    let k = ((r_tip - plan.full) / (r_tip / 16.0)).ceil().max(1.0) as usize;
+    st.extend((1..=k).map(|i| plan.full + (r_tip - plan.full) * i as f64 / k as f64));
     for b in &bands {
         st.extend([b.0, b.1]);
     }
@@ -257,55 +194,36 @@ pub fn make(kit: &Kit, chord: f64, paint: &Paint, sub0: &Sub) -> Option<Mesh> {
 
     let rings: Vec<Vec<[f64; 2]>> = st.iter().map(|&r| plan.contour(r).into_iter().map(|p| rot(p, twist(r))).collect()).collect();
     let n = rings[0].len();
-    let normals: Vec<Vec<V3>> = rings
-        .iter()
-        .map(|ring| {
-            (0..n)
-                .map(|j| {
-                    let (a, b) = (ring[j.saturating_sub(1)], ring[(j + 1).min(n - 1)]);
-                    let (dz, dy) = (b[0] - a[0], b[1] - a[1]);
-                    unit_or([0.0, dz, -dy], Y)
-                })
-                .collect()
-        })
-        .collect();
+    let at3 = |k: usize, j: usize| -> V3 { [-st[k], rings[k][j][1], rings[k][j][0]] };
 
     let mut verts: Vec<Vert> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
-    let mut shared: std::collections::HashMap<(usize, usize, Rgba), u32> = std::collections::HashMap::new();
-    let mut corner = |k: usize, j: usize, col: Rgba, verts: &mut Vec<Vert>| -> u32 {
-        *shared.entry((k, j, col)).or_insert_with(|| {
-            verts.push(Vert { pos: to_mesh(st[k], rings[k][j]), rgba: col, normal: nrm_mesh(normals[k][j]) });
-            (verts.len() - 1) as u32
-        })
-    };
-    let half = XI.len() - 1;
     for k in 0..st.len() - 1 {
         let r = 0.5 * (st[k] + st[k + 1]);
-        let sec = plan.at(r);
-        let band = bands.iter().find(|b| r > b.0 && r < b.1).map(|b| b.2);
-        for j in 0..n - 1 {
-            // The face's chord station: faces j < half are on the upper surface.
-            let xi = if j < half { XI[half - j - 1] } else { XI[j - half] };
-            let col = if r > plan.strip && xi < STRIP {
-                STEEL
-            } else if let Some(b) = band {
-                b
-            } else if sec.fitting {
-                STEEL
+        let band = bands.iter().any(|b| r > b.0 && r < b.1);
+        for j in 0..n {
+            let j1 = (j + 1) % n;
+            // Faces n/2 − 1 and n − 1 are the blunt leading and trailing edges.
+            let col = if j == n / 2 - 1 || j == n - 1 {
+                EDGE
+            } else if band {
+                TIP
             } else {
-                paint.body
+                BODY
             };
-            let a = corner(k, j, col, &mut verts);
-            let b = corner(k, j + 1, col, &mut verts);
-            let cc = corner(k + 1, j + 1, col, &mut verts);
-            let d = corner(k + 1, j, col, &mut verts);
-            indices.extend([a, cc, b, a, d, cc]);
+            // Flat shaded: the face's own corners, its normal across its diagonals.
+            let q = [(k, j), (k, j1), (k + 1, j1), (k + 1, j)];
+            let nm = nrm_mesh(unit_or(cross(sub(at3(k + 1, j1), at3(k, j)), sub(at3(k, j1), at3(k + 1, j))), Y));
+            let base = verts.len() as u32;
+            for (kk, jj) in q {
+                verts.push(Vert { pos: to_mesh(st[kk], rings[kk][jj]), rgba: col, normal: nm });
+            }
+            indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
         }
     }
     // End caps: the root's toward the shaft, the tip's outward.
     for (k, out) in [(0, 1.0), (st.len() - 1, -1.0)] {
-        let col = if k == 0 && plan.at(st[0]).fitting { STEEL } else { bands.iter().find(|b| st[k] >= b.0 && st[k] <= b.1 + 1e-6).map_or(paint.body, |b| b.2) };
+        let col = if k > 0 { EDGE } else { BODY };
         let ring = &rings[k];
         let centre = ring.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / n as f64, s[1] + p[1] / n as f64]);
         let nm = nrm_mesh([out, 0.0, 0.0]);
@@ -314,47 +232,9 @@ pub fn make(kit: &Kit, chord: f64, paint: &Paint, sub0: &Sub) -> Option<Mesh> {
         for p in ring {
             verts.push(Vert { pos: to_mesh(st[k], *p), rgba: col, normal: nm });
         }
-        for j in 0..n as u32 - 1 {
-            if out > 0.0 {
-                indices.extend([base, base + 1 + j, base + 2 + j]);
-            } else {
-                indices.extend([base, base + 2 + j, base + 1 + j]);
-            }
-        }
-    }
-    // Trim tab: a thin plate behind the trailing edge.
-    {
-        let t = 0.004 * c;
-        let at = |r: f64| {
-            let tw = twist(r);
-            let te = plan.at(r).te;
-            let p = rot([te, 0.0], tw);
-            let aft = rot([-TAB.2 * c, 0.0], tw);
-            let up = rot([0.0, t], tw);
-            (p, aft, up)
-        };
-        let (p0, a0, u0) = at(tab.0);
-        let (p1, a1, u1) = at(tab.1);
-        let add2 = |p: [f64; 2], q: [f64; 2], s: f64| [p[0] + q[0] * s, p[1] + q[1] * s];
-        let pts: [(f64, [f64; 2]); 8] = [
-            (tab.0, add2(p0, u0, 1.0)),
-            (tab.0, add2(add2(p0, a0, 1.0), u0, 1.0)),
-            (tab.0, add2(add2(p0, a0, 1.0), u0, -1.0)),
-            (tab.0, add2(p0, u0, -1.0)),
-            (tab.1, add2(p1, u1, 1.0)),
-            (tab.1, add2(add2(p1, a1, 1.0), u1, 1.0)),
-            (tab.1, add2(add2(p1, a1, 1.0), u1, -1.0)),
-            (tab.1, add2(p1, u1, -1.0)),
-        ];
-        let p3 = |i: usize| -> V3 { [-pts[i].0, pts[i].1[1], pts[i].1[0]] };
-        // Faces as quads of the corners above (a box less its face on the blade).
-        for q in [[0, 1, 5, 4], [3, 7, 6, 2], [1, 2, 6, 5], [0, 3, 2, 1], [4, 5, 6, 7]] {
-            let nh = unit_or(cross(sub(p3(q[1]), p3(q[0])), sub(p3(q[2]), p3(q[0]))), Y);
-            let base = verts.len() as u32;
-            for &i in &q {
-                verts.push(Vert { pos: to_mesh(pts[i].0, pts[i].1), rgba: paint.body, normal: nrm_mesh(nh) });
-            }
-            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        for j in 0..n as u32 {
+            let (a, b) = (base + 1 + j, base + 1 + (j + 1) % n as u32);
+            indices.extend(if out > 0.0 { [base, a, b] } else { [base, b, a] });
         }
     }
     if verts.len() > 65535 {

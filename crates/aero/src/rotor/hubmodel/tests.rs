@@ -104,7 +104,6 @@ fn game_blades_find_their_aerofoil() {
 /// root inside its grip, and neighbouring roots apart.
 #[test]
 fn blades_fit_their_grips_and_fly_the_models_twist() {
-    let paint = blade::Paint { body: shape::DARK, bands: vec![(0.7, 0.78, shape::LIGHT), (0.89, 1.0, shape::LIGHT)] };
     let sub0 = bladebend::Sub { first: 0, count: 0, flags: [0, 0], aabb: [0.0; 6], tail: Vec::new() };
     let mut bad = Vec::new();
     let rigs: [(&str, fn(usize) -> Fit); 3] = [("roomy", fit), ("cramped", cramped), ("no room", no_room)];
@@ -118,7 +117,7 @@ fn blades_fit_their_grips_and_fly_the_models_twist() {
                     let chord = 0.22;
                     let kit = build(look, f(n).widened(w));
                     let (fit, g) = (kit.fit, kit.grip);
-                    let m = blade::make(&kit, chord, &paint, &sub0).unwrap();
+                    let m = blade::make(&kit, chord, &sub0).unwrap();
                     let s = fit.blade_scale();
                     let (sx, sw) = (fit.scale, fit.scale * fit.width);
                     let pts: Vec<V3> = m.verts.iter().map(|v| s.p(v.pos.map(|c| c as f64))).collect();
@@ -148,8 +147,17 @@ fn blades_fit_their_grips_and_fly_the_models_twist() {
                             }
                         }
                     }
-                    let angle = (pair.0[1] - pair.1[1]).atan2(pair.0[2] - pair.1[2]);
+                    // The chord runs between the middles of the blunt leading and trailing edges.
                     let c = chord * fit.scale * fit.width;
+                    let u = unit_or(sub(pair.0, pair.1), Z);
+                    let (hi, lo) = (dot(pair.0, u), dot(pair.1, u));
+                    let mid = |near: &dyn Fn(f64) -> bool| {
+                        let e: Vec<&V3> = ring.iter().filter(|p| near(dot(**p, u))).collect();
+                        e.iter().fold([0.0; 3], |s, p| add(s, mul(**p, 1.0 / e.len() as f64)))
+                    };
+                    let (le, te) = (mid(&|t| t > hi - 0.1 * c), mid(&|t| t < lo + 0.1 * c));
+                    let best = len(sub(le, te));
+                    let angle = (le[1] - te[1]).atan2(le[2] - te[2]);
                     if (best - c).abs() > 0.01 * c || (angle + fit.grip_pitch()).abs() > 0.2f64.to_radians() {
                         bad.push(format!("{tag}: 0.75 R chord {best:.4} (want {c:.4}), angle {:.2}° (want {:.2}°)", angle.to_degrees(), -fit.grip_pitch().to_degrees()));
                     }
