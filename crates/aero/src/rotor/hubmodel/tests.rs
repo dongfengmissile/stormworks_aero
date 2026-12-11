@@ -188,3 +188,115 @@ fn blades_fit_their_grips_and_fly_the_models_twist() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// The vanilla Aircraft Propeller: blade height 0.22, hub mesh from 0.132, blades from 0.13 to
+/// 1.552 at scale 1.
+fn prop_fit(blades: usize) -> Fit {
+    Fit { height: 0.22, floor: 0.132, ceiling: 0.382, cut: 0.13, chord: 0.3, thick: 0.05, radius: 1.552, root: 0.13, blades, scale: 1.0, mounts: None, width: 1.0, pivot: 0.132, mast: 0.0, port: None }
+}
+
+/// With the shader patched a spiral spinner is two whole layers, one per colour, whose normals
+/// carry the layer and the place along the spinner; the band rule splits every point between them.
+#[test]
+fn layered_spiral_spinner_carries_layer_and_place() {
+    use crate::marks::{PropStyle, SpinnerPaint};
+    use crate::rotor::spiralshader::{in_band, normal_len};
+    let style = PropStyle { paint: SpinnerPaint::Spiral, ..Default::default() };
+    let fit = prop_fit(3);
+    let mut meshes = Vec::new();
+    propeller::build_with(&fit, style, true, &mut meshes);
+    let get = |n: &str| &meshes.iter().find(|m| m.0 == n).unwrap().1;
+    let (main, accent) = (get("prop_spinner"), get("prop_spinner_accent"));
+    assert_eq!(main.pos, accent.pos, "the same surface twice");
+    let top = main.pos.iter().map(|p| p[1]).fold(f32::MIN, f32::max) as f64;
+    let y0 = main.pos.iter().map(|p| p[1]).fold(f32::MAX, f32::min) as f64;
+    for (m, acc, col) in [(main, false, propeller::PAINT_1), (accent, true, propeller::PAINT_2)] {
+        assert!(m.col.iter().all(|&c| c == col));
+        for (p, n) in m.pos.iter().zip(&m.nrm) {
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() as f64;
+            let t = (p[1] as f64 - y0) / (top - y0);
+            assert!((len - normal_len(acc, t)).abs() < 1e-4, "{len} at t {t}");
+        }
+    }
+    // Unpatched: one per-face painted spinner and an empty accent layer.
+    let mut meshes = Vec::new();
+    propeller::build_with(&fit, style, false, &mut meshes);
+    assert!(meshes.iter().find(|m| m.0 == "prop_spinner_accent").unwrap().1.pos.is_empty());
+    assert!(in_band(0.0, 0.0) != in_band(0.5, 0.0));
+}
+
+/// Every propeller style builds; the blades keep the game blade's chord at 0.75 R; the spinner's
+/// paint shows only where a pattern puts it.
+#[test]
+fn propeller_kits_build_every_style() {
+    use crate::marks::{BladeShape, PropStyle, SpinnerPaint, SpinnerShape};
+    let sub0 = bladebend::Sub { first: 0, count: 0, flags: [0; 2], aabb: [0.0; 6], tail: Vec::new() };
+    for &blade in BladeShape::ALL {
+        for &spinner in SpinnerShape::ALL {
+            for &paint in SpinnerPaint::ALL {
+                let style = PropStyle { blade, spinner, paint, ..Default::default() };
+                let kit = build(Look::Propeller(style), prop_fit(3));
+                let b = blade::make(&kit, 0.3, &sub0).unwrap_or_else(|| panic!("{style:?}: no blade"));
+                let (c, _) = section(&b, 0.75 * 1.552).unwrap();
+                assert!((c - 0.3).abs() < 0.01, "{blade:?}: chord {c} at 0.75 R");
+                let spin = &kit.meshes.iter().find(|m| m.0 == "prop_spinner").unwrap().1;
+                let accent = propeller::PAINT_2;
+                let painted = spin.col.iter().filter(|&&c| c == accent).count();
+                assert_eq!(painted == 0, paint == SpinnerPaint::Plain, "{style:?}: {painted} accent vertices");
+                let (lo, hi) = spin.bounds();
+                // Compact (the default): the nose from the hub's base, the head moved back.
+                assert!((lo[1] - 0.132).abs() < 1e-6 || spinner == SpinnerShape::PassThrough, "spinner starts at the hub's base");
+                // An octagon, its flats facing x and z, the default 1 block across them.
+                assert!((hi[0] - lo[0] - 0.25).abs() < 1e-6 && (hi[2] - lo[2] - 0.25).abs() < 1e-6, "{style:?}: {lo:?} {hi:?}");
+                let mut corners: Vec<i64> = spin.pos.iter().filter(|p| (p[1] as f64 - lo[1] as f64).abs() < 1e-6 && p[0].hypot(p[2]) > 1e-3).map(|p| (p[2].atan2(p[0]).to_degrees() * 10.0).round() as i64).collect();
+                corners.sort();
+                corners.dedup();
+                assert_eq!(corners.len(), 8, "{style:?}: {corners:?}");
+                if spinner == SpinnerShape::PassThrough {
+                    assert!(hi[1] < 0.375 && hi[1] > 0.37, "flat top just under the front connection: {}", hi[1]);
+                }
+                let (placed, _) = pose(&kit, &Input { collective: 0.4, ..Input::default() });
+                assert_eq!(placed.iter().filter(|p| matches!(p.piece, Piece::Blade(_))).count(), 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn spinner_fits_a_chamfered_fuselage() {
+    use crate::marks::PropStyle;
+    // 3 blocks: flats on the block sides, corners cut by one block at 45° (|x| + |z| <= 2 blocks).
+    let kit = build(Look::Propeller(PropStyle { spinner_size: 3, ..Default::default() }), prop_fit(3));
+    let spin = &kit.meshes.iter().find(|m| m.0 == "prop_spinner").unwrap().1;
+    let (lo, hi) = spin.bounds();
+    assert!((hi[0] - lo[0] - 0.75).abs() < 1e-6 && (hi[2] - lo[2] - 0.75).abs() < 1e-6, "{lo:?} {hi:?}");
+    assert!(spin.pos.iter().all(|p| p[0].abs() + p[2].abs() <= 0.5 + 1e-6), "corners past the chamfer");
+    assert!(spin.pos.iter().any(|p| (p[0].abs() + p[2].abs() - 0.5).abs() < 1e-6), "corners short of the chamfer");
+}
+
+#[test]
+fn compact_moves_the_head_back_a_block() {
+    use crate::marks::{PropStyle, SpinnerMount};
+    let fit = prop_fit(3);
+    let lowest = |mount| {
+        let kit = build(Look::Propeller(PropStyle { mount, ..Default::default() }), fit.clone());
+        let (pose, _) = pose(&kit, &Input::default());
+        let spinner = kit.meshes.iter().position(|m| m.0 == "prop_spinner").unwrap();
+        let p = pose.iter().find(|p| matches!(p.piece, Piece::Mesh(i) if i == spinner)).unwrap();
+        let blade = pose.iter().find(|p| matches!(p.piece, Piece::Blade(0))).unwrap();
+        (kit.meshes[spinner].1.bounds().0[1] + p.xf.t[1], blade.xf.t[1])
+    };
+    let ((full, full_blade), (compact, compact_blade)) = (lowest(SpinnerMount::Full), lowest(SpinnerMount::Compact));
+    assert!((full + 0.125).abs() < 1e-6 && (compact + 0.125).abs() < 1e-6, "both from the back face: {full} {compact}");
+    assert!((full_blade - fit.height).abs() < 1e-9 && (compact_blade - (fit.height - 0.257)).abs() < 1e-6, "{full_blade} {compact_blade}");
+}
+
+#[test]
+fn rays_meet_triangles_from_either_side() {
+    let t = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let (d, u, v) = m::ray_triangle([0.25, 0.5, 2.0], [0.0, 0.0, -1.0], t).unwrap();
+    assert!((d - 2.0).abs() < 1e-12 && (u - 0.25).abs() < 1e-12 && (v - 0.5).abs() < 1e-12);
+    assert!(m::ray_triangle([0.25, 0.5, -2.0], [0.0, 0.0, 1.0], t).is_some(), "back side");
+    assert!(m::ray_triangle([0.75, 0.75, 2.0], [0.0, 0.0, -1.0], t).is_none(), "outside");
+    assert!(m::ray_triangle([0.25, 0.5, 2.0], [0.0, 0.0, 1.0], t).is_none(), "behind the origin");
+}

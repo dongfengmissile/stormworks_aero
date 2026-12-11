@@ -4,6 +4,8 @@ pub mod bladebend;
 pub mod bladepose;
 pub mod hubmodel;
 pub mod lag;
+pub mod propport;
+pub mod spiralshader;
 pub mod stabbar;
 
 #[cfg(windows)]
@@ -14,3 +16,5 @@ pub(crate) mod blur;
 pub(crate) mod coaxport;
 #[cfg(windows)]
 pub(crate) mod hubdraw;
+#[cfg(windows)]
+pub(crate) mod paintpick;

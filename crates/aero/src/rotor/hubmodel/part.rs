@@ -78,6 +78,19 @@ impl Part {
         Part { blade, height, mast_base, floor, ceiling, port, stripped }
     }
 
+    /// An Aircraft Propeller's fit: the hub and spinner from the hub mesh's base (`mast_base`), the
+    /// blades from the shaft (`cut`, inside the hub) to the tip at the game's blade `length`
+    /// setting, `width` × as wide, the chord measured at 0.75 R.
+    pub fn prop_fit(&self, blades: usize, length: f64, width: f64) -> Option<Fit> {
+        let s = crate::defs::PropDef::scale(length);
+        let span = crate::rotor::bladebend::span_of(&self.blade)?;
+        let tip = span.root + span.len;
+        let (chord, thick) = super::section(&self.blade, 0.75 * tip)?;
+        let root = self.blade.verts.iter().map(|v| (v.pos[0] as f64).hypot(v.pos[2] as f64)).fold(f64::MAX, f64::min);
+        let fit = Fit { height: self.height, floor: self.mast_base, ceiling: self.ceiling, cut: root * s, chord: chord * s, thick: thick * s, radius: tip * s, root: root * s, blades, scale: s, mounts: None, width: 1.0, pivot: self.mast_base, mast: 0.0, port: None };
+        (fit.radius > fit.cut && fit.height > fit.floor).then(|| fit.widened(width))
+    }
+
     /// The fit for `blades` blades at the game's blade `length` setting, blade `width` (× the
     /// part's) and mast tilt `mast` (rad); `strip`: on the stripped coaxial base (else the head
     /// stands over the base as the game draws it).

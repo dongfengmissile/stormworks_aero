@@ -32,12 +32,135 @@ pub struct Mark {
     pub blade_stiffness: Option<f32>,
     /// Rotor lag damping, x the hub's own (`LAG_DAMPING_RANGE`).
     pub lag_damping: Option<f32>,
+    /// Aircraft Propeller look and mounting (None: all defaults).
+    pub prop: Option<PropStyle>,
     /// A player spawned the vehicle (set by the host on each body's first part as it spawns).
     /// Not a designation: a vehicle with only this still has its wings found automatically.
     pub player: bool,
     /// Tokens this version does not know (a newer plugin's, or the mechanisms plugin's joint
     /// settings in older files), written back unchanged.
     pub other: Vec<String>,
+}
+
+/// The vanilla Aircraft Propeller (vehicle XML `d`), the only part whose Blade Pitch setting the
+/// plugin owns. Exact match: boat propellers, the tail rotor and workshop props stay vanilla.
+pub fn aircraft_propeller(name: &str) -> bool {
+    name == "aircraft_propeller"
+}
+
+/// A choice with a token for the marks and a label for the part panel; the first is the default.
+macro_rules! choice {
+    ($(#[$m:meta])* $name:ident { $($v:ident = $tok:literal, $label:literal;)+ }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name { $($v),+ }
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$v),+];
+            pub fn token(self) -> &'static str { match self { $($name::$v => $tok),+ } }
+            pub fn label(self) -> &'static str { match self { $($name::$v => $label),+ } }
+            pub fn parse(s: &str) -> Option<$name> { Self::ALL.iter().copied().find(|v| v.token() == s) }
+            pub fn index(self) -> usize { Self::ALL.iter().position(|&v| v == self).unwrap_or(0) }
+        }
+        impl Default for $name {
+            fn default() -> Self { Self::ALL[0] }
+        }
+    };
+}
+
+choice! {
+    /// Aircraft Propeller blade planform (drawn only; the flight model's blade is the same).
+    BladeShape { Tapered = "tapered", "Tapered"; Paddle = "paddle", "Paddle"; Scimitar = "scimitar", "Scimitar"; Straight = "straight", "Straight"; }
+}
+choice! {
+    /// Spinner shape; a pass-through one is a flat-topped octagon whose front power connection
+    /// drives a propeller stacked on it.
+    SpinnerShape { Bullet = "bullet", "Rounded"; Cone = "cone", "Pointy"; Blunt = "blunt", "Blunt"; PassThrough = "pass", "Pass-through"; }
+}
+choice! {
+    /// Compact: the whole head a block back, its spinner from the part's back face. Full: the
+    /// head at the game's height, its spinner reaching back over the part's block.
+    SpinnerMount { Compact = "compact", "Compact"; Full = "full", "Full"; }
+}
+choice! {
+    SpinnerPaint { Plain = "plain", "Plain"; Spiral = "spiral", "Spiral"; Quartered = "quartered", "Quartered"; Halves = "halves", "Two-tone"; Band = "band", "Tip band"; }
+}
+
+/// Spinner size, whole blocks; thrust line offsets, degrees either way.
+pub const SPINNER_BLOCKS: (u16, u16) = (1, 3);
+pub const THRUST_OFFSET_MAX: f32 = 5.0;
+
+/// An Aircraft Propeller's look and mounting (`aircraft_propeller` parts only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PropStyle {
+    pub blade: BladeShape,
+    pub spinner: SpinnerShape,
+    /// Spinner size across its flats, blocks.
+    pub spinner_size: u16,
+    pub mount: SpinnerMount,
+    pub paint: SpinnerPaint,
+    /// Thrust line, tenths of a degree: the spinner turned toward the vehicle's right (`side`)
+    /// and down (`down`).
+    pub side: i16,
+    pub down: i16,
+}
+
+impl Default for PropStyle {
+    fn default() -> Self {
+        PropStyle { blade: BladeShape::default(), spinner: SpinnerShape::default(), spinner_size: 1, mount: SpinnerMount::default(), paint: SpinnerPaint::default(), side: 0, down: 0 }
+    }
+}
+
+impl PropStyle {
+    /// What changes the drawn meshes (not the thrust line or the port).
+    pub fn look(self) -> PropStyle {
+        PropStyle { side: 0, down: 0, ..self }
+    }
+    /// A front power connection drives a propeller stacked on it.
+    pub fn pass(self) -> bool {
+        self.spinner == SpinnerShape::PassThrough
+    }
+
+    fn tokens(&self, t: &mut Vec<String>) {
+        let d = PropStyle::default();
+        let deg = |v: i16| format!("{}", v as f32 / 10.0);
+        if self.blade != d.blade {
+            t.push(format!("pb:{}", self.blade.token()));
+        }
+        if self.spinner != d.spinner {
+            t.push(format!("sp:{}", self.spinner.token()));
+        }
+        if self.spinner_size != d.spinner_size {
+            t.push(format!("sd:{}", self.spinner_size));
+        }
+        if self.mount != d.mount {
+            t.push(format!("sm:{}", self.mount.token()));
+        }
+        if self.paint != d.paint {
+            t.push(format!("spt:{}", self.paint.token()));
+        }
+        if self.side != 0 {
+            t.push(format!("st:{}", deg(self.side)));
+        }
+        if self.down != 0 {
+            t.push(format!("dt:{}", deg(self.down)));
+        }
+    }
+
+    /// One token into `self`; false if it is not one of these.
+    fn parse_token(&mut self, k: &str, v: Option<&str>) -> bool {
+        let deg = |v: &str| v.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| (d.clamp(-THRUST_OFFSET_MAX, THRUST_OFFSET_MAX) * 10.0).round() as i16);
+        match (k, v) {
+            ("pb", Some(v)) if BladeShape::parse(v).is_some() => self.blade = BladeShape::parse(v).unwrap_or_default(),
+            ("sp", Some(v)) if SpinnerShape::parse(v).is_some() => self.spinner = SpinnerShape::parse(v).unwrap_or_default(),
+            ("sm", Some(v)) if SpinnerMount::parse(v).is_some() => self.mount = SpinnerMount::parse(v).unwrap_or_default(),
+            ("spt", Some(v)) if SpinnerPaint::parse(v).is_some() => self.paint = SpinnerPaint::parse(v).unwrap_or_default(),
+            ("sd", Some(v)) if v.parse::<u16>().is_ok() => self.spinner_size = v.parse::<u16>().unwrap_or(1).clamp(SPINNER_BLOCKS.0, SPINNER_BLOCKS.1),
+            ("st", Some(v)) if deg(v).is_some() => self.side = deg(v).unwrap_or(0),
+            ("dt", Some(v)) if deg(v).is_some() => self.down = deg(v).unwrap_or(0),
+            _ => return false,
+        }
+        true
+    }
 }
 
 /// Blade width multiplier range.
@@ -82,6 +205,9 @@ impl Mark {
         t.extend(self.hub.map(|h| format!("hub:{}", h.token())));
         t.extend(self.blade_stiffness.map(|b| format!("bs:{b:.2}")));
         t.extend(self.lag_damping.map(|d| format!("ld:{d:.2}")));
+        if let Some(p) = &self.prop {
+            p.tokens(&mut t);
+        }
         if self.player {
             t.push("pl".into());
         }
@@ -92,7 +218,12 @@ impl Mark {
     /// Unknown tokens (a newer plugin's) are kept in `other`.
     pub fn decode(s: &str) -> Mark {
         let mut m = Mark::default();
+        let mut prop = PropStyle::default();
         for tok in s.split_whitespace() {
+            let (k, v) = tok.split_once(':').map_or((tok, None), |(k, v)| (k, Some(v)));
+            if prop.parse_token(k, v) {
+                continue;
+            }
             match tok.split_once(':') {
                 None if tok == "w" => m.wing = true,
                 None if tok == "s" => m.split = Some(1),
@@ -117,6 +248,7 @@ impl Mark {
                 _ => m.other.push(tok.to_string()),
             }
         }
+        m.prop = (prop != PropStyle::default()).then_some(prop);
         // A coaxial head stacks on the shaft: no mast tilt.
         if m.hub.is_some_and(Hub::coaxial) {
             m.mast_tilt = None;
@@ -154,6 +286,7 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
             hub: des.hubs.get(&c.pos).copied(),
             blade_stiffness: des.stiffness.get(&c.pos).map(|&b| b as f32),
             lag_damping: des.lag_damping.get(&c.pos).map(|&d| d as f32),
+            prop: des.prop_styles.get(&c.pos).copied(),
             player: false,
             other: Vec::new(),
         })
@@ -194,6 +327,9 @@ pub fn to_designations(comps: &[Comp], marks: &[Mark]) -> Option<Designations> {
         }
         if let Some(l) = m.lag_damping {
             d.lag_damping.insert(c.pos, l as f64);
+        }
+        if let Some(p) = m.prop {
+            d.prop_styles.insert(c.pos, p);
         }
     }
     d.default_foil = marks.iter().find_map(|m| m.default_foil).unwrap_or(0);
@@ -274,6 +410,30 @@ mod tests {
 
     fn comp(pos: [i32; 3]) -> Comp {
         Comp { def: "x".into(), pos, rot: crate::vehicle::IDENTITY, body: 0, mirror: 0, prop: None, size: None, wheel_size: None, power: None }
+    }
+
+    #[test]
+    fn only_the_vanilla_aircraft_propeller() {
+        assert!(aircraft_propeller("aircraft_propeller"));
+        for n in ["propeller", "large_propeller", "propeller_pitch", "propeller_pitch_small", "giga_prop_small", "azimuth_thruster", "tail_rotor", "rotor_coaxial_prop", "m_th_airplane_propeller_4m", "aircraft_propeller_2", ""] {
+            assert!(!aircraft_propeller(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn prop_style_round_trips_and_clamps() {
+        let p = PropStyle { blade: BladeShape::Scimitar, spinner: SpinnerShape::PassThrough, spinner_size: 3, mount: SpinnerMount::Full, paint: SpinnerPaint::Spiral, side: 25, down: -10 };
+        let m = Mark { prop: Some(p), ..Default::default() };
+        assert_eq!(m.encode(), "pb:scimitar sp:pass sd:3 sm:full spt:spiral st:2.5 dt:-1");
+        assert!(p.pass());
+        assert_eq!(Mark::decode(&m.encode()), m);
+        assert_eq!(Mark::decode("st:9 sd:999").prop, Some(PropStyle { side: 50, spinner_size: SPINNER_BLOCKS.1, ..Default::default() }));
+        // Defaults and unknown values leave no style; unknown values are kept as they were.
+        assert_eq!(Mark::decode("pb:tapered sd:0").prop, None);
+        assert_eq!(Mark::decode("pb:propfan").other, vec!["pb:propfan".to_string()]);
+        let comps = [comp([1, 2, 3])];
+        let des = to_designations(&comps, &[m.clone()]).unwrap();
+        assert_eq!(from_designations(&des, &comps)[0], m);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 use super::m::*;
 use super::shape::Rgba;
 use super::{Fit, Kit, Look};
+use crate::marks::BladeShape;
 use crate::rotor::bladebend::{self, Mesh, Sub, Vert};
 
 /// Where a head holds its blade, part metres along the span: the root starts at `x0` inside the
@@ -54,6 +55,22 @@ fn mean_230(x: f64) -> f64 {
     }
 }
 
+/// A propeller planform at `u` (0 at the shank's start, 1 at the tip): chord (relative), the
+/// quarter chord's offset toward the leading edge (chords), and how much of the span the tip's
+/// rounding takes.
+fn planform(shape: BladeShape, u: f64) -> (f64, f64, f64) {
+    use std::f64::consts::PI;
+    match shape {
+        BladeShape::Tapered => (1.3 - 0.6 * u, 0.0, 0.12),
+        BladeShape::Straight => (1.0, 0.0, 0.08),
+        // Bf 109 style: nearly full width out of the spinner, widest near mid-span, then a long
+        // curved taper to a round tip.
+        BladeShape::Paddle => (1.0 + 0.18 * (PI * ramp(0.0, 0.9, u)).sin(), 0.0, 0.4),
+        // Widest mid-span, the tip swept back hard along a curve.
+        BladeShape::Scimitar => (0.85 + 0.45 * (PI * u).sin(), 0.12 * (PI * u).sin() - 1.1 * ramp(0.45, 1.0, u).powi(2), 0.2),
+    }
+}
+
 fn ramp(a: f64, b: f64, x: f64) -> f64 {
     ((x - a) / (b - a).max(1e-9)).clamp(0.0, 1.0)
 }
@@ -90,6 +107,9 @@ impl Plan {
             Look::Hinged | Look::KamovLower | Look::KamovUpper => (g.x1 + 0.25 * c).max(room),
             // Bo 105: the root strap widens into the aerofoil over almost two chords.
             Look::Hingeless => (g.x1 + 1.8 * c).max(room),
+            // Propeller: the round shank flares into the blade over half a chord; the paddle's
+            // wide root comes out of the spinner at once.
+            Look::Propeller(st) => g.x1 + if st.blade == BladeShape::Paddle { 0.15 } else { 0.5 } * c,
         };
         Plan { look, g, c, radius, full }
     }
@@ -99,6 +119,7 @@ impl Plan {
         let (za, zt) = (0.25 * c, -0.75 * c);
         let h_foil = 0.5 * TC * c;
         let mut s = match self.look {
+            Look::Propeller(st) => return self.prop_at(st.blade, r),
             Look::Teetering => Sec {
                 le: za - 0.1 * c * (1.0 - ramp(g.x0, g.x0 + 0.25 * c, r)),
                 te: -g.half_w + (zt + g.half_w) * ramp(g.x1, self.full, r),
@@ -134,7 +155,37 @@ impl Plan {
             Look::Teetering => vec![g.x0 + 0.25 * c, g.x1, g.x1 + 0.3 * c, self.full],
             Look::Hinged | Look::KamovLower | Look::KamovUpper => vec![g.x1, g.x1 + 0.25 * c, self.full],
             Look::Hingeless => vec![g.x1, g.x1 + 0.6 * c, g.x1 + 1.2 * c, self.full],
+            Look::Propeller(st) => {
+                // The tip's rounding in a few facets.
+                let tip = self.radius - planform(st.blade, 1.0).2 * (self.radius - g.x0);
+                let mut v = vec![g.x1, self.full];
+                v.extend([0.0, 0.45, 0.75, 0.92].map(|q| tip + q * (self.radius - tip)));
+                v
+            }
         }
+    }
+
+    /// A propeller blade's section: a round shank from the hub flaring into the planform's
+    /// aerofoil, the chord at 0.75 R the game blade's, thinner toward the tip.
+    fn prop_at(&self, shape: BladeShape, r: f64) -> Sec {
+        let (g, c, rt) = (self.g, self.c, self.radius);
+        let u = ramp(g.x0, rt, r);
+        // The planform's chord with the tip's rounding, scaled to the game blade's at 0.75 R.
+        let width = |u: f64| {
+            let (f, _, tip) = planform(shape, u);
+            let q = ramp(1.0 - tip, 1.0, u);
+            f * (0.3 + 0.7 * (1.0 - q * q).sqrt())
+        };
+        let sweep = planform(shape, u).1;
+        let out = ramp(g.x1, self.full, r);
+        let foil_chord = c * width(u) / width(ramp(g.x0, rt, 0.75 * rt));
+        let chord = 2.0 * g.half_w + (foil_chord - 2.0 * g.half_w) * out;
+        // The pitch axis through the shank's middle, then the aerofoil's quarter chord; the
+        // paddle's outline is symmetric about it (Bf 109).
+        let axis = if shape == BladeShape::Paddle { 0.5 } else { 0.5 - 0.25 * out };
+        let le = sweep * c * out + axis * chord;
+        let h_foil = 0.5 * (0.26 - 0.12 * u) * foil_chord;
+        Sec { le, te: le - chord, h: g.half_t + (h_foil - g.half_t) * out, foil: out }
     }
 
     /// Section points (z, y) round the closed contour: upper surface trailing edge to leading
@@ -147,7 +198,7 @@ impl Plan {
             .map(|j| {
                 let ((xi, foil, strap), up) = if j < n { (SEC[n - 1 - j], 1.0) } else { (SEC[j - n], -1.0) };
                 let t = s.h * (strap + (foil - strap) * s.foil);
-                let camber = if self.look == Look::Hingeless { s.foil * chord * mean_230(xi) } else { 0.0 };
+                let camber = if matches!(self.look, Look::Hingeless | Look::Propeller(_)) { s.foil * chord * mean_230(xi) } else { 0.0 };
                 [s.le - xi * chord, camber + up * t]
             })
             .collect()
@@ -163,7 +214,11 @@ pub fn make(kit: &Kit, chord: f64, sub0: &Sub) -> Option<Mesh> {
     let g = kit.grip;
     // Twist as the flight model's, the root inside the grip untwisted (the grip turns by
     // `Fit::grip_pitch` more than the 0.75 R angle).
-    let twist = |r: f64| crate::physics::prop::rotor_twist(r.max(fit.cut), r_tip, fit.root) - fit.grip_pitch();
+    // Propellers: the flight model's helical twist, the shank turned as the blade's root.
+    let twist = |r: f64| match kit.look {
+        Look::Propeller(_) => crate::physics::prop::prop_twist(r.max(plan.full), r_tip),
+        _ => crate::physics::prop::rotor_twist(r.max(fit.cut), r_tip, fit.root) - fit.grip_pitch(),
+    };
     let bands = BANDS.map(|(a, b)| (a * r_tip, b * r_tip));
 
     // Stations: the root's corners, R/16 along the span (enough for the bend levels), the tip's

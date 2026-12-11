@@ -152,6 +152,8 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
     install_tint_hooks();
     install_blur_hooks();
     crate::rotor::coaxport::install(base);
+    crate::rotor::paintpick::install(base);
+    crate::rotor::propport::hooks::install(base);
     if let Err(e) = crate::fx::draw::install(base) {
         log_line(&e);
     }

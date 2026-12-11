@@ -540,6 +540,17 @@ fn new_slot(s: Slot) -> u32 {
     i as u32
 }
 
+/// Paint colour 3 for a piece drawn with colour 3 `c3`: a blur tag becomes a tag whose colours
+/// have `colour` third (the push puts a tag's colours back), anything else becomes `colour`.
+pub(crate) fn with_colour3(c3: u32, colour: u32) -> u32 {
+    if c3 & 0xFF00_0000 != MAGIC {
+        return colour;
+    }
+    let mut s = slot((c3 >> 8) & 0x7FFF);
+    s.colours[2] = colour;
+    (c3 & !(0x7FFF << 8)) | new_slot(s) << 8
+}
+
 fn slot(i: u32) -> Slot {
     SLOTS_T.with(|t| t.borrow().get(i as usize).copied().unwrap_or_default())
 }

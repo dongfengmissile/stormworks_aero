@@ -98,6 +98,8 @@ pub struct Designations {
     pub stiffness: HashMap<[i32; 3], f64>,
     /// Rotor lag damping by position, x the hub's own (`lag::Params`).
     pub lag_damping: HashMap<[i32; 3], f64>,
+    /// Aircraft Propeller look and thrust line by position.
+    pub prop_styles: HashMap<[i32; 3], crate::marks::PropStyle>,
 }
 
 /// Whole wings: union of panels with face-adjacent cells (a wing and the surfaces hinged on it).
@@ -581,11 +583,21 @@ impl Model {
                 // A tilted mast turns the shaft and the cyclic axes with it, about its base.
                 let (lo, hi) = crate::marks::MAST_TILT_RANGE;
                 let tilt = des.tilts.get(&c.pos).filter(|_| def.rotor()).map_or(0.0, |&d| d.clamp(lo as f64, hi as f64));
-                let lean = |p: V3| crate::rotor::bladepose::mast_lean(p, tilt);
+                // An Aircraft Propeller's thrust line offset turns it the same way about its base;
+                // the vehicle's up and right in the part frame are columns of `r` (orthogonal).
+                let turn = des.prop_styles.get(&c.pos).filter(|s| (s.side, s.down) != (0, 0) && crate::marks::aircraft_propeller(&c.def)).map(|s| {
+                    let (up, right) = (v3(r[1], r[4], r[7]).norm(), v3(r[0], r[3], r[6]).norm());
+                    crate::rotor::bladepose::thrust_turn(up, right, s.side as f64 / 10.0, s.down as f64 / 10.0)
+                });
+                let lean = |p: V3| match turn {
+                    Some(e) => e[0] * p.x + e[1] * p.y + e[2] * p.z,
+                    None => crate::rotor::bladepose::mast_lean(p, tilt),
+                };
+                let hub = v3(0.0, def.mast_base, 0.0) + lean(v3(0.0, def.blade_height - def.mast_base, 0.0));
                 Some(PropUnit {
                     comp: i,
                     body: c.body,
-                    hub: grid_to_aero(pos + dir(crate::rotor::bladepose::mast_hub(def.blade_height, def.mast_base, tilt))),
+                    hub: grid_to_aero(pos + dir(hub)),
                     axis: grid_to_aero(dir(lean(def.axis))),
                     ex: grid_to_aero(dir(lean(v3(1.0, 0.0, 0.0)))),
                     ez: grid_to_aero(dir(lean(v3(0.0, 0.0, 1.0)))),

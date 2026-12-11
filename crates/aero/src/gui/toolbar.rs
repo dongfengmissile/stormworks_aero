@@ -489,8 +489,21 @@ static LAG: SliderRow = SliderRow::new();
 /// size), shown as the game shows it (`x` in %), 0..400 % instead of the game's 0..100 %.
 static LENGTH: SliderRow = SliderRow::new();
 const LENGTH_MAX: f32 = 400.0;
+/// Aircraft Propeller look and thrust line (`marks::PropStyle`).
+static PROP_BLADE: DropdownRow = DropdownRow::new();
+static SPINNER: DropdownRow = DropdownRow::new();
+static SPINNER_SIZE: SliderRow = SliderRow::new();
+static SPINNER_MOUNT: DropdownRow = DropdownRow::new();
+static SPINNER_PAINT: DropdownRow = DropdownRow::new();
+static SIDE_THRUST: SliderRow = SliderRow::new();
+static DOWN_THRUST: SliderRow = SliderRow::new();
 /// Definition flag of the parts the game gives its own Blade Length row (the coaxial rotors).
 const DEF_FLAG_LENGTH_ROW: u32 = 0x4000_0000;
+/// The game's Blade Pitch row is skipped when the def's water bit is set (`test byte
+/// [def+0x2B8], 2; ja` at `0x3A6647` on the installed build, these bytes) [high].
+const PITCH_ROW_TEST: usize = 0x3a6647;
+const PITCH_ROW_TEST_BYTES: [u8; 9] = [0xF6, 0x80, 0xB8, 0x02, 0x00, 0x00, 0x02, 0x0F, 0x87];
+const DEF_FLAG_WATER: u32 = 2;
 
 pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, panel: usize) {
     let Some(orig) = ORIGINAL_PROP_PANEL.get() else { return };
@@ -515,7 +528,22 @@ pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, 
     if shown {
         *(test as *mut u8) = 0;
     }
+    // Aircraft Propeller: Collective is the blade pitch, so the game's Blade Pitch row (a fixed
+    // offset added to it) goes, and selecting the part sets that offset to 0. The water bit hides
+    // the row; with flags & 4 the game's Blade Count row still shows (`flags&2 && flags&4`).
+    let def_flags = if flags >= PTR_MIN && readable(flags, 4) { read_u32_at(flags) } else { 0 };
+    let prop = def_flags & (DEF_FLAG_WATER | 4) == 4
+        && crate::game::editor::def_name(read_usize_at(comp + 0x58)).is_some_and(|n| crate::marks::aircraft_propeller(&n))
+        && crate::hook::verify(base + PITCH_ROW_TEST, &PITCH_ROW_TEST_BYTES)
+        && readable(comp + crate::offsets::OFF_PROP_PITCH, 4);
+    if prop {
+        *((comp + crate::offsets::OFF_PROP_PITCH) as *mut i32) = 0;
+        *(flags as *mut u32) |= DEF_FLAG_WATER;
+    }
     orig(comp, ctx, panel);
+    if prop {
+        *(flags as *mut u32) &= !DEF_FLAG_WATER;
+    }
     if shown {
         *(test as *mut u8) = 1;
     }
@@ -550,6 +578,9 @@ unsafe fn add_prop_rows(comp: usize, ctx: usize, panel: usize) {
     let w = mark.blade_width.unwrap_or(1.0);
     let (lo, hi) = crate::marks::BLADE_WIDTH_RANGE;
     WIDTH.add(comp, ctx, panel, "Blade Width", "%.0f%%", (w * 100.0).round(), (lo * 100.0, hi * 100.0, 5.0));
+    if crate::game::editor::def_name(def).is_some_and(|n| crate::marks::aircraft_propeller(&n)) {
+        add_propeller_rows(comp, ctx, panel, mark.prop.unwrap_or_default());
+    }
     // Rotors (cyclic and collective: `PropDef::rotor`), not propellers or tail rotors; a coaxial
     // head stacks on the shaft, so it has no tilt.
     let coaxial = mark.hub.is_some_and(crate::physics::prop::Hub::coaxial);
@@ -573,6 +604,36 @@ unsafe fn add_prop_rows(comp: usize, ctx: usize, panel: usize) {
             LAG.add(comp, ctx, panel, "Lag Damping", "%.0f%%", (mark.lag_damping.unwrap_or(1.0) * 100.0).round(), (lo * 100.0, hi * 100.0, 5.0));
         }
     }
+}
+
+/// The Aircraft Propeller's own rows: its look and thrust line.
+unsafe fn add_propeller_rows(comp: usize, ctx: usize, panel: usize, p: crate::marks::PropStyle) {
+    use crate::marks::*;
+    fn opts<T: Copy>(all: &[T], label: fn(T) -> &'static str) -> Vec<(u32, &'static str)> {
+        all.iter().enumerate().map(|(i, &v)| (i as u32, label(v))).collect()
+    }
+    PROP_BLADE.add(comp, ctx, panel, "Blade Shape", &opts(BladeShape::ALL, BladeShape::label), p.blade.index() as u32);
+    // Pass-through (the last shape) only with its power connection hooked in.
+    let mut shapes = opts(SpinnerShape::ALL, SpinnerShape::label);
+    if !crate::rotor::propport::hooks::live() {
+        shapes.retain(|s| s.0 as usize != SpinnerShape::PassThrough.index());
+    }
+    SPINNER.add(comp, ctx, panel, "Spinner", &shapes, p.spinner.index() as u32);
+    SPINNER_SIZE.add(comp, ctx, panel, "Spinner Size", "%.0f", p.spinner_size as f32, (SPINNER_BLOCKS.0 as f32, SPINNER_BLOCKS.1 as f32, 1.0));
+    SPINNER_MOUNT.add(comp, ctx, panel, "Spinner Mount", &opts(SpinnerMount::ALL, SpinnerMount::label), p.mount.index() as u32);
+    SPINNER_PAINT.add(comp, ctx, panel, "Spinner Paint", &opts(SpinnerPaint::ALL, SpinnerPaint::label), p.paint.index() as u32);
+    let m = THRUST_OFFSET_MAX;
+    SIDE_THRUST.add(comp, ctx, panel, "Side Thrust", "%.1f deg", p.side as f32 / 10.0, (-m, m, 0.5));
+    DOWN_THRUST.add(comp, ctx, panel, "Down Thrust", "%.1f deg", p.down as f32 / 10.0, (-m, m, 0.5));
+}
+
+/// Change a part's propeller style (none left when it is back to the defaults).
+fn set_style(comp: usize, f: impl FnOnce(&mut crate::marks::PropStyle)) {
+    let mut m = crate::marks::get(comp).unwrap_or_default();
+    let mut p = m.prop.unwrap_or_default();
+    f(&mut p);
+    m.prop = (p != crate::marks::PropStyle::default()).then_some(p);
+    crate::marks::set(comp, Some(m), true);
 }
 
 /// A bladed part flown as a rotor with the teetering head (it takes two blades).
@@ -631,6 +692,32 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
         // the teetering one (which sets 2 blades): build the panel again.
         if now != was && !stormworks_core::toolbar::rebuild_panel(editor, comp) {
             crate::logging::log_line("part panel: not rebuilt (unknown game build); select the part again to see Mast Tilt and Blade Count change");
+        }
+    }
+    {
+        use crate::marks::*;
+        let pick = |all_len: usize, v: u32| (v as usize).min(all_len - 1);
+        if let Some((comp, v)) = PROP_BLADE.moved(editor) {
+            set_style(comp, |p| p.blade = BladeShape::ALL[pick(BladeShape::ALL.len(), v)]);
+        }
+        if let Some((comp, v)) = SPINNER.moved(editor) {
+            set_style(comp, |p| p.spinner = SpinnerShape::ALL[pick(SpinnerShape::ALL.len(), v)]);
+        }
+        if let Some((comp, v)) = SPINNER_SIZE.moved(editor) {
+            set_style(comp, |p| p.spinner_size = v.round().clamp(SPINNER_BLOCKS.0 as f32, SPINNER_BLOCKS.1 as f32) as u16);
+        }
+        if let Some((comp, v)) = SPINNER_MOUNT.moved(editor) {
+            set_style(comp, |p| p.mount = SpinnerMount::ALL[pick(SpinnerMount::ALL.len(), v)]);
+        }
+        if let Some((comp, v)) = SPINNER_PAINT.moved(editor) {
+            set_style(comp, |p| p.paint = SpinnerPaint::ALL[pick(SpinnerPaint::ALL.len(), v)]);
+        }
+        let tenths = |v: f32| (v.clamp(-THRUST_OFFSET_MAX, THRUST_OFFSET_MAX) * 10.0).round() as i16;
+        if let Some((comp, v)) = SIDE_THRUST.moved(editor) {
+            set_style(comp, |p| p.side = tenths(v));
+        }
+        if let Some((comp, v)) = DOWN_THRUST.moved(editor) {
+            set_style(comp, |p| p.down = tenths(v));
         }
     }
     if let Some((comp, _)) = BLADES.moved(editor) {

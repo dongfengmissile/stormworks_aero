@@ -71,6 +71,7 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
 }
 
 extern "system" fn draw(rt_set: usize, view: usize, renderer: usize) {
+    let _ = std::panic::catch_unwind(|| unsafe { crate::rotor::spiralshader::scan() });
     let _ = std::panic::catch_unwind(|| unsafe { draw_main(rt_set, view, renderer) });
 }
 
