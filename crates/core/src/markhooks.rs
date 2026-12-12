@@ -26,24 +26,24 @@ use crate::offsets::*;
 use crate::state::MODULE_BASE;
 use crate::trailer;
 
-const RVA_BODY_SER_XML: usize = 0x51a5b0;
-const RVA_DEF_REF_SER: usize = 0x51abe0;
-const RVA_CREATE_BY_CLASS: usize = 0x51b2f0;
-const RVA_BODY_SER_BIN: usize = 0x51ad90;
-const RVA_FACTORY: usize = 0x4c0710;
-const RVA_CLONE_STATE: usize = 0x38c350;
-const RVA_SER_STRING_FIELD: usize = 0x957780;
-const RVA_ATTR_FIND: usize = 0x93b160;
-const RVA_UNDO_FROM_COMP: usize = 0x4c04a0;
-const RVA_UNDO_COPY: usize = 0x4c02d0;
-const RVA_UNDO_APPLY: usize = 0x86e6b0;
+const RVA_BODY_SER_XML: usize = 0x51b7b0;
+const RVA_DEF_REF_SER: usize = 0x51bde0;
+const RVA_CREATE_BY_CLASS: usize = 0x51c4f0;
+const RVA_BODY_SER_BIN: usize = 0x51bf90;
+const RVA_FACTORY: usize = 0x4c1910;
+const RVA_CLONE_STATE: usize = 0x38d2d0;
+const RVA_SER_STRING_FIELD: usize = 0x958a60;
+const RVA_ATTR_FIND: usize = 0x93c440;
+const RVA_UNDO_FROM_COMP: usize = 0x4c16a0;
+const RVA_UNDO_COPY: usize = 0x4c14d0;
+const RVA_UNDO_APPLY: usize = 0x86f8b0;
 /// `vehicle_serialize_xml(vehicle, ctx, ser, node)`: every binary vehicle read and write (build
 /// 22e792753489, knowledge/vehicle-binary-spawn.md).
-const RVA_VEHICLE_SER: usize = 0x526810;
+const RVA_VEHICLE_SER: usize = 0x527a10;
 /// `host_handle_request_spawn_vehicle_msg`: the host (or single player) builds a vehicle a player
 /// spawned, from the request's binary data; addon and mission spawns never run it (build
 /// 22e792753489, knowledge/vehicle-binary-spawn.md "Player spawns and persistence").
-const RVA_PLAYER_SPAWN: usize = 0x7e53d0;
+const RVA_PLAYER_SPAWN: usize = 0x7e65d0;
 
 const P_BODY_SER_XML: [u8; 24] =
     [0x48, 0x89, 0x5C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57, 0x41];

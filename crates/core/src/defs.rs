@@ -631,7 +631,7 @@ pub fn parse_def(text: &str) -> Def {
         let n = reserved.len() as f64;
         let centre = reserved.iter().fold(V3::ZERO, |a, p| a + v3(p[0] as f64, p[1] as f64, p[2] as f64)) * (1.0 / n);
         // No width given: the advanced wheels' own proportion (0.25 m wide at 0.35 m radius).
-        let sprung = def.type_ == TYPE_WHEEL_ADVANCED && prop.flags & 0x800000 == 0;
+        let sprung = def.type_ == TYPE_WHEEL_ADVANCED && prop.flags & 0x801200 == 0;
         def.wheel = Some(Wheel { radius: wheel_size.0, width: wheel_size.1.filter(|w| *w > 0.0).unwrap_or(0.7 * wheel_size.0), centre, axle, sprung, mesh: m0.clone() });
     }
     if !(m0.is_empty() && m1.is_empty() && m2.is_empty()) {

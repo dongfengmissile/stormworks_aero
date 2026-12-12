@@ -106,7 +106,7 @@ pub(crate) unsafe extern "system" fn dither_draw_detour(
 /// Colour tag: alpha 0xB1 (game colours have 0xFF, paint tints 0x5A), bit 23 copy/keep,
 /// bits 8..23 table index, low byte dither opacity.
 const MAGIC: u32 = 0xB100_0000;
-const COPY: u32 = 0x0080_0000;
+const COPY: u32 = 0x801200;
 const SLOTS: usize = 1 << 15;
 /// Sweep shown as one blurred blade, s (between a camera shutter and the eye's persistence).
 const EXPOSURE: f64 = 1.0 / 20.0;

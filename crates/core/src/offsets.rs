@@ -10,10 +10,10 @@ pub const GAME_BUILD_LABEL: &str = "22e792753489";
 /// `game_state_vehicle_editor_update(editor, a2, a3, a4, a5, a6)`: the editor state's
 /// per-tick update (vtable slot 6), on the thread that edits the vehicle. All args are
 /// integer-class (call site 0x86ad4d: rcx, rdx, r8, r9 + two stack pointers).
-pub const RVA_EDITOR_UPDATE: usize = 0x836f60;
+pub const RVA_EDITOR_UPDATE: usize = 0x838160;
 /// `editor_render_scene(E, …)` (`22e792753489` [high]): draws the workbench scene; byte 28 starts
 /// a call, so the check stops there (knowledge/rendering.md "Workbench body draw matrix").
-pub const RVA_EDITOR_RENDER_SCENE: usize = 0x841160;
+pub const RVA_EDITOR_RENDER_SCENE: usize = 0x842360;
 pub const EDITOR_RENDER_SCENE_PROLOGUE: [u8; 28] =
     [0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0xD0, 0xE6, 0xFF, 0xFF, 0xB8, 0x40, 0x1A, 0x00];
 /// No rip-relative or rel32 bytes in this window, so nothing is wildcarded.
@@ -54,26 +54,26 @@ pub const OFF_DEF_MESH1: usize = 0x580;
 /// `push_render_item_232` (16 args, c1..c3 = [0x40..0x50], a14 cull flag), its two shadow pushes
 /// right after it (matA = 5th arg, same pointer), and `push_item240_to_0x180_dither` (13 args,
 /// [0x60] f32 opacity) into the view queue ring `+0x180` of 240-byte items (`+0xDC` cull flag).
-pub const RVA_FORCE_EMITTER_DRAW: usize = 0x3a4d30;
+pub const RVA_FORCE_EMITTER_DRAW: usize = 0x3a5cf0;
 /// `draw_def_mesh1(def, queue+8, f64 matA[16], f64 matB[16], &c1, &c2, &c3, 0, flag)`: draws one
 /// blade for `force_emitter_draw` (call at 0x3443B2), matA = Pre_i·a3 (c38c03ff756b) [high].
-pub const RVA_DRAW_DEF_MESH1: usize = 0x384d00;
+pub const RVA_DRAW_DEF_MESH1: usize = 0x385c80;
 /// `draw_def_mesh0`, same arguments (`def+0x4E0` mesh_0): a force emitter's hub, `force_emitter_draw`
 /// call at 0x343CD6 with matA = R_hub·a3 (c38c03ff756b; prologue checked on d854d6983591) [high].
 /// Same prologue as `draw_def_mesh1`.
-pub const RVA_DRAW_DEF_MESH0: usize = 0x3849e0;
+pub const RVA_DRAW_DEF_MESH0: usize = 0x385960;
 /// `force_emitter_editor_draw` (vtable slot 87): the editor's highlight copy of the part (Select
 /// tool), its own blade chain calling `draw_def_mesh1` at 0x344C53 (c38c03ff756b) [high].
-pub const RVA_FORCE_EMITTER_EDITOR_DRAW: usize = 0x3a5850;
+pub const RVA_FORCE_EMITTER_EDITOR_DRAW: usize = 0x3a6810;
 pub const FORCE_EMITTER_EDITOR_DRAW_PROLOGUE: [u8; 24] =
     [0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x78, 0xFA, 0xFF, 0xFF, 0x48, 0x81];
 pub const DRAW_DEF_MESH1_PROLOGUE: [u8; 24] =
     [0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x08, 0xFF, 0xFF, 0xFF, 0x48, 0x81, 0xEC];
 pub const FORCE_EMITTER_DRAW_PROLOGUE: [u8; 24] =
     [0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x08, 0xF9, 0xFF, 0xFF, 0x48, 0x81, 0xEC];
-pub const RVA_PUSH_232: usize = 0x6d2130;
-pub const RVA_PUSH_SHADOW_A: usize = 0x6d2f40;
-pub const RVA_PUSH_SHADOW_B: usize = 0x6d37e0;
+pub const RVA_PUSH_232: usize = 0x6d3370;
+pub const RVA_PUSH_SHADOW_A: usize = 0x6d4180;
+pub const RVA_PUSH_SHADOW_B: usize = 0x6d4a20;
 /// The three pushes share these bytes but for byte 28 (the frame offset): f9 / f1 / e9.
 pub const PUSH_PROLOGUE: [u8; 36] = [
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
@@ -81,16 +81,16 @@ pub const PUSH_PROLOGUE: [u8; 36] = [
 ];
 // `opaque_dither_draw_item` (12 args; a5 world, a6 prev, a7 next, all f32 4x4): the game passes
 // the item's current matrix as world, not interpolated as opaque items are (knowledge/rendering.md).
-pub const RVA_DITHER_DRAW: usize = 0x6e1d70;
+pub const RVA_DITHER_DRAW: usize = 0x6e2fb0;
 pub const DITHER_DRAW_PROLOGUE: [u8; 32] = [
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x41, 0x40, 0x41, 0x8B,
     0xF9, 0x4C, 0x8B, 0x4C, 0x24, 0x60,
 ];
 // `render_scene_with_cameras` (r8 = the view's frame state; its +0x89C is the view's draw alpha,
 // 1.0 for feed views): the dither items run inside it on the render thread.
-pub const RVA_RENDER_SCENE: usize = 0x734bf0;
+pub const RVA_RENDER_SCENE: usize = 0x735e00;
 pub const RENDER_SCENE_PROLOGUE: [u8; 21] = [0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x18, 0xD6, 0xFF, 0xFF];
-pub const RVA_PUSH_DITHER: usize = 0x6d1c80;
+pub const RVA_PUSH_DITHER: usize = 0x6d2ec0;
 pub const PUSH_DITHER_PROLOGUE: [u8; 32] = [
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xF9, 0x48,
     0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00,
@@ -113,13 +113,13 @@ pub const OFF_PROP_ACTIVE: usize = 0x304; // u32 active_rotors mask
 pub const OFF_PROP_LINK: usize = 0x1D8; // torque slot link (0 = no shaft)
 pub const OFF_PROP_SHAFT: usize = 0x1E8; // f32 shaft speed from the network
 pub const OFF_DEF_ROTATION_SPEED: usize = 0x864; // f32 force_emitter_rotation_speed [high]
-pub const OFF_PROP_REVERSE: usize = 0x4b8; // u8 thrust reversed
-pub const OFF_PROP_FORCE_ACC: usize = 0x4c0; // the thrust call's 4th argument is comp + this
-pub const RVA_PROP_TICK: usize = 0x3a2930; // force_emitter_tick_propeller_rotor (vtable slot 108)
+pub const OFF_PROP_REVERSE: usize = 0x4f8; // u8 thrust reversed
+pub const OFF_PROP_FORCE_ACC: usize = 0x500; // the thrust call's 4th argument is comp + this
+pub const RVA_PROP_TICK: usize = 0x3a38b0; // force_emitter_tick_propeller_rotor (vtable slot 108)
 pub const PROP_TICK_PROLOGUE: [u8; 24] =
-    [0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x57, 0x41, 0x55, 0x49, 0x8D, 0xAB, 0x28, 0xFF, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xB8, 0x01, 0x00, 0x00, 0x41, 0x0F];
-pub const PROP_THRUST_RETURN: usize = 0x3a3319; // apply_force_threshold, thrust; arg 4 = comp + 0x760
-pub const PROP_COUPLE_RETURNS: [usize; 2] = [0x3a3790, 0x3a37f3]; // apply_force_clamped, coaxial couple
+    [0x4C, 0x8B, 0xDC, 0x55, 0x57, 0x41, 0x55, 0x49, 0x8D, 0xAB, 0x28, 0xFF, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xC0, 0x01, 0x00, 0x00, 0x41, 0x0F, 0x29];
+pub const PROP_THRUST_RETURN: usize = 0x3a4289; // apply_force_threshold, thrust; arg 4 = comp + 0x760
+pub const PROP_COUPLE_RETURNS: [usize; 2] = [0x3a4727, 0x3a478a]; // apply_force_clamped, coaxial couple
 
 /// Editor camera (`mm_camera_perspective`) inside the editor state; view and projection are
 /// f32 4x4 row-major, row vectors (`clip = p·V·P`, OpenGL NDC, clip.w = -z_eye).
@@ -187,7 +187,7 @@ pub const SET_DAMPING_PROLOGUE: [u8; 32] = [
 
 /// `fluid_air_node_forces(ctx, node, matrix, water, _)`, void: one octree node's hull-face air
 /// forces (worker threads); `*ctx` = `body + OFF_BODY_AIR_RECORDS` (c38c03ff756b) [high].
-pub const RVA_AIR_NODE_FORCES: usize = 0x4f00a0;
+pub const RVA_AIR_NODE_FORCES: usize = 0x4f12a0;
 pub const AIR_NODE_FORCES_PROLOGUE: [u8; 24] =
     [0x48, 0x8b, 0xc4, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00, 0x80, 0xb9, 0x9c, 0x00, 0x00, 0x00, 0x00, 0x4d, 0x8b];
 pub const OFF_BODY_AIR_RECORDS: usize = 0x1198;
@@ -203,7 +203,7 @@ pub const APPLY_FORCE_PROLOGUE: [u8; 32] = [
 /// Game settings singleton (`get_game_settings` 0x296940): the vanilla air-force constants,
 /// f32, re-read every tick by `air_face_force` 0x490b50: linear/quadratic pressure drag,
 /// linear/quadratic suction drag, viscous air resistance, lift. Water uses other fields.
-pub const RVA_GAME_SETTINGS: usize = 0xdd7870;
+pub const RVA_GAME_SETTINGS: usize = 0xdd88d0;
 pub const AIR_CONSTANTS: [usize; 6] = [0x60, 0x64, 0x68, 0x6C, 0xE8, 0xEC];
 /// Solid rocket (type 47) component: current fin angles f32 rad (pitch / yaw channel, clamped to
 /// the def's min/max rotation) and their inversion bytes (`rocket_tick` 0x439DF0, written before
@@ -217,7 +217,7 @@ pub const OFF_RUDDER_ANGLE: usize = 0x274;
 /// `physics_scene_apply_force_clamped` call: rudder tick AIR force (call 0x3E383B, the last of six;
 /// the other five are water) and the solid rocket fin force (call 0x43CDA5). Ours replace them
 /// while the plugin is on; neither reads the settings air constants [high, disassembly checked].
-pub const GAME_AIR_FORCE_RETURNS: [usize; 2] = [0x443c40, 0x49cdbc];
+pub const GAME_AIR_FORCE_RETURNS: [usize; 2] = [0x444cb0, 0x49df4e];
 
 pub const OFF_BODY_PHYS_OBJ: usize = 0x6c0; // mm_physics_scene_object*
 pub const OFF_BODY_ORIGIN: usize = 0x6c8; // f32x3: world = (voxel·0.25 − origin)·M
@@ -241,12 +241,12 @@ pub const OFF_RB_ANGULAR_FACTOR: usize = 0x560; // f64x3
 
 // Main in-game camera (render thread). c_game_state_simulation vtable slot 7 gets G in rcx;
 // G+0x1010 is the main view's mm_camera_perspective, +0x1C8 its f64 viewproj (world space, row vectors p·M).
-pub const RVA_SIM_RENDER_SLOT7: usize = 0x8124a0;
+pub const RVA_SIM_RENDER_SLOT7: usize = 0x8136a0;
 pub const SIM_RENDER_SLOT7_PROLOGUE: [u8; 32] = [
     0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8d, 0x9a, 0xa0, 0x01, 0x00,
     0x00, 0x48, 0x8b, 0xf2, 0x48, 0x8b,
 ];
-pub const RVA_SIM_STATE_VTABLE: usize = 0xbc9cb0;
+pub const RVA_SIM_STATE_VTABLE: usize = 0xbcb868;
 pub const OFF_SIM_MAIN_CAMERA: usize = 0x1020;
 pub const OFF_CAM_VIEWPROJ_F64: usize = 0x1C8;
 pub const OFF_BODY_VEHICLE: usize = 0x1f8; // vehicle*
@@ -254,7 +254,7 @@ pub const OFF_BODY_RENDER: usize = 0x270; // f32[16] body -> vehicle (render); w
                                                  // Per-frame draw interpolation (render thread): mat_world = matrix_interp_prev_cur(prev, cur, *(frame+0x89C)),
                                                  // frame = *(G+0x5C0). Each frame build snapshots cur = vehicle+0x190 · body+0x2C8, then copies it to
                                                  // vehicle+0x210 / body+0x308, so those hold the latest built pose until the next build.
-pub const RVA_MATRIX_INTERP: usize = 0x246d00; // (f32* prev, f32* cur, f32 alpha (xmm2), f32* out)
+pub const RVA_MATRIX_INTERP: usize = 0x247740; // (f32* prev, f32* cur, f32 alpha (xmm2), f32* out)
 pub const MATRIX_INTERP_PROLOGUE: [u8; 18] =
     [0x4c, 0x8b, 0xdc, 0x53, 0x56, 0x57, 0x48, 0x81, 0xec, 0xf0, 0x00, 0x00, 0x00, 0x41, 0x0f, 0x29, 0x73, 0xd8];
 pub const OFF_SIM_FRAME: usize = 0x5C0;
@@ -266,9 +266,9 @@ pub const OFF_BODY_RENDER_BUILT: usize = 0x2b0; // f32[16]
 // Engine thrust (RE round 6): components queue world-frame forces through these physics-scene wrappers
 // (scene, phys_obj, f32[3]* force, ptr, ptr, f32 max, f32 scale); return addresses identify the source.
 /// `jet_engine_tick` (vtable slot 107 of every jet part), 25 arguments, rcx = component.
-pub const RVA_JET_TICK: usize = 0x3b4420;
+pub const RVA_JET_TICK: usize = 0x3b53f0;
 /// The jet engine class's vtable entry for its tick (slot 107): the exe's only pointer to the tick.
-pub const RVA_JET_TICK_SLOT: usize = 0xc48ed8;
+pub const RVA_JET_TICK_SLOT: usize = 0xc4a3d0;
 pub const RVA_APPLY_FORCE_THRESHOLD: usize = 0x1af900;
 pub const APPLY_FORCE_THRESHOLD_PROLOGUE: [u8; 20] =
     [0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x48, 0x83, 0xec, 0x60];
@@ -279,16 +279,16 @@ pub const APPLY_FORCE_CLAMPED_PROLOGUE: [u8; 20] =
 /// 1 jet engine tick (0x3534C0), 2 solid rocket tick (0x439DF0), 4 propeller/rotor main thrust (force_emitter
 /// 0x341530; its two blade lift/drag forces at 0x342341/0x3423A4 are left out), 8 RCS and 16 water jet / fluid
 /// reaction (water component 0x3F1FA0; fluid sub-types not mapped to part names, low confidence).
-pub const THRESHOLD_THRUST_RETURNS: [(usize, u8); 4] = [(0x3b546e, 1), (0x3b737e, 1), (0x3a3319, 4), (0x456f2c, 16)];
+pub const THRESHOLD_THRUST_RETURNS: [(usize, u8); 4] = [(0x3b643e, 1), (0x3b834e, 1), (0x3a4289, 4), (0x457fdc, 16)];
 // 0x43CDAA was listed here as rocket thrust; it is the rocket FIN force (`GAME_AIR_FORCE_RETURNS`).
-pub const CLAMPED_THRUST_RETURNS: [(usize, u8); 5] = [(0x49a6c5, 2), (0x49b07d, 2), (0x49cf0a, 2), (0x456340, 8), (0x454069, 16)];
+pub const CLAMPED_THRUST_RETURNS: [(usize, u8); 5] = [(0x49b84c, 2), (0x49c210, 2), (0x49e09c, 2), (0x4573f0, 8), (0x455119, 16)];
 pub const THRUST_SOURCE_NAMES: [&str; 5] = ["jet", "rocket", "propeller/rotor", "RCS", "water jet"];
 
 // Modular jet (RE round 8): the nozzle's thrust call passes `this + 0x510` in r9 (arg 4). Component def type at
 // *(this+0x58)+0xED4 (u32: 0 fan, 1 compressor, 2 combustor, 3 turbine, 4 nozzle); shaft RPS f32 at +0x1BC on
 // types 1-3; upstream neighbours ring at +0x408 ({items, mod, offset, count}).
-pub const JET_NOZZLE_RETURN: usize = 0x3b546e;
-pub const JET_FAN_RETURN: usize = 0x3b737e; // large intake fan force, builds c38c03ff756b and 22e792753489
+pub const JET_NOZZLE_RETURN: usize = 0x3b643e;
+pub const JET_FAN_RETURN: usize = 0x3b834e; // large intake fan force, builds c38c03ff756b and 22e792753489
 pub const JET_THIS_FROM_ARG4: usize = 0x4f0;
 pub const OFF_JET_DEF_TYPE: usize = 0xED4;
 pub const OFF_JET_RPS: usize = 0x1BC;
@@ -306,22 +306,22 @@ pub const RVA_RAYCAST_CLOSEST: usize = 0x1abd80;
 pub const RAYCAST_CLOSEST_PROLOGUE: [u8; 21] =
     [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10, 0x55, 0x56, 0x57, 0x48, 0x8d, 0x68, 0xa8, 0x48, 0x81, 0xec, 0x40, 0x01, 0x00, 0x00];
 // Water surface height: f32 f(c_scene + 0x68A0, const f64 pos[3]).
-pub const RVA_WATER_HEIGHT: usize = 0x31e520;
+pub const RVA_WATER_HEIGHT: usize = 0x31f4a0;
 pub const WATER_HEIGHT_PROLOGUE: [u8; 17] = [0x4c, 0x8b, 0xdc, 0x48, 0x83, 0xec, 0x68, 0x0f, 0x57, 0xc0, 0x49, 0x8d, 0x43, 0x18, 0x4c, 0x8b, 0xc2];
 pub const OFF_SCENE_WATER_FIELD: usize = 0x6ac0;
 // Weather at a world point, as the humidity and rain sensors read it (knowledge/heat-model.md):
 // void f(c_scene + 0xBADE8, f32 out[8], const f64 pos[3], u8 storm_cells). out[1] rain, out[2] fog, 0..1.
-pub const RVA_WEATHER_SAMPLE: usize = 0x323630;
+pub const RVA_WEATHER_SAMPLE: usize = 0x3245b0;
 pub const WEATHER_SAMPLE_PROLOGUE: [u8; 32] = [0x48, 0x8B, 0xC4, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0xD8, 0x00, 0x00, 0x00, 0xF2, 0x41, 0x0F, 0x10, 0x00, 0x4D, 0x8B, 0xF0, 0xF2, 0x41, 0x0F, 0x10, 0x48, 0x10, 0x48, 0x8B, 0xDA];
 pub const OFF_SCENE_WEATHER: usize = 0xbb000;
 
 // Effects pass (knowledge/rendering.md, "Main-view translucent insertion point"): the call
 // `gl_set_depth_test_mask(glctx, 1, 0)` after the game's translucent passes, scene colour bound.
-pub const RVA_GL_SET_DEPTH_TEST_MASK: usize = 0x21bc00;
+pub const RVA_GL_SET_DEPTH_TEST_MASK: usize = 0x21c610;
 /// Up to the first rip-relative call.
 pub const GL_SET_DEPTH_TEST_MASK_PROLOGUE: [u8; 19] = [0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x41, 0x0f, 0xb6, 0xd8, 0xb9, 0x71, 0x0b, 0x00, 0x00, 0x84, 0xd2, 0x74, 0x08];
 /// `xor r8d, r8d; mov dl, 1; mov rcx, r14; call` (rel32 follows) in `render_scene_with_cameras`.
-pub const RVA_FX_CALL_SITE: usize = 0x73d172;
+pub const RVA_FX_CALL_SITE: usize = 0x73e382;
 pub const FX_CALL_SITE_BYTES: [u8; 9] = [0x45, 0x33, 0xc0, 0xb2, 0x01, 0x49, 0x8b, 0xce, 0xe8];
 /// Renderer: the main view's render target set (`[0]` G-buffer, `[1]` scene colour).
 pub const OFF_RENDERER_MAIN_TARGETS: usize = 0x2628;
@@ -354,15 +354,15 @@ pub const OFF_SETTINGS_AIR_DENSITY: usize = 0xC4; // f32 sea-level air density (
 
 /// `opaque_chunk_draw_item(bindset, mesh, first, count, mat_world, prev, next, light, c1, c2, c3,
 /// is_preview, is_force_color, is_disable_color_replace, _, wire)`: every vehicle chunk draw.
-pub const RVA_CHUNK_DRAW: usize = 0x6e0ac0;
+pub const RVA_CHUNK_DRAW: usize = 0x6e1d00;
 /// Class draws of moving component meshes (vtable +0x470, game thread; `[fin-paint RE]`):
 /// `(comp, queue, matA, matB, a5, a6, a7, a8 override flag, a9, a10 colour)`. With a8 != 0 the
 /// mesh's three paint colours are a10 instead of `comp+0x60..0x68`; the items reach
 /// `RVA_CHUNK_DRAW` as 232-byte items with force 0 [high data flow, medium look].
-pub const RVA_SOLID_ROCKET_DRAW: usize = 0x49ece0;
+pub const RVA_SOLID_ROCKET_DRAW: usize = 0x49fe70;
 pub const SOLID_ROCKET_DRAW_PROLOGUE: [u8; 24] =
     [0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x41, 0x55, 0x49, 0x8D, 0xAB, 0x48, 0xFB, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xA0, 0x05, 0x00, 0x00, 0x48, 0x8B, 0x05];
-pub const RVA_RUDDER_DRAW: usize = 0x443ca0;
+pub const RVA_RUDDER_DRAW: usize = 0x444d10;
 pub const RUDDER_DRAW_PROLOGUE: [u8; 24] =
     [0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0xA8, 0xFD, 0xFF, 0xFF, 0x48, 0x81];
 pub const CHUNK_DRAW_PROLOGUE: [u8; 32] = [
@@ -371,8 +371,8 @@ pub const CHUNK_DRAW_PROLOGUE: [u8; 32] = [
 ];
 
 // Net role (knowledge/multiplayer.md, c38c03ff756b): u8 globals. Net client = multiplayer != 0 && authoritative == 0.
-pub const RVA_NET_IS_MULTIPLAYER: usize = 0xdc056e;
-pub const RVA_NET_IS_AUTHORITATIVE: usize = 0xdc056f;
+pub const RVA_NET_IS_MULTIPLAYER: usize = 0xdc15ce;
+pub const RVA_NET_IS_AUTHORITATIVE: usize = 0xdc15cf;
 /// Net client: body transform-stream keyframe ring (message 0x12): ring at `+0x80`
 /// (ptr, cap `+0x88`, head `+0x8C`, count `+0x90`), 144-byte entries `{ u32 host_tick,
 /// u32 interval, f64[16] pose (+8), u8 is_child (+0x88) }`, and world-space drawn pose
@@ -383,7 +383,7 @@ pub const OFF_BODY_NET_DRAWN: usize = 0x140;
 pub const OFF_BODY_NET_DRAWN_VALID: usize = 0x1C0;
 /// `net_client_connect(net, u64 host SteamID64)`: a client starts joining a host; stores the id at
 /// `net + OFF_NET_HOST_STEAM_ID` (build ef7b6b1e688d, knowledge/multiplayer.md "Steam networking").
-pub const RVA_NET_CLIENT_CONNECT: usize = 0x29e8e0;
+pub const RVA_NET_CLIENT_CONNECT: usize = 0x29f320;
 pub const NET_CLIENT_CONNECT_PROLOGUE: [u8; 25] = [
     0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x48, 0x8B, 0xF9, 0x48, 0x89, 0x91, 0x68, 0x01, 0x00, 0x00,
 ];
