@@ -147,7 +147,11 @@ impl Transport for Channel {
 /// This game's part in a multiplayer session (listen server; dedicated servers are not analysed).
 pub fn role() -> Role {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    let (m_addr, a_addr) = (base.wrapping_add(crate::offsets::RVA_NET_IS_MULTIPLAYER), base.wrapping_add(crate::offsets::RVA_NET_IS_AUTHORITATIVE));
+    let addrs = crate::addrs::get();
+    let (Some(rva_m), Some(rva_a)) = (addrs.net_is_multiplayer, addrs.net_is_authoritative) else {
+        return Role::Off;
+    };
+    let (m_addr, a_addr) = (base.wrapping_add(rva_m), base.wrapping_add(rva_a));
     if base == 0 || !crate::memory::readable(m_addr, 1) || !crate::memory::readable(a_addr, 1) {
         return Role::Off;
     }
@@ -177,9 +181,9 @@ unsafe extern "system" fn connect_detour(net: usize, host: u64) -> usize {
 /// # Safety
 /// Hooks the game.
 pub unsafe fn install() {
-    let at = MODULE_BASE.load(Ordering::SeqCst) + crate::offsets::RVA_NET_CLIENT_CONNECT;
-    match crate::hook::install("net_client_connect", at, &crate::offsets::NET_CLIENT_CONNECT_PROLOGUE, connect_detour as *mut std::ffi::c_void, &O_CONNECT) {
-        Ok(()) => log_line("steam net: connect hook installed (clients know their host)"),
+    let base = MODULE_BASE.load(Ordering::SeqCst);
+    match crate::hook::install_rva("net_client_connect", base, crate::addrs::get().net_client_connect, connect_detour as *mut std::ffi::c_void, &O_CONNECT) {
+        Ok(_) => log_line("steam net: connect hook installed (clients know their host)"),
         Err(e) => log_line(&format!("{e}; a client does not know its host, plugin messages off")),
     }
 }

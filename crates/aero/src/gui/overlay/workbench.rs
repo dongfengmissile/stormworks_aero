@@ -231,7 +231,7 @@ impl Overlay {
     }
 
     pub(super) fn tab_voxels(&mut self, ui: &Ui, m: &Arc<Model>) {
-        let stiff = crate::game::flight::wing_flex_stiffness();
+        let stiff = self.des.flex_stiffness();
         let flex_states = m.flex_static_states(self.flex_load_g as f64, stiff);
         let lbs = m.workbench_live_bodies();
         let active_wings: Vec<usize> = (0..m.panels.len()).filter(|&i| m.flex_specs[i].active).collect();
@@ -685,7 +685,7 @@ impl Overlay {
         let before = self.des.clone();
         let d = &mut self.des;
         (d.wings.clear(), d.splits.clear(), d.roles.clear(), d.foils.clear());
-        (d.default_foil, d.default_fin, d.flex_prebend, self.target, self.selected, self.sel_pos) = (0, None, 0.0, 0, false, None);
+        (d.default_foil, d.default_fin, d.flex_stiffness, self.target, self.selected, self.sel_pos) = (0, None, None, 0, false, None);
         if self.des != before {
             self.push_undo(before);
             self.designations_changed();
@@ -767,10 +767,8 @@ impl Overlay {
         self.view_dirty = false;
         let hover_comp = self.hover_face.and_then(|f| self.faces.get(f)).map(|f| f.comp);
         let color = |face: usize| self.face_color(&m, face, hover_comp);
-        let stiff = crate::game::flight::wing_flex_stiffness();
-        let has_deform = self.flex_load_g.abs() > 1e-4
-            || m.flex_specs.iter().any(|s| s.active && s.prebend_h.abs() > 1e-5);
-        let img = if has_deform {
+        let img = if self.flex_load_g.abs() > 1e-4 {
+            let stiff = self.des.flex_stiffness();
             let states = m.flex_static_states(self.flex_load_g as f64, stiff);
             let lbs = m.workbench_live_bodies();
             let deformed = deform_preview_faces(&m, &self.faces, &states, &lbs);

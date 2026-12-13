@@ -15,23 +15,14 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use crate::rotor::bladebend::{self, Mesh, Sub, Vert};
 use crate::logging::log_line;
-use crate::memory::{bytes_match, read_u32_at, read_usize_at, readable, PTR_MIN};
+use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
 use crate::offsets::{OFF_DEF_CLASS, OFF_DEF_MESH1, OFF_DEF_PROP_FLAGS};
 use crate::state::MODULE_BASE;
 
 /// `definition_finalize_variant(def, fs, evq, ?, u8, embedded table*)`, on the thread that
 /// loads the world's definitions.
-pub(crate) const RVA_FINALIZE: usize = 0x37f9b0;
-pub(crate) const FINALIZE_PROLOGUE: [u8; 26] =
-    [0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xB1, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00];
 pub(crate) type Finalize = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
 pub(crate) static ORIGINAL_FINALIZE: OnceLock<Finalize> = OnceLock::new();
-/// `mesh_obj_ctor(obj)`.
-const RVA_MESH_CTOR: usize = 0x32ced0;
-const MESH_CTOR_PROLOGUE: [u8; 20] = [0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0xF1, 0xC6, 0x01, 0x00];
-/// `mesh_load_from_memory(obj, &{data, len}, evq)`: copies the file, queues the GPU upload.
-const RVA_MESH_LOAD: usize = 0x32d080;
-const MESH_LOAD_PROLOGUE: [u8; 24] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x81, 0xEC, 0x80, 0x00];
 
 /// Mesh object: loaded flag, u16 index copy and count, vertex copy (28 B each) and count, the
 /// queue it was loaded on, its GPU holder, and per shader a ring of submeshes.
@@ -85,6 +76,7 @@ pub(crate) unsafe extern "system" fn finalize_detour(def: usize, fs: usize, evq:
     let _ = std::panic::catch_unwind(|| crate::rotor::blur::forget_def(def));
     let _ = std::panic::catch_unwind(|| build(def, evq));
     let _ = std::panic::catch_unwind(|| crate::rotor::hubdraw::strip_base(def, evq));
+    let _ = std::panic::catch_unwind(|| crate::rotor::hubdraw::replace_default_meshes(def, evq));
     r
 }
 
@@ -131,10 +123,10 @@ pub(crate) unsafe fn read_mesh(obj: usize) -> Option<Mesh> {
     (!subs.is_empty()).then_some(Mesh { verts, indices, subs })
 }
 
-/// The game's mesh loader is the one this plugin knows (its prologues match).
+/// The game's mesh loader is resolved.
 pub(crate) unsafe fn loader_ok() -> bool {
-    let base = MODULE_BASE.load(Ordering::Relaxed);
-    bytes_match(base + RVA_MESH_CTOR, &MESH_CTOR_PROLOGUE) && bytes_match(base + RVA_MESH_LOAD, &MESH_LOAD_PROLOGUE)
+    let a = stormworks_core::addrs::get();
+    a.mesh_ctor.is_some() && a.mesh_load.is_some()
 }
 
 /// A `.mesh` file loaded into a new block laid out like a definition up to its mesh_1 object, on
@@ -142,8 +134,10 @@ pub(crate) unsafe fn loader_ok() -> bool {
 /// Never freed: the game's draw items point into it.
 pub(crate) unsafe fn load_block(file: &[u8], evq: usize) -> usize {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    let ctor: unsafe extern "system" fn(usize) = std::mem::transmute(base + RVA_MESH_CTOR);
-    let load: unsafe extern "system" fn(usize, *const Blob, usize) = std::mem::transmute(base + RVA_MESH_LOAD);
+    let a = stormworks_core::addrs::get();
+    let (Some(r_ctor), Some(r_load)) = (a.mesh_ctor, a.mesh_load) else { return 0 };
+    let ctor: unsafe extern "system" fn(usize) = std::mem::transmute(base + r_ctor);
+    let load: unsafe extern "system" fn(usize, *const Blob, usize) = std::mem::transmute(base + r_load);
     let block = Box::leak(vec![0u128; (OFF_DEF_MESH1 + MESH_OBJ_LEN).div_ceil(16)].into_boxed_slice()).as_mut_ptr() as usize;
     ctor(block + OFF_DEF_MESH1);
     load(block + OFF_DEF_MESH1, &Blob { data: file.as_ptr(), len: file.len() as u32 }, evq);
@@ -154,7 +148,8 @@ pub(crate) unsafe fn load_block(file: &[u8], evq: usize) -> usize {
 /// is released on `evq`, which must be the one it was loaded with), on `evq`'s producer thread.
 pub(crate) unsafe fn reload(obj: usize, file: &[u8], evq: usize) {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    let load: unsafe extern "system" fn(usize, *const Blob, usize) = std::mem::transmute(base + RVA_MESH_LOAD);
+    let Some(r_load) = stormworks_core::addrs::get().mesh_load else { return };
+    let load: unsafe extern "system" fn(usize, *const Blob, usize) = std::mem::transmute(base + r_load);
     load(obj, &Blob { data: file.as_ptr(), len: file.len() as u32 }, evq);
 }
 

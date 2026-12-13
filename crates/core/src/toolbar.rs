@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::logging::log_line;
-use crate::memory::{bytes_match, read_u32_at, read_usize_at, readable, PTR_MIN};
+use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
 use crate::state::MODULE_BASE;
 
 /// Inert tool mode: past the game's tools (0..=10), so every per-mode switch takes its default
@@ -23,17 +23,9 @@ pub const OFF_INTERFACE: usize = 0x8A8;
 pub const OFF_TOP_TOOLBAR: usize = 0x60;
 /// `c_ui_element_background` of the interface: the dark screen behind its dialogs.
 pub const OFF_IFACE_BACKGROUND: usize = 0x98;
-pub const RVA_TOOLBAR_VTABLE: usize = 0xc213b8;
 pub const TOOLBAR_SHELF: usize = 0x130;
 pub const TOOLBAR_GROUP: usize = 0x88;
 pub const BTN_SELECTED: usize = 0x128;
-
-pub const RVA_TOOLBAR_INIT: usize = 0x67e520;
-pub const RVA_EDITOR_EVENT: usize = 0x85ef90;
-pub const RVA_EDITOR_MOUSE_BUTTON: usize = 0x8579d0;
-pub const TOOLBAR_INIT_PROLOGUE: [u8; 32] = [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0x08, 0xfe, 0xff, 0xff, 0x48, 0x81, 0xec, 0xc0, 0x02, 0x00, 0x00,];
-pub const EDITOR_EVENT_PROLOGUE: [u8; 32] = [0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0x78, 0xfc, 0xff, 0xff, 0x48, 0x81, 0xec, 0x48, 0x04, 0x00, 0x00, 0x0f, 0x29, 0x70,];
-pub const EDITOR_MOUSE_BUTTON_PROLOGUE: [u8; 32] = [0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x58, 0xF4, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x68, 0x0C, 0x00, 0x00, 0x0F, 0x29, 0x70];
 
 #[repr(C)]
 pub struct GStr {
@@ -65,103 +57,41 @@ pub struct Fns {
     pub dialog_ctor: unsafe extern "system" fn(usize, *mut GStr, *mut GStr, u8, u8, i32, i32) -> usize,
 }
 
-/// Game functions, each gated on the prologue recorded for this build.
+/// Game functions, resolved dynamically at startup.
 pub fn fns() -> Option<&'static Fns> {
     static F: OnceLock<Option<Fns>> = OnceLock::new();
     F.get_or_init(|| unsafe {
         let base = MODULE_BASE.load(Ordering::SeqCst);
-        let at = |rva: usize, pro: &[u8]| -> Option<usize> {
-            let a = base + rva;
-            if bytes_match(a, pro) {
-                Some(a)
-            } else {
-                log_line(&format!("toolbar: prologue mismatch at {a:#x}; no toolbar buttons"));
-                None
+        let a = crate::addrs::get();
+        let at = |name: &str, rva: Option<usize>| -> Option<usize> {
+            match rva {
+                Some(r) => Some(base + r),
+                None => {
+                    log_line(&format!("toolbar: {name} not resolved; no toolbar buttons"));
+                    None
+                }
             }
         };
         Some(Fns {
-            op_new: std::mem::transmute::<usize, _>(at(0x9b_ab58, &[0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0xeb, 0x0f])?),
-            gstr_reserve: std::mem::transmute::<usize, _>(at(
-                0x18_4cc0,
-                &[0x48, 0x89, 0x5c, 0x24, 0x18, 0x56, 0x48, 0x83, 0xec, 0x20, 0xbb, 0x20, 0x00, 0x00, 0x00],
-            )?),
-            make_toggle: std::mem::transmute::<usize, _>(at(
-                0x2c_3810,
-                &[0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57, 0x48, 0x81, 0xec, 0x90],
-            )?),
-            add_child: std::mem::transmute::<usize, _>(at(
-                0x95_b140,
-                &[
-                    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xf1,
-                    0x49,
-                ],
-            )?),
-            separator: std::mem::transmute::<usize, _>(at(
-                0x2b_0b70,
-                &[0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x40, 0x0f, 0x29, 0x74, 0x24, 0x30, 0x0f, 0x28, 0xf2],
-            )?),
-            capsule_tooltip: std::mem::transmute::<usize, _>(at(
-                0x2a_7d50,
-                &[0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x83, 0xec, 0x18, 0x0f, 0x28, 0xe3, 0x48, 0x8b, 0xd1],
-            )?),
-            set_tooltip_holder: std::mem::transmute::<usize, _>(at(
-                0x2a_a460,
-                &[0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xd9, 0x49, 0x8b, 0xf0],
-            )?),
-            basic_tooltip: std::mem::transmute::<usize, _>(at(
-                0x67_4110,
-                &[0x4c, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x53, 0x55, 0x56, 0x57, 0x41, 0x56],
-            )?),
-            set_tooltip_content: std::mem::transmute::<usize, _>(at(
-                0x2a_8640,
-                &[0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0xfa, 0x48, 0x8b, 0xf1],
-            )?),
-            set_tool_mode: std::mem::transmute::<usize, _>(at(
-                0x86_3f90,
-                &[0x48, 0x89, 0x5c, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0x6c, 0x24, 0xd9],
-            )?),
-            slide_shelf_ctor: std::mem::transmute::<usize, _>(at(
-                0x2b_0de0,
-                &[0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x83, 0xec, 0x18, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x05],
-            )?),
-            slide_shelf_init_bg: std::mem::transmute::<usize, _>(at(
-                0x2b_0ee0,
-                &[0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0xf2, 0x48, 0x8b, 0xf9, 0xb9, 0x60, 0x00, 0x00, 0x00, 0xe8],
-            )?),
-            rounded_rect_ctor: std::mem::transmute::<usize, _>(at(
-                0x2a_5670,
-                &[0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x18, 0x49, 0x89, 0x4b, 0x08, 0x55, 0x56, 0x57, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0xf9, 0xc7],
-            )?),
-            rounded_rect_set_size: std::mem::transmute::<usize, _>(at(
-                0x2a_5d50,
-                &[0x48, 0x83, 0xec, 0x28, 0xf3, 0x0f, 0x10, 0x61, 0x10, 0x4c, 0x8b, 0xd2, 0x0f, 0x2e, 0xe2, 0x4c, 0x8b, 0xc9, 0x7a, 0x0e],
-            )?),
-            make_action: std::mem::transmute::<usize, _>(at(
-                0x2c_3520,
-                &[0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00, 0x0f, 0x29, 0x74, 0x24, 0x70],
-            )?),
-            icon_find: std::mem::transmute::<usize, _>(at(
-                0x23_d1e0,
-                &[
-                    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10, 0x57, 0x41, 0x54,
-                    0x41,
-                ],
-            )?),
-            icon_add_region: std::mem::transmute::<usize, _>(at(
-                0x23_d070,
-                &[
-                    0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x20, 0x45, 0x8b,
-                    0xf1,
-                ],
-            )?),
-            dialog_ctor: std::mem::transmute::<usize, _>(at(
-                0x2b_aee0,
-                &[0x48, 0x89, 0x5c, 0x24, 0x18, 0x48, 0x89, 0x4c, 0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x20, 0x41, 0x0f, 0xb6, 0xe9],
-            )?),
-            group_select: std::mem::transmute::<usize, _>(at(
-                0x2a_d0d0,
-                &[0x48, 0x89, 0x5c, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0x6c, 0x24, 0x30, 0x4d, 0x8b, 0xf0, 0x8b, 0x69, 0x10],
-            )?),
+            op_new: std::mem::transmute::<usize, _>(at("op_new", a.op_new)?),
+            gstr_reserve: std::mem::transmute::<usize, _>(at("gstr_reserve", a.gstr_reserve)?),
+            make_toggle: std::mem::transmute::<usize, _>(at("make_toggle", a.make_toggle)?),
+            add_child: std::mem::transmute::<usize, _>(at("add_child", a.add_child)?),
+            separator: std::mem::transmute::<usize, _>(at("separator", a.separator)?),
+            capsule_tooltip: std::mem::transmute::<usize, _>(at("capsule_tooltip", a.capsule_tooltip)?),
+            set_tooltip_holder: std::mem::transmute::<usize, _>(at("set_tooltip_holder", a.set_tooltip_holder)?),
+            basic_tooltip: std::mem::transmute::<usize, _>(at("basic_tooltip", a.basic_tooltip)?),
+            set_tooltip_content: std::mem::transmute::<usize, _>(at("set_tooltip_content", a.set_tooltip_content)?),
+            set_tool_mode: std::mem::transmute::<usize, _>(at("set_tool_mode", a.set_tool_mode)?),
+            slide_shelf_ctor: std::mem::transmute::<usize, _>(at("slide_shelf_ctor", a.slide_shelf_ctor)?),
+            slide_shelf_init_bg: std::mem::transmute::<usize, _>(at("slide_shelf_init_bg", a.slide_shelf_init_bg)?),
+            rounded_rect_ctor: std::mem::transmute::<usize, _>(at("rounded_rect_ctor", a.rounded_rect_ctor)?),
+            rounded_rect_set_size: std::mem::transmute::<usize, _>(at("rounded_rect_set_size", a.rounded_rect_set_size)?),
+            make_action: std::mem::transmute::<usize, _>(at("make_action", a.make_action)?),
+            icon_find: std::mem::transmute::<usize, _>(at("icon_find", a.icon_find)?),
+            icon_add_region: std::mem::transmute::<usize, _>(at("icon_add_region", a.icon_add_region)?),
+            dialog_ctor: std::mem::transmute::<usize, _>(at("dialog_ctor", a.dialog_ctor)?),
+            group_select: std::mem::transmute::<usize, _>(at("group_select", a.group_select)?),
         })
     })
     .as_ref()
@@ -612,8 +542,9 @@ pub fn take_out() {
                 }
                 let _done = MarkDone;
                 unsafe {
-                    let vt = MODULE_BASE.load(Ordering::Relaxed) + RVA_TOOLBAR_VTABLE;
-                    if toolbar >= PTR_MIN && readable(toolbar, 0x138) && read_usize_at(toolbar) == vt {
+                    let vt = crate::addrs::get().toolbar_vtable.map(|r| MODULE_BASE.load(Ordering::Relaxed) + r);
+                    if let Some(vt) = vt.filter(|&vt| toolbar >= PTR_MIN && readable(toolbar, 0x138) && read_usize_at(toolbar) == vt) {
+                        let _ = vt;
                         take_out_now(0, Some(toolbar));
                     } else {
                         ADDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -689,7 +620,7 @@ pub unsafe fn on_tick(editor: usize) {
             return None;
         }
         let toolbar = read_usize_at(iface + OFF_TOP_TOOLBAR);
-        let vt = MODULE_BASE.load(Ordering::Relaxed) + RVA_TOOLBAR_VTABLE;
+        let vt = MODULE_BASE.load(Ordering::Relaxed) + crate::addrs::get().toolbar_vtable?;
         (toolbar >= PTR_MIN && readable(toolbar, 0x138) && read_usize_at(toolbar) == vt).then_some((toolbar, iface))
     })();
     if crate::unload::STOP.load(Ordering::SeqCst) {
@@ -717,22 +648,28 @@ pub unsafe fn on_tick(editor: usize) {
 /// nothing, or a mode nobody leaves, is worse than none). Call under `crate::hook::Exclusive`.
 pub unsafe fn install(plugin: Plugin) -> Result<(), String> {
     let base = MODULE_BASE.load(Ordering::SeqCst);
-    let targets: [(&str, usize, &[u8], *mut std::ffi::c_void); 3] = [
-        ("toolbar init", RVA_TOOLBAR_INIT, &TOOLBAR_INIT_PROLOGUE, toolbar_init_detour as *mut std::ffi::c_void),
-        ("editor event", RVA_EDITOR_EVENT, &EDITOR_EVENT_PROLOGUE, editor_event_detour as *mut std::ffi::c_void),
-        ("editor mouse button", RVA_EDITOR_MOUSE_BUTTON, &EDITOR_MOUSE_BUTTON_PROLOGUE, mouse_button_detour as *mut std::ffi::c_void),
+    let a = crate::addrs::get();
+    let targets: [(&str, Option<usize>, *mut std::ffi::c_void); 3] = [
+        ("toolbar init", a.toolbar_init, toolbar_init_detour as *mut std::ffi::c_void),
+        ("editor event", a.editor_event, editor_event_detour as *mut std::ffi::c_void),
+        ("editor mouse button", a.editor_mouse_button, mouse_button_detour as *mut std::ffi::c_void),
     ];
-    for (name, rva, pro, _) in &targets {
-        if !crate::hook::verify(base + rva, pro) {
-            return Err(format!("{name} prologue mismatch at {:#x}; no toolbar buttons", base + rva));
+    let mut rvas = [0usize; 3];
+    for (i, &(name, rva, _)) in targets.iter().enumerate() {
+        let Some(rva) = rva else {
+            return Err(format!("{name}: address not resolved; no toolbar buttons"));
+        };
+        if !crate::hook::verify(base + rva, &[]) {
+            return Err(format!("{name}: invalid address {:#x}; no toolbar buttons", base + rva));
         }
+        rvas[i] = rva;
     }
     let mut origs = [std::ptr::null_mut(); 3];
-    for (i, (name, rva, _, detour)) in targets.iter().enumerate() {
-        match minhook::MinHook::create_hook((base + rva) as *mut std::ffi::c_void, *detour) {
+    for (i, (name, _, detour)) in targets.iter().enumerate() {
+        match minhook::MinHook::create_hook((base + rvas[i]) as *mut std::ffi::c_void, *detour) {
             Ok(o) => origs[i] = o,
             Err(e) => {
-                for (_, prev_rva, _, _) in &targets[..i] {
+                for &prev_rva in &rvas[..i] {
                     let _ = minhook::MinHook::remove_hook((base + prev_rva) as *mut std::ffi::c_void);
                 }
                 return Err(format!("create {name} hook: {e:?}; no toolbar buttons"));
@@ -742,8 +679,8 @@ pub unsafe fn install(plugin: Plugin) -> Result<(), String> {
     let _ = ORIGINAL_INIT.set(std::mem::transmute::<*mut std::ffi::c_void, ToolbarInit>(origs[0]));
     let _ = ORIGINAL_EVENT.set(std::mem::transmute::<*mut std::ffi::c_void, EditorEvent>(origs[1]));
     let _ = ORIGINAL_MOUSE.set(std::mem::transmute::<*mut std::ffi::c_void, MouseButton>(origs[2]));
-    for (name, rva, _, _) in &targets {
-        if let Err(e) = minhook::MinHook::enable_hook((base + rva) as *mut std::ffi::c_void) {
+    for (i, (name, _, _)) in targets.iter().enumerate() {
+        if let Err(e) = minhook::MinHook::enable_hook((base + rvas[i]) as *mut std::ffi::c_void) {
             log_line(&format!("enable {name} hook: {e:?}"));
         }
     }
@@ -760,9 +697,6 @@ pub unsafe fn install(plugin: Plugin) -> Result<(), String> {
 
 /// A part panel builder (`prop panel`, `joint panel`): (component, ctx, panel).
 pub type PartPanel = unsafe extern "system" fn(usize, usize, usize);
-const RVA_ADD_SLIDER_ROW: usize = 0x9192b0;
-const ADD_SLIDER_ROW_PROLOGUE: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x70, 0x4D, 0x8B, 0xF1];
 const OFF_SELECTED_COMP: usize = 0x1588;
 /// `(panel, ctx, label, fmt, min, max, step, float* target, scale)`, floats as raw bits.
 type AddSliderRow = unsafe extern "system" fn(usize, usize, *mut GStr, *mut GStr, u32, u32, u32, *mut f32, u32);
@@ -785,10 +719,7 @@ impl SliderRow {
     /// Adds the row to `panel` for `comp`, showing `value` (`min..max` in `step`s, shown as `fmt`).
     pub unsafe fn add(&self, comp: usize, ctx: usize, panel: usize, label: &str, fmt: &str, value: f32, range: (f32, f32, f32)) {
         let base = MODULE_BASE.load(Ordering::Relaxed);
-        let Some(f) = fns() else { return };
-        if !bytes_match(base + RVA_ADD_SLIDER_ROW, &ADD_SLIDER_ROW_PROLOGUE) {
-            return;
-        }
+        let (Some(f), Some(rva_add)) = (fns(), crate::addrs::get().add_slider_row) else { return };
         self.cell.store(value.to_bits(), Ordering::SeqCst);
         self.seen.store(value.to_bits(), Ordering::SeqCst);
         self.comp.store(comp, Ordering::SeqCst);
@@ -802,7 +733,7 @@ impl SliderRow {
         }
         let mut label = GStr { data: data as *mut u8, len, cap };
         let mut fmt = gstr(f, fmt);
-        let add: AddSliderRow = std::mem::transmute(base + RVA_ADD_SLIDER_ROW);
+        let add: AddSliderRow = std::mem::transmute(base + rva_add);
         let (lo, hi, step) = range;
         add(panel, ctx, &mut label, &mut fmt, lo.to_bits(), hi.to_bits(), step.to_bits(), self.cell.as_ptr() as *mut f32, 1.0f32.to_bits());
         PANEL_ROWS_ADDED.store(true, Ordering::SeqCst);
@@ -822,13 +753,6 @@ impl SliderRow {
 
 
 // Dropdown rows (knowledge/editor-ui.md "Dropdown row"): the vanilla Blade Count row's calls.
-const RVA_ADD_DROPDOWN_ROW: usize = 0x9671d0;
-const ADD_DROPDOWN_ROW_PROLOGUE: [u8; 18] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40];
-const RVA_DROPDOWN_ADD_OPTION: usize = 0x90a8b0;
-const DROPDOWN_ADD_OPTION_PROLOGUE: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC];
-const RVA_DROPDOWN_SELECT: usize = 0x916820;
-const DROPDOWN_SELECT_PROLOGUE: [u8; 16] = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x8B, 0x59, 0x70, 0x45, 0x33, 0xDB, 0x8B, 0xEA, 0x4C, 0x8B];
 /// `(panel, ctx, label (copied, ours), u32* target) -> dropdown`.
 type AddDropdownRow = unsafe extern "system" fn(usize, usize, *mut GStr, *mut u32) -> usize;
 /// `(dropdown, ctx, value, text (the callee frees it))`.
@@ -853,12 +777,11 @@ impl DropdownRow {
     /// Adds the row to `panel` for `comp` with `options` (value, text), showing `value`.
     pub unsafe fn add(&self, comp: usize, ctx: usize, panel: usize, label: &str, options: &[(u32, &str)], value: u32) {
         let base = MODULE_BASE.load(Ordering::Relaxed);
-        let Some(f) = fns() else { return };
-        if options.is_empty()
-            || !bytes_match(base + RVA_ADD_DROPDOWN_ROW, &ADD_DROPDOWN_ROW_PROLOGUE)
-            || !bytes_match(base + RVA_DROPDOWN_ADD_OPTION, &DROPDOWN_ADD_OPTION_PROLOGUE)
-            || !bytes_match(base + RVA_DROPDOWN_SELECT, &DROPDOWN_SELECT_PROLOGUE)
-        {
+        let a = crate::addrs::get();
+        let (Some(f), Some(rva_add), Some(rva_opt), Some(rva_sel)) = (fns(), a.add_dropdown_row, a.dropdown_add_option, a.dropdown_select) else {
+            return;
+        };
+        if options.is_empty() {
             return;
         }
         self.cell.store(value, Ordering::SeqCst);
@@ -872,18 +795,18 @@ impl DropdownRow {
             return;
         }
         let mut label = GStr { data: data as *mut u8, len, cap };
-        let add: AddDropdownRow = std::mem::transmute(base + RVA_ADD_DROPDOWN_ROW);
+        let add: AddDropdownRow = std::mem::transmute(base + rva_add);
         let dd = add(panel, ctx, &mut label, self.cell.as_ptr());
         // The row's per-frame update reads the chosen option's value: it needs at least one.
         if dd < PTR_MIN {
             return;
         }
-        let option: DropdownAddOption = std::mem::transmute(base + RVA_DROPDOWN_ADD_OPTION);
+        let option: DropdownAddOption = std::mem::transmute(base + rva_opt);
         for &(v, text) in options {
             let mut t = gstr(f, text);
             option(dd, ctx, v, &mut t);
         }
-        let select: DropdownSelect = std::mem::transmute(base + RVA_DROPDOWN_SELECT);
+        let select: DropdownSelect = std::mem::transmute(base + rva_sel);
         select(dd, value);
         PANEL_ROWS_ADDED.store(true, Ordering::SeqCst);
     }
@@ -903,11 +826,6 @@ impl DropdownRow {
 // Rebuilding the part panel (knowledge/editor-ui.md "Component configuration panel"): what the
 // editor does when it picks a part, without changing the selection.
 const OFF_EDITOR_PANEL: usize = 0x8F0;
-const RVA_PANEL_RESET: usize = 0x92b0c0;
-const PANEL_RESET_PROLOGUE: [u8; 28] =
-    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x33, 0xFF, 0x48, 0x89, 0x39, 0x48, 0x8B, 0x49, 0x30, 0x48, 0x8B, 0x01, 0xFF, 0x50, 0x08];
-const RVA_PANEL_SHOW: usize = 0x92bd90;
-const PANEL_SHOW_PROLOGUE: [u8; 8] = [0x48, 0x8B, 0x41, 0x20, 0x84, 0xD2, 0x74, 0x24];
 /// Slot 67 (`+0x218`): the part's panel builder `(comp, ctx, panel)`.
 const OFF_VFN_BUILD_PANEL: usize = 0x218;
 
@@ -916,9 +834,10 @@ const OFF_VFN_BUILD_PANEL: usize = 0x218;
 /// from the editor tick (not while the rows update), and only for `comp` still selected.
 pub unsafe fn rebuild_panel(editor: usize, comp: usize) -> bool {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    if !bytes_match(base + RVA_PANEL_RESET, &PANEL_RESET_PROLOGUE) || !bytes_match(base + RVA_PANEL_SHOW, &PANEL_SHOW_PROLOGUE) {
+    let a = crate::addrs::get();
+    let (Some(rva_reset), Some(rva_show)) = (a.panel_reset, a.panel_show) else {
         return false;
-    }
+    };
     if comp < PTR_MIN || !readable(editor + OFF_SELECTED_COMP, 8) || read_usize_at(editor + OFF_SELECTED_COMP) != comp || !readable(comp, 8) {
         return false;
     }
@@ -927,8 +846,8 @@ pub unsafe fn rebuild_panel(editor: usize, comp: usize) -> bool {
         return false;
     }
     let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_UI_CTX);
-    let reset: unsafe extern "system" fn(usize, usize) = std::mem::transmute(base + RVA_PANEL_RESET);
-    let show: unsafe extern "system" fn(usize, u8) = std::mem::transmute(base + RVA_PANEL_SHOW);
+    let reset: unsafe extern "system" fn(usize, usize) = std::mem::transmute(base + rva_reset);
+    let show: unsafe extern "system" fn(usize, u8) = std::mem::transmute(base + rva_show);
     let build: unsafe extern "system" fn(usize, usize, usize) = std::mem::transmute(read_usize_at(vt + OFF_VFN_BUILD_PANEL));
     reset(panel, ctx);
     *(panel as *mut usize) = comp;
@@ -941,15 +860,16 @@ pub unsafe fn rebuild_panel(editor: usize, comp: usize) -> bool {
 /// before unload.
 unsafe fn clear_part_panel(editor: usize) {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    if !bytes_match(base + RVA_PANEL_RESET, &PANEL_RESET_PROLOGUE) || !bytes_match(base + RVA_PANEL_SHOW, &PANEL_SHOW_PROLOGUE) {
+    let a = crate::addrs::get();
+    let (Some(rva_reset), Some(rva_show)) = (a.panel_reset, a.panel_show) else {
         return;
-    }
+    };
     let (panel, ctx) = (editor + OFF_EDITOR_PANEL, editor + OFF_UI_CTX);
     if !readable(panel, 0x38) || !readable(ctx, 8) {
         return;
     }
-    let reset: unsafe extern "system" fn(usize, usize) = std::mem::transmute(base + RVA_PANEL_RESET);
-    let show: unsafe extern "system" fn(usize, u8) = std::mem::transmute(base + RVA_PANEL_SHOW);
+    let reset: unsafe extern "system" fn(usize, usize) = std::mem::transmute(base + rva_reset);
+    let show: unsafe extern "system" fn(usize, u8) = std::mem::transmute(base + rva_show);
     reset(panel, ctx);
     show(panel, 0);
 }

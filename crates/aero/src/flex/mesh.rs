@@ -6,30 +6,20 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
-use super::{dot3, frame_alpha, mul_mat4, tls_flex_snap, FlexWing, FLEX_ACTIVE, FLEX_IBO_BITS, FLEX_STATIC_ACTIVE, FLEX_VISUAL, FLEX_WORLD_GEN};
+use super::{dot3, frame_alpha, mul_mat4, tls_flex_snap, FlexWing, FLEX_ACTIVE, FLEX_IBO_BITS, FLEX_VISUAL, FLEX_WORLD_GEN};
 use crate::logging::log_line;
 use crate::memory::{read_u32_at, PTR_MIN};
 use crate::paint::{gl, Gl, MESH_IBO, MESH_ICOUNT, MESH_STRIDE, MESH_VBO, MESH_VCOUNT};
 
 /// `depth_chunk_draw_item(bindset, mesh, first, count, mat_world)`: shadow-map depth pass for
-/// 232-byte items (Stormworks 1.15.28 / `ef7b6b1e688d` [high]).
-const RVA_DEPTH_DRAW: usize = 0x0098_9290;
-const DEPTH_DRAW_PROLOGUE: [u8; 16] = [
-    0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
-];
-
+/// 232-byte items.
 type DepthDraw = unsafe extern "system" fn(usize, usize, u32, u32, *const f32);
 static ORIGINAL_DEPTH: OnceLock<DepthDraw> = OnceLock::new();
 
 pub(super) unsafe fn install(base: usize) {
-    let at = base + RVA_DEPTH_DRAW;
-    if crate::hook::verify(at, &DEPTH_DRAW_PROLOGUE) {
-        match crate::hook::install("depth shadow flex", at, &[], depth_draw_detour as *mut std::ffi::c_void, &ORIGINAL_DEPTH) {
-            Ok(()) => log_line(&format!("depth shadow flex hook installed ({at:#x})")),
-            Err(e) => log_line(&e),
-        }
-    } else {
-        log_line(&format!("depth_chunk_draw_item prologue mismatch at {at:#x}; shadow pass unbent"));
+    match crate::hook::install_rva("depth shadow flex", base, stormworks_core::addrs::get().depth_chunk_draw_item, depth_draw_detour as *mut std::ffi::c_void, &ORIGINAL_DEPTH) {
+        Ok(at) => log_line(&format!("depth shadow flex hook installed ({at:#x})")),
+        Err(e) => log_line(&format!("{e}; shadow pass unbent")),
     }
 }
 
@@ -98,7 +88,6 @@ struct ShadowMesh {
     icount: u32,
     geom_key: u64,
     axes_sig: u64,
-    last_dynamic: bool,
     last_pose: Vec<(f32, f32)>,
     shadow_vbos: [u32; SHADOW_RING],
     ring_idx: usize,
@@ -176,9 +165,8 @@ pub(super) unsafe fn before_chunk_draw(
 ) -> (usize, u32, u32, *const f32, *const f32, *const f32, bool) {
     let (mut mesh_arg, mut first_arg, mut count_arg, mut m_arg, mut mp_arg, mut mn_arg) = (mesh, first, count, m, mp, mn);
     let flex_slot = usize::from(in_editor);
-    let flex_vis_dyn = flex_slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
-    let flex_vis_any = flex_vis_dyn || FLEX_STATIC_ACTIVE.load(Ordering::Relaxed);
-    let flex_enabled = !stormworks_core::unload::STOP.load(Ordering::Relaxed) && flex_vis_any && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed);
+    let flex_vis = flex_slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
+    let flex_enabled = !stormworks_core::unload::STOP.load(Ordering::Relaxed) && flex_vis && FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed);
     if !flex_enabled {
         if TLS_FLEX_HAS_CACHE.with(|c| c.get()) {
             let _ = std::panic::catch_unwind(|| clear_flex_cache());
@@ -190,7 +178,7 @@ pub(super) unsafe fn before_chunk_draw(
         if ibo != 0 && FLEX_IBO_BITS[flex_slot][(ibo as usize >> 6) & 63].load(Ordering::Relaxed) & (1u64 << (ibo & 63)) != 0 {
             if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| {
                 sync_flex_world();
-                prepare_flex(flex_slot, mesh, ibo, first, count, flex_vis_dyn)
+                prepare_flex(flex_slot, mesh, ibo, first, count)
             }) {
                 if let Some(sh) = shadow {
                     std::ptr::copy_nonoverlapping(mesh as *const u32, mesh_copy.as_mut_ptr(), 28);
@@ -223,7 +211,27 @@ pub(super) unsafe fn before_chunk_draw(
     (mesh_arg, first_arg, count_arg, m_arg, mp_arg, mn_arg, true)
 }
 
-/// Shadow-map depth pass (`RVA_DEPTH_DRAW`): applies the exact same shadow VBO/IBO and sub-grid
+/// Remap an original-IBO `(first, count)` index run into the subdivided `shadow_ibo` when
+/// greedy-meshed wing quads were split in `SHADOW_CACHE`.
+pub(super) unsafe fn remap_run(orig_mesh: usize, orig_vbo: u32, first: u32, count: u32) -> Option<(u32, u32)> {
+    SHADOW_CACHE.with(|sc| {
+        let sc = sc.borrow();
+        let sm = sc.get(&(orig_mesh, orig_vbo))?;
+        if sm.shadow_ibo == 0 || sm.tri_start.is_empty() {
+            return Some((first, count));
+        }
+        let t0 = (first / 3) as usize;
+        let t1 = ((first + count) / 3) as usize;
+        if t0 < t1 && t1 < sm.tri_start.len() {
+            let nf = sm.tri_start[t0];
+            Some((nf, sm.tri_start[t1] - nf))
+        } else {
+            None
+        }
+    })
+}
+
+/// Shadow-map depth pass (`depth_chunk_draw_item`): applies the exact same shadow VBO/IBO and sub-grid
 /// `ride` matrix as `before_chunk_draw` so flexed wings never self-shadow against an unbent shadow map.
 unsafe extern "system" fn depth_draw_detour(a1: usize, mesh: usize, first: u32, count: u32, m: *const f32) {
     let Some(&orig) = ORIGINAL_DEPTH.get() else { return };
@@ -235,8 +243,7 @@ unsafe extern "system" fn depth_draw_detour(a1: usize, mesh: usize, first: u32, 
     if !FLEX_ACTIVE[flex_slot].load(Ordering::Relaxed) {
         return orig(a1, mesh, first, count, m);
     }
-    let flex_vis_dyn = flex_slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
-    if !flex_vis_dyn && !FLEX_STATIC_ACTIVE.load(Ordering::Relaxed) {
+    if flex_slot == 0 && !FLEX_VISUAL.load(Ordering::Relaxed) {
         return orig(a1, mesh, first, count, m);
     }
     let ibo = read_u32_at(mesh + MESH_IBO);
@@ -248,7 +255,7 @@ unsafe extern "system" fn depth_draw_detour(a1: usize, mesh: usize, first: u32, 
     let (mut mesh_arg, mut first_arg, mut count_arg, mut m_arg) = (mesh, first, count, m);
     if let Ok(Some((shadow, ride))) = std::panic::catch_unwind(|| {
         sync_flex_world();
-        prepare_flex(flex_slot, mesh, ibo, first, count, flex_vis_dyn)
+        prepare_flex(flex_slot, mesh, ibo, first, count)
     }) {
         if let Some(sh) = shadow {
             std::ptr::copy_nonoverlapping(mesh as *const u32, mesh_copy.as_mut_ptr(), 28);
@@ -668,11 +675,10 @@ unsafe fn rebuild_shadow(gl: &Gl, sm: &mut ShadowMesh, wings: &[FlexWing], geom_
     }
     sm.geom_key = geom_key;
     sm.axes_sig = wing_axes_sig(wings);
-    sm.last_dynamic = true;
     sm.last_pose = vec![(0.0, 0.0); wings.len()];
 }
 
-unsafe fn prepare_flex(slot: usize, mesh: usize, ibo: u32, first: u32, count: u32, dynamic: bool) -> Option<(Option<ShadowDraw>, Option<[f32; 16]>)> {
+unsafe fn prepare_flex(slot: usize, mesh: usize, ibo: u32, first: u32, count: u32) -> Option<(Option<ShadowDraw>, Option<[f32; 16]>)> {
     let orig_vbo = read_u32_at(mesh + MESH_VBO);
     if orig_vbo == 0 {
         return None;
@@ -680,15 +686,11 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, ibo: u32, first: u32, count: u3
     let snap = tls_flex_snap(slot)?;
     let &body = snap.ibo_to_body.get(&ibo)?;
     let fb = snap.by_body.get(&body)?;
-    let alpha = frame_alpha(slot, dynamic, &snap);
+    let alpha = frame_alpha(slot, &snap);
 
-    let interp_ride = if dynamic {
-        match (fb.prev_ride, fb.ride) {
-            (Some(pr), Some(cr)) => Some(std::array::from_fn(|k| pr[k] + (cr[k] - pr[k]) * alpha)),
-            (_, r) => r,
-        }
-    } else {
-        fb.static_ride
+    let interp_ride = match (fb.prev_ride, fb.ride) {
+        (Some(pr), Some(cr)) => Some(std::array::from_fn(|k| pr[k] + (cr[k] - pr[k]) * alpha)),
+        (_, r) => r,
     };
     let n_wings = fb.wings.len();
     if n_wings == 0 {
@@ -698,21 +700,13 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, ibo: u32, first: u32, count: u3
     let mut pose_vec;
     let poses: &[(f32, f32)] = if n_wings <= pose_buf.len() {
         for (i, w) in fb.wings.iter().enumerate() {
-            pose_buf[i] = if dynamic {
-                (w.prev_tip_h + (w.tip_h - w.prev_tip_h) * alpha, w.prev_tip_alpha + (w.tip_alpha - w.prev_tip_alpha) * alpha)
-            } else {
-                (w.static_h, 0.0)
-            };
+            pose_buf[i] = (w.prev_tip_h + (w.tip_h - w.prev_tip_h) * alpha, w.prev_tip_alpha + (w.tip_alpha - w.prev_tip_alpha) * alpha);
         }
         &pose_buf[..n_wings]
     } else {
         pose_vec = Vec::with_capacity(n_wings);
         for w in fb.wings.iter() {
-            pose_vec.push(if dynamic {
-                (w.prev_tip_h + (w.tip_h - w.prev_tip_h) * alpha, w.prev_tip_alpha + (w.tip_alpha - w.prev_tip_alpha) * alpha)
-            } else {
-                (w.static_h, 0.0)
-            });
+            pose_vec.push((w.prev_tip_h + (w.tip_h - w.prev_tip_h) * alpha, w.prev_tip_alpha + (w.tip_alpha - w.prev_tip_alpha) * alpha));
         }
         &pose_vec
     };
@@ -755,7 +749,6 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, ibo: u32, first: u32, count: u3
                 icount,
                 geom_key: 0,
                 axes_sig: 0,
-                last_dynamic: true,
                 last_pose: Vec::new(),
                 shadow_vbos: [0; SHADOW_RING],
                 ring_idx: 0,
@@ -788,7 +781,6 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, ibo: u32, first: u32, count: u3
             sm.axes_sig = axes_sig;
         }
         let pose_changed = axes_changed
-            || sm.last_dynamic != dynamic
             || sm.last_pose.len() != poses.len()
             || sm
                 .last_pose
@@ -806,7 +798,6 @@ unsafe fn prepare_flex(slot: usize, mesh: usize, ibo: u32, first: u32, count: u3
             (gl.bind_buffer)(GL_COPY_WRITE_BUFFER, dst_vbo);
             (gl.buffer_sub_data)(GL_COPY_WRITE_BUFFER, start as isize, len as isize, sm.work_verts[start..].as_ptr().cast());
             (gl.bind_buffer)(GL_COPY_WRITE_BUFFER, 0);
-            sm.last_dynamic = dynamic;
             sm.last_pose.clear();
             sm.last_pose.extend_from_slice(poses);
             #[cfg(feature = "logging")]
@@ -883,7 +874,6 @@ mod tests {
             prev_tip_alpha: 0.05,
             tip_h: 0.2,
             tip_alpha: 0.05,
-            static_h: 0.0,
         };
         let mut verts = Vec::new();
         verts.extend_from_slice(&make_vert([0.125, 0.125, -0.125], [0.0, 1.0, 0.0]));
@@ -939,7 +929,6 @@ mod tests {
             prev_tip_alpha: 0.05,
             tip_h: 0.2,
             tip_alpha: 0.05,
-            static_h: 0.0,
         };
         assert_eq!(find_component_wing([5, -1, 0], [1.25, -0.25, 0.0], &[wing.clone()]), Some(0));
         assert_eq!(find_component_wing([0, -1, 0], [0.0, -0.25, 0.0], &[wing.clone()]), None);

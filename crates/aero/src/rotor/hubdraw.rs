@@ -170,6 +170,72 @@ struct Key {
 
 /// Heads by key (None: this one cannot be built), parts by base definition.
 static HEADS: LazyLock<Mutex<HashMap<Key, Option<Arc<Head>>>>> = LazyLock::new(Default::default);
+/// Aircraft Propellers the workbench drew lately, as drawn, and when: what the paint tool can hit
+/// (`paintpick`).
+type Paintable = HashMap<usize, (Drawing, f64, Instant)>;
+static PAINTABLE: LazyLock<Mutex<Paintable>> = LazyLock::new(Default::default);
+
+fn paintable(c: usize) -> Option<(Drawing, f64)> {
+    let m = PAINTABLE.lock().unwrap_or_else(|p| p.into_inner());
+    m.get(&c).filter(|e| e.2.elapsed().as_millis() < 1000).map(|e| (e.0.clone(), e.1))
+}
+
+/// The Aircraft Propellers drawn in the workbench in the last second.
+pub(crate) fn paint_candidates() -> Vec<usize> {
+    PAINTABLE.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|e| e.1 .2.elapsed().as_millis() < 1000).map(|e| *e.0).collect()
+}
+
+/// The nearest hit of a ray (editor world, `dir` unit) on a drawn Aircraft Propeller's pieces,
+/// posed as drawn: its distance and the paint marker under it. `mesh0`: the part's mesh_0 matrix
+/// (its mirror, then the part); None: the drawn one. None: not a propeller drawn lately.
+pub(crate) fn paint_pick(c: usize, mesh0: Option<[f64; 16]>, o: V3, dir: V3) -> Option<Option<(f64, shape::Rgba)>> {
+    use crate::rotor::hubmodel::propeller::{PAINT_1, PAINT_2};
+    let (d, az) = paintable(c)?;
+    let drawn = mirrored(&d.pa, d.s);
+    if let Some(m) = mesh0 {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        let off = (12..15).map(|k| (m[k] - drawn[k]).abs()).fold(0.0, f64::max);
+        if off > 0.01 && !ONCE.swap(true, Ordering::Relaxed) {
+            log_line(&format!("paint pick: the editor's mesh_0 matrix is {off:.3} m from the drawn one; spinner clicks outside the part's block may miss"));
+        }
+    }
+    let m = mesh0.unwrap_or(drawn);
+    let kit = &d.head.kit;
+    let (pose, _) = hubmodel::pose(kit, &Input { azimuth: az, ..d.inp });
+    // A layered spiral (`spiralshader`): the paint is the band's, per pixel.
+    let layered = kit.meshes.iter().any(|(n, m)| *n == "prop_spinner_accent" && !m.pos.is_empty());
+    let mut best: Option<(f64, shape::Rgba)> = None;
+    for a in &pose {
+        let Piece::Mesh(i) = a.piece else { continue };
+        let (name, mesh) = &kit.meshes[i];
+        if *name == "prop_spinner_accent" || a.blade.is_some_and(|b| b < 32 && d.active & (1 << b) == 0) {
+            continue;
+        }
+        let w = world(&(d.lean * a.xf), &m);
+        let at = |p: [f32; 3]| -> V3 { std::array::from_fn(|j| (0..3).map(|k| p[k] as f64 * w[4 * k + j]).sum::<f64>() + w[12 + j]) };
+        let (lo, hi) = mesh.bounds();
+        for (k, t) in mesh.pos.as_chunks::<3>().0.iter().enumerate() {
+            let Some((dist, u, v)) = ray_triangle(o, dir, [at(t[0]), at(t[1]), at(t[2])]) else { continue };
+            if best.is_some_and(|b| b.0 <= dist) {
+                continue;
+            }
+            let col = if layered && *name == "prop_spinner" {
+                let p: V3 = std::array::from_fn(|j| (1.0 - u - v) * t[0][j] as f64 + u * t[1][j] as f64 + v * t[2][j] as f64);
+                let turn = p[2].atan2(p[0]) / std::f64::consts::TAU;
+                if crate::rotor::spiralshader::in_band(turn, (p[1] - lo[1]) / (hi[1] - lo[1]).max(1e-9)) {
+                    PAINT_2
+                } else {
+                    PAINT_1
+                }
+            } else {
+                mesh.col[3 * k]
+            };
+            best = Some((dist, col));
+        }
+    }
+    Some(best)
+}
+
 /// Mesh holders of the heads' blades and the pieces riding them, by base definition: the blur
 /// sorts pushed items by them after every part has drawn (`blur::push232_detour`).
 static BLADE_HOLDERS: LazyLock<Mutex<HashMap<usize, Vec<usize>>>> = LazyLock::new(Default::default);
@@ -178,18 +244,17 @@ static STRIPPED: LazyLock<Mutex<HashMap<usize, Arc<Stripped>>>> = LazyLock::new(
 static PARTS: LazyLock<Mutex<HashMap<usize, Option<Arc<Part>>>>> = LazyLock::new(Default::default);
 
 /// Cap on distinct head variants built per world (`evq`), preventing unbounded GPU/C++ mesh leaks.
-const MAX_HEADS_PER_WORLD: usize = 64;
+const MAX_HEADS_PER_WORLD: usize = 256;
 /// Debounce for slider-driven workbench head rebuilds (ms) so dragging a slider builds one head.
 const WORKBENCH_DEBOUNCE_MS: u64 = 250;
 
 static WORLD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// World reload / scene swap: drop lazily-built per-world heads, parts, and thread-local state.
-/// (`STRIPPED` is managed per `def` in `strip_base`, which runs before the first scene tick.)
+/// World reload / scene swap: drop lazily-built per-world heads and thread-local state.
+/// (`STRIPPED` and `PARTS` are managed per `def` in `strip_base`, which runs before the first scene tick.)
 pub(crate) fn on_world_reset() {
     WORLD_GEN.fetch_add(1, Ordering::Relaxed);
     heads().clear();
-    PARTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
@@ -202,6 +267,7 @@ fn sync_tls_world() {
             WHY.with(|m| m.borrow_mut().clear());
             AZIMUTHS.with(|m| m.borrow_mut().clear());
             PENDING.with(|m| m.borrow_mut().clear());
+            LAST_HEAD.with(|m| m.borrow_mut().clear());
         }
     });
 }
@@ -257,6 +323,98 @@ pub(crate) unsafe fn strip_base(def: usize, evq: usize) {
     STRIPPED.lock().unwrap_or_else(|p| p.into_inner()).insert(def, Arc::new(Stripped { base, name, rest }));
 }
 
+/// Replace `def + OFF_DEF_MESH0` (hub) and `def + OFF_DEF_MESH1` (blade) at definition load time
+/// so the placement ghost, editor thumbnails, and pre-world previews show the modelled head.
+pub(crate) unsafe fn replace_default_meshes(def: usize, evq: usize) {
+    if !readable(def, OFF_DEF_MESH1 + 0xA0)
+        || read_usize_at(def + 0x40) != 0
+        || read_u32_at(def + OFF_DEF_CLASS) != 2
+        || evq < PTR_MIN
+        || !loader_ok()
+    {
+        return;
+    }
+    let m0 = def + OFF_DEF_MESH0;
+    let m1 = def + OFF_DEF_MESH1;
+    if *(m0 as *const u8) != 1
+        || read_usize_at(m0 + OBJ_EVQ) != evq
+        || *(m1 as *const u8) != 1
+        || read_usize_at(m1 + OBJ_EVQ) != evq
+    {
+        return;
+    }
+    let name = crate::game::editor::def_name(def).unwrap_or_default();
+    let prop = crate::marks::aircraft_propeller(&name);
+    let flags = read_u32_at(def + OFF_DEF_PROP_FLAGS);
+    if flags & 6 != 0 && !prop {
+        return;
+    }
+    let Some(info) = crate::rotor::blur::prop_info_sync(def) else { return };
+    if info.heavy || (info.airscrew && !prop) {
+        return;
+    }
+    // Cache the original game meshes in `PARTS` before reloading `mesh_0`/`mesh_1` in place.
+    let Some(part) = part_of(def, &info) else { return };
+    let blades = 3usize;
+    let look = if prop {
+        Look::Propeller(crate::marks::PropStyle::default().look())
+    } else {
+        Look::of(None, blades as u32)
+    };
+    let fit = if prop {
+        part.prop_fit(blades, 0.5, 1.0)
+    } else {
+        part.fit(blades, 0.5, 1.0, 0.0, part.stripped.is_some(), false)
+    };
+    let Some(fit) = fit else { return };
+    let kit = hubmodel::build(look, fit.clone());
+    let Some(mut blade) = hubmodel::blade::build(&kit, &part.blade) else { return };
+    let Some(sub0) = part.blade.subs.first().cloned() else { return };
+    let (placed, _) = hubmodel::pose(&kit, &Input::default());
+
+    let mut merged = shape::Mesh::default();
+    for p in &placed {
+        let Piece::Mesh(i) = p.piece else { continue };
+        let m = &kit.meshes[i].1;
+        for j in 0..m.pos.len() {
+            let pos = p.xf.p(m.pos[j].map(|x| x as f64)).map(|x| x as f32);
+            let nrm = unit_or(p.xf.d(m.nrm[j].map(|x| x as f64)), Y).map(|x| x as f32);
+            merged.pos.push(pos);
+            merged.nrm.push(nrm);
+            merged.col.push(m.col[j]);
+        }
+    }
+    let Some(mut hub_mesh) = to_mesh(&merged, &sub0) else { return };
+    game_winding(&mut hub_mesh);
+    let Some(hub_file) = bladebend::write(&hub_mesh) else { return };
+
+    let posed_y = placed
+        .iter()
+        .find(|p| matches!(p.piece, Piece::Blade(_)))
+        .map(|p| p.xf.t[1])
+        .unwrap_or(fit.height);
+    let dy = (posed_y - fit.height) as f32;
+    if dy.abs() > 1e-6 {
+        for v in &mut blade.verts {
+            v.pos[1] += dy;
+        }
+        for s in &mut blade.subs {
+            s.aabb[1] += dy;
+            s.aabb[4] += dy;
+        }
+    }
+    game_winding(&mut blade);
+    let Some(blade_file) = bladebend::write(&blade) else { return };
+
+    crate::rotor::bentblades::reload(m0, &hub_file, evq);
+    crate::rotor::bentblades::reload(m1, &blade_file, evq);
+    log_line(&format!(
+        "rotor head: replaced default meshes for {name} (hub {} tris, blade {} tris)",
+        hub_mesh.indices.len() / 3,
+        blade.indices.len() / 3
+    ));
+}
+
 /// The part's room from its loaded definition's meshes (`hubmodel::part`).
 unsafe fn part_of(base: usize, info: &crate::rotor::blur::PropInfo) -> Option<Arc<Part>> {
     let mut parts = PARTS.lock().unwrap_or_else(|p| p.into_inner());
@@ -296,7 +454,8 @@ fn to_mesh(m: &shape::Mesh, sub0: &Sub) -> Option<Mesh> {
 
 /// Build and load a head (on the draw thread).
 unsafe fn build(key: Key, part: &Part, length: f64, width: f64, tilt: f64, evq: usize) -> Option<Arc<Head>> {
-    let fit = part.fit(key.blades as usize, length, width, tilt.to_radians(), part.stripped.is_some(), key.port)?;
+    let prop = matches!(key.look, Look::Propeller(_));
+    let fit = if prop { hubmodel::Fit { port: key.port.then_some(crate::rotor::propport::PORT_Y), ..part.prop_fit(key.blades as usize, length, width)? } } else { part.fit(key.blades as usize, length, width, tilt.to_radians(), part.stripped.is_some(), key.port)? };
     let kit = hubmodel::build(key.look, fit);
     let mut blade = hubmodel::blade::build(&kit, &part.blade)?;
     game_winding(&mut blade);
@@ -325,8 +484,10 @@ unsafe fn build(key: Key, part: &Part, length: f64, width: f64, tilt: f64, evq: 
     }
     let span = bladebend::span_of(&blade)?;
     let mut levels = Vec::new();
-    let mut deg = LEVEL_LO;
-    while deg <= LEVEL_HI + 1e-9 {
+    // Propeller blades are rigid: the unbent one only.
+    let (lo, hi) = if prop { (0.0, 0.0) } else { (LEVEL_LO, LEVEL_HI) };
+    let mut deg = lo;
+    while deg <= hi + 1e-9 {
         let lift = bladebend::lift_for(span, deg.to_radians());
         let m = if deg == 0.0 { blade.clone() } else { bladebend::bend(&blade, span, lift) };
         levels.push((if deg == 0.0 { 0.0 } else { bladebend::tip_angle(span, lift) }, Obj::load(&m, evq)?));
@@ -363,6 +524,8 @@ struct Drawing {
     /// without the hub's turn: posed at the azimuth the part's own draw last showed.
     comp: usize,
     still: bool,
+    /// An Aircraft Propeller's thrust line offset, kit frame (`bladepose::thrust_turn`).
+    lean: Xf,
 }
 
 thread_local! {
@@ -379,6 +542,8 @@ thread_local! {
     static TLS_WORLD_GEN: Cell<u64> = const { Cell::new(0) };
     /// Workbench slider debounce: (pending key, when it was last changed) per component.
     static PENDING: RefCell<HashMap<usize, (Key, Instant)>> = RefCell::new(HashMap::new());
+    /// Last ready head drawn per component, kept on screen while a new variant debounces or uploads.
+    static LAST_HEAD: RefCell<HashMap<usize, Arc<Head>>> = RefCell::new(HashMap::new());
 }
 
 struct ClearDrawing;
@@ -529,13 +694,15 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
     if base < PTR_MIN || !readable(variant + OFF_DEF_PROP_FLAGS, 4) || !readable(base + OFF_DEF_MESH1, 0xA0) {
         return Err(Quiet);
     }
-    // A rotor (`PropDef::rotor`) with rotor blades, not folded, not a heavy rotor's dome.
-    if read_u32_at(variant + OFF_DEF_PROP_FLAGS) & 6 != 0 {
+    // A rotor (`PropDef::rotor`) with rotor blades, not folded, not a heavy rotor's dome; or the
+    // Aircraft Propeller (only that part: other propellers keep the game's look).
+    let prop = crate::game::editor::def_name(variant).is_some_and(|n| crate::marks::aircraft_propeller(&n));
+    if read_u32_at(variant + OFF_DEF_PROP_FLAGS) & 6 != 0 && !prop {
         return Err(Quiet);
     }
     let marks = crate::marks::get(c);
     let info = crate::rotor::blur::prop_info(variant).ok_or(Quiet)?;
-    if info.heavy || info.airscrew {
+    if info.heavy || (info.airscrew && !prop) {
         return Err(Quiet);
     }
     if !loader_ok() {
@@ -566,25 +733,40 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
         return Err(Log("does not spin about its own y"));
     }
     let n = read_u32_at(c + OFF_PROP_BLADES).clamp(1, 8);
-    let look = Look::of(marks.as_ref().and_then(|m| m.hub), n);
+    let style = marks.as_ref().and_then(|m| m.prop).unwrap_or_default();
+    let look = if prop { Look::Propeller(style.look()) } else { Look::of(marks.as_ref().and_then(|m| m.hub), n) };
     let f = |o: usize| f32::from_bits(read_u32_at(c + o)) as f64;
-    let (length, width, tilt) = (f(OFF_PROP_LENGTH), marks.as_ref().and_then(|m| m.blade_width).map_or(1.0, |w| w as f64), marks.as_ref().and_then(|m| m.mast_tilt).map_or(0.0, |t| t as f64));
+    let (length, width) = (f(OFF_PROP_LENGTH), marks.as_ref().and_then(|m| m.blade_width).map_or(1.0, |w| w as f64));
+    let tilt = if prop { 0.0 } else { marks.as_ref().and_then(|m| m.mast_tilt).map_or(0.0, |t| t as f64) };
     if !length.is_finite() {
         return Err(Log("blade length unreadable"));
     }
     let q = |x: f64| (x * 100.0).round() as i32;
-    let port = crate::rotor::coaxport::keeps_top(marks.as_ref().and_then(|m| m.hub));
+    // A drive shaft up to the top connection: the coaxial lower head's, a pass-through propeller's.
+    let port = if prop { style.pass() && crate::rotor::propport::hooks::live() } else { crate::rotor::coaxport::keeps_top(marks.as_ref().and_then(|m| m.hub)) };
     let key = Key { def: base, look, blades: n, length: q(length), width: q(width), tilt: q(tilt), port };
     let evq = read_usize_at(base + OFF_DEF_MESH1 + OBJ_EVQ);
+    let last_ready = || -> Option<Arc<Head>> {
+        LAST_HEAD.with(|m| {
+            m.borrow()
+                .get(&c)
+                .filter(|h| h.base == base && h.evq == evq && h.ready())
+                .cloned()
+        })
+    };
     let found = heads().get(&key).cloned();
     let head = match found {
-        Some(Some(h)) if h.evq == evq => h,
+        Some(Some(h)) if h.evq == evq => {
+            if h.ready() {
+                h
+            } else {
+                last_ready().ok_or(Log("waiting for its head's meshes to reach the GPU"))?
+            }
+        }
         Some(None) => return Err(Log("its head could not be built")),
         _ => {
-            // In the workbench, debounce new head keys so dragging a slider does not leak 35-40
-            // C++/GPU meshes per intermediate notch.
-            if crate::game::editor::editor_active() {
-                let settled = PENDING.with(|p| {
+            let settled = !crate::game::editor::editor_active()
+                || PENDING.with(|p| {
                     let mut p = p.borrow_mut();
                     if p.len() > 256 {
                         p.clear();
@@ -597,47 +779,83 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
                         entry.1.elapsed().as_millis() as u64 >= WORKBENCH_DEBOUNCE_MS
                     }
                 });
-                if !settled {
-                    return Err(Quiet);
+            if !settled {
+                last_ready().ok_or(Quiet)?
+            } else {
+                let built_now = heads().values().filter(|h| h.as_ref().is_some_and(|h| h.evq == evq)).count();
+                if built_now >= MAX_HEADS_PER_WORLD {
+                    static CAPPED: AtomicBool = AtomicBool::new(false);
+                    if !CAPPED.swap(true, Ordering::Relaxed) {
+                        log_line(&format!("rotor head: built {MAX_HEADS_PER_WORLD} head variants in this world; new variants drawn as the game's"));
+                    }
+                    last_ready().ok_or(Quiet)?
+                } else {
+                    // Built here, on the thread that pushes the world's resource events.
+                    if evq < PTR_MIN {
+                        return Err(Log("no resource queue"));
+                    }
+                    if BUILDING.with(|b| b.replace(true)) {
+                        return Err(Log("another head is being built"));
+                    }
+                    let _building = Building;
+                    // A new world: the last one's meshes went with it.
+                    if matches!(&found, Some(Some(h)) if h.evq != evq) {
+                        BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
+                        PARTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
+                    }
+                    let part = part_of(base, &info);
+                    let head = part.and_then(|p| build(key, &p, length, width, tilt, evq));
+                    if head.is_none() {
+                        log_line(&format!("rotor head: def {base:#x} {look:?} {n} blades: not built, drawn as the game's"));
+                    }
+                    heads().insert(key, head.clone());
+                    let h = head.ok_or(Log("its head could not be built"))?;
+                    if h.ready() {
+                        h
+                    } else {
+                        last_ready().ok_or(Log("waiting for its head's meshes to reach the GPU"))?
+                    }
                 }
             }
-            // Cap distinct built heads per world so VRAM/C++ mesh_obj allocations stay bounded.
-            let built_now = heads().values().filter(|h| h.as_ref().is_some_and(|h| h.evq == evq)).count();
-            if built_now >= MAX_HEADS_PER_WORLD {
-                static CAPPED: AtomicBool = AtomicBool::new(false);
-                if !CAPPED.swap(true, Ordering::Relaxed) {
-                    log_line(&format!("rotor head: built {MAX_HEADS_PER_WORLD} head variants in this world; new variants drawn as the game's"));
-                }
-                return Err(Quiet);
-            }
-            // Built here, on the thread that pushes the world's resource events.
-            if evq < PTR_MIN {
-                return Err(Log("no resource queue"));
-            }
-            if BUILDING.with(|b| b.replace(true)) {
-                return Err(Log("another head is being built"));
-            }
-            let _building = Building;
-            // A new world: the last one's meshes went with it.
-            if matches!(&found, Some(Some(h)) if h.evq != evq) {
-                BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
-                PARTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
-            }
-            let part = part_of(base, &info);
-            let head = part.and_then(|p| build(key, &p, length, width, tilt, evq));
-            if head.is_none() {
-                log_line(&format!("rotor head: def {base:#x} {look:?} {n} blades: not built, drawn as the game's"));
-            }
-            heads().insert(key, head.clone());
-            head.ok_or(Log("its head could not be built"))?
         }
     };
-    if !head.ready() {
-        return Err(Log("waiting for its head's meshes to reach the GPU"));
-    }
+    LAST_HEAD.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 4096 {
+            m.clear();
+        }
+        m.insert(c, head.clone());
+    });
     let read = |p: usize| (p as *const [f64; 16]).read_unaligned();
     let (pa, pb) = (read(ma), read(mb));
-    Ok(Drawing { variant, inp: inputs(c, &head.kit, &pa, tilt, s), head, s, pa, pb, active: read_u32_at(c + OFF_PROP_ACTIVE), comp: c, still: false })
+    let inp = if prop { prop_inputs(c) } else { inputs(c, &head.kit, &pa, tilt, s) };
+    let lean = if prop { thrust_lean(c, style, s, head.kit.fit.pivot) } else { Xf::ID };
+    Ok(Drawing { variant, inp, head, s, pa, pb, active: read_u32_at(c + OFF_PROP_ACTIVE), comp: c, still: false, lean })
+}
+
+/// A propeller's inputs: the plugin's blade angle (`model::drawn_pitch`), nothing else.
+unsafe fn prop_inputs(c: usize) -> Input {
+    let f = |o: usize| f32::from_bits(read_u32_at(c + o)) as f64;
+    let raw = read_u32_at(c + OFF_PROP_PITCH) as i32 as f64 + f(OFF_PROP_COLLECTIVE);
+    let raw = if raw.is_finite() { raw } else { 0.0 };
+    let back = crate::game::flight::prop_shaft_speed(c) < 0.0;
+    Input { collective: crate::rotor::blur::pitch_sign_now() * crate::physics::model::drawn_pitch(raw, true, back), ..Input::default() }
+}
+
+/// The Aircraft Propeller's thrust line offset as the flight model flies it (`model`, the same
+/// `thrust_turn` about the hub mesh's base `pivot`), in the kit's frame: the part's, mirrored by
+/// `s`, whose axes are the grid's through the part's rotation (`comp+0x30`, without the mirror).
+unsafe fn thrust_lean(c: usize, style: crate::marks::PropStyle, s: [f64; 3], pivot: f64) -> Xf {
+    if (style.side, style.down) == (0, 0) || !readable(c + OFF_COMP_ROT, 36) {
+        return Xf::ID;
+    }
+    let r: [f64; 9] = std::array::from_fn(|i| read_u32_at(c + OFF_COMP_ROT + 4 * i) as i32 as f64);
+    use crate::math::v3;
+    let up = v3(s[0] * r[1], s[1] * r[4], s[2] * r[7]).norm();
+    let right = v3(s[0] * r[0], s[1] * r[3], s[2] * r[6]).norm();
+    let e = crate::rotor::bladepose::thrust_turn(up, right, style.side as f64 / 10.0, style.down as f64 / 10.0).map(|v| [v.x, v.y, v.z]);
+    let p = [0.0, pivot, 0.0];
+    Xf::tr(p) * Xf::basis(e[0], e[1], e[2], [0.0; 3]) * Xf::tr(mul(p, -1.0))
 }
 
 /// The kit's inputs for a part (all but the azimuth): the plugin's blade angle and the cyclic
@@ -730,16 +948,33 @@ pub(crate) unsafe fn draw_hub(variant: usize, q: usize, ma: usize, mb: usize, a5
         az
     });
     let head = &d.head;
+    if matches!(head.kit.look, Look::Propeller(_)) && crate::game::editor::editor_active() {
+        let mut p = PAINTABLE.lock().unwrap_or_else(|p| p.into_inner());
+        if p.len() > 4096 {
+            p.retain(|_, e| e.2.elapsed().as_millis() < 1000);
+        }
+        p.insert(d.comp, (d.clone(), az_a, Instant::now()));
+    }
     let (pa, _) = hubmodel::pose(&head.kit, &Input { azimuth: az_a, ..d.inp });
     let (pb, _) = hubmodel::pose(&head.kit, &Input { azimuth: az_b, ..d.inp });
+    // The spinner's paint layers say so in their paint colour 3 (`spiralshader`), through a blur
+    // tag too.
+    let own_c3 = if a7 >= PTR_MIN && readable(a7, 4) { read_u32_at(a7) } else { 0 };
+    let spin_c3 = crate::rotor::blur::with_colour3(own_c3, crate::rotor::spiralshader::SENTINEL);
     let mut r = 0;
     for (a, b) in pa.iter().zip(&pb) {
         if a.blade.is_some_and(|i| i < 32 && d.active & (1 << i) == 0) {
             continue;
         }
+        let mut c3 = a7;
         let (obj, turn) = match a.piece {
             Piece::Mesh(i) => match &head.pieces[i] {
-                Some(o) => (o, 0.0),
+                Some(o) => {
+                    if head.kit.meshes[i].0.starts_with("prop_spinner") {
+                        c3 = &spin_c3 as *const u32 as usize;
+                    }
+                    (o, 0.0)
+                }
                 None => continue,
             },
             Piece::Blade(_) => {
@@ -749,8 +984,8 @@ pub(crate) unsafe fn draw_hub(variant: usize, q: usize, ma: usize, mb: usize, a5
         };
         // The rest of a blade's bend: turned at the hub, tip up (the blade spans its mesh −x).
         let rest = Xf::rot(Z, -turn);
-        let (wa, wb) = (placed(&(a.xf * rest), &d.pa, s), placed(&(b.xf * rest), &d.pb, s));
-        let Some(x) = with_variant(variant, obj.block, |v| orig(v, q, wa.as_ptr() as usize, wb.as_ptr() as usize, a5, a6, a7, a8, a9)) else {
+        let (wa, wb) = (placed(&(d.lean * a.xf * rest), &d.pa, s), placed(&(d.lean * b.xf * rest), &d.pb, s));
+        let Some(x) = with_variant(variant, obj.block, |v| orig(v, q, wa.as_ptr() as usize, wb.as_ptr() as usize, a5, a6, c3, a8, a9)) else {
             hub_fail("stand-in definition not built");
             return None;
         };

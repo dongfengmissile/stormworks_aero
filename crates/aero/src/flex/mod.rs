@@ -1,6 +1,6 @@
 //! In-game wing flexibility runtime (aero plugin only): lock-free flight/workbench snapshots,
 //! bloom-filtered draw/physics hooks, triple-buffered shadow VBO deformation (`mesh`), dynamic
-//! component mesh transforms (`dynamic`), and wheel raycast / static Bullet collision pre-bend (`physics`).
+//! component mesh transforms (`dynamic`), and wheel raycast alignment (`physics`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -14,15 +14,9 @@ mod dynamic;
 mod mesh;
 mod physics;
 
-pub(crate) use physics::apply_static_prebend_collision;
-
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct AlignedMat4([f64; 16]);
-
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct AlignedVec4([f64; 4]);
 
 /// One flexible wing panel in Stormworks body-local vertex space (metres = voxel * 0.25).
 #[derive(Clone, Debug)]
@@ -47,13 +41,11 @@ pub(crate) struct FlexWing {
     /// outboard wingtip sub-grids so lights/rails/tips stay seamlessly attached to the wingtip).
     pub whole_body: bool,
     /// Live tip bending displacement (m along `e_n`) and tip twist (rad, nose-up: `+e_u -> +e_n`),
-    /// plus previous physics tick values for smooth sub-frame render interpolation, and static 0G
-    /// pre-bend `static_h` (used when dynamic flex is disabled so pre-bent collision/wheels stay matched).
+    /// plus previous physics tick values for smooth sub-frame render interpolation.
     pub prev_tip_h: f32,
     pub prev_tip_alpha: f32,
     pub tip_h: f32,
     pub tip_alpha: f32,
-    pub static_h: f32,
 }
 
 /// Published per-body wing-flex data: optional rigid ride matrix for sub-grids + body's own wings.
@@ -63,8 +55,6 @@ pub(crate) struct FlexBody {
     /// Previous and current column-major 4×4 local delta matrices for smooth sub-frame sub-grid riding.
     pub prev_ride: Option<[f32; 16]>,
     pub ride: Option<[f32; 16]>,
-    /// Static 0G pre-bend ride matrix (used when dynamic flex is disabled).
-    pub static_ride: Option<[f32; 16]>,
     pub wings: Arc<Vec<FlexWing>>,
 }
 
@@ -128,11 +118,9 @@ static FLEX_STATE: [Mutex<FlexSource>; 2] = [
 ];
 static FLEX_SLOT_VER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static FLEX_ACTIVE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-/// True when any flight vehicle in slot 0 has non-zero static pre-bend (`fp:`).
-static FLEX_STATIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Local Display toggle: whether dynamic flight wing bending/flutter visuals are drawn (slot 0).
 static FLEX_VISUAL: AtomicBool = AtomicBool::new(true);
-/// Host-authoritative physics toggle: whether wheel raycasts follow dynamic wing flex (else static pre-bend only).
+/// Host-authoritative physics toggle: whether wheel raycasts follow dynamic wing flex (else unbent).
 static FLEX_WHEEL_DYNAMIC: AtomicBool = AtomicBool::new(true);
 static FLEX_VERSION: AtomicU64 = AtomicU64::new(0);
 static FLEX_WORLD_GEN: AtomicU64 = AtomicU64::new(0);
@@ -155,6 +143,7 @@ thread_local! {
 /// pass, dynamic component meshes, and advanced wheel suspension raycasts).
 pub(crate) unsafe fn install() {
     let _ = crate::paint::CHUNK_TRANSFORM.set(mesh::before_chunk_draw);
+    let _ = crate::paint::CHUNK_REMAP_RUN.set(mesh::remap_run);
     let _ = crate::paint::ON_NEW_FRAME.set(on_new_frame);
     let base = crate::state::MODULE_BASE.load(Ordering::SeqCst);
     mesh::install(base);
@@ -170,10 +159,9 @@ fn on_new_frame() {
     }
 }
 
-/// World reload / scene swap: invalidate cached GPU shadow VBOs, component caches, and pre-bent collision records.
+/// World reload / scene swap: invalidate cached GPU shadow VBOs, component and component caches.
 pub(crate) fn on_world_reset() {
     FLEX_WORLD_GEN.fetch_add(1, Ordering::Relaxed);
-    physics::clear_prebent();
     for slot in 0..2 {
         let mut st = FLEX_STATE[slot].lock().unwrap_or_else(|p| p.into_inner());
         st.body_cache = None;
@@ -221,8 +209,8 @@ fn tls_flex_snap(slot: usize) -> Option<Arc<FlexSnapshot>> {
 }
 
 #[inline]
-fn frame_alpha(slot: usize, dynamic: bool, snap: &FlexSnapshot) -> f32 {
-    if slot == 1 || !dynamic {
+fn frame_alpha(slot: usize, snap: &FlexSnapshot) -> f32 {
+    if slot == 1 {
         return 1.0;
     }
     let fid = RENDER_FRAME_ID.load(Ordering::Relaxed);
@@ -253,12 +241,11 @@ fn flex_publish_sig(body_flex: &HashMap<usize, FlexBody>) -> u64 {
             mix(q(w.tip_alpha));
             mix(q(w.prev_tip_h));
             mix(q(w.prev_tip_alpha));
-            mix(q(w.static_h));
             for c in [w.e_n[0], w.e_n[1], w.e_n[2], w.e_s[0], w.e_s[1], w.e_s[2], w.s_root] {
                 mix((c * 1000.0).round() as i32 as u32 as u64);
             }
         }
-        for r in [fb.ride, fb.prev_ride, fb.static_ride] {
+        for r in [fb.ride, fb.prev_ride] {
             mix(u64::from(r.is_some()));
             if let Some(m) = r {
                 for &v in &m {
@@ -294,7 +281,6 @@ fn publish_slot(slot: usize, body_flex: HashMap<usize, FlexBody>) {
                 for w in &FLEX_PHYS_BITS {
                     w.store(0, Ordering::Relaxed);
                 }
-                FLEX_STATIC_ACTIVE.store(false, Ordering::Relaxed);
             }
             st.snap = None;
             st.body_cache = None;
@@ -325,14 +311,10 @@ fn publish_slot(slot: usize, body_flex: HashMap<usize, FlexBody>) {
     let mut ibo_words = [0u64; 64];
     let mut body_words = [0u64; 64];
     let mut phys_words = [0u64; 64];
-    let mut static_any = false;
 
     for (body, fb) in body_flex {
-        if body < PTR_MIN || (fb.wings.is_empty() && fb.ride.is_none() && fb.static_ride.is_none()) {
+        if body < PTR_MIN || (fb.wings.is_empty() && fb.ride.is_none()) {
             continue;
-        }
-        if slot == 0 && (fb.static_ride.is_some() || fb.wings.iter().any(|w| w.static_h.abs() > 1e-4)) {
-            static_any = true;
         }
         let refresh_this = periodic_refresh
             || cache.get(&body).is_none_or(|(gk, ibos, _)| *gk != fb.geom_key || ibos.is_empty());
@@ -376,7 +358,6 @@ fn publish_slot(slot: usize, body_flex: HashMap<usize, FlexBody>) {
         for (w, v) in FLEX_PHYS_BITS.iter().zip(phys_words) {
             w.store(v, Ordering::Relaxed);
         }
-        FLEX_STATIC_ACTIVE.store(static_any, Ordering::Relaxed);
     }
     let active = !by_body.is_empty();
     let ver = FLEX_VERSION.fetch_add(1, Ordering::Relaxed) + 1;

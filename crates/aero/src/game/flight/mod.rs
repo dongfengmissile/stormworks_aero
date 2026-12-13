@@ -41,8 +41,8 @@ mod render_sync;
 
 pub(crate) use debug::{PropDebug, VehicleDebug, DEBUG, DEBUG_WANTED};
 pub(crate) use env::{Raycast, WaterHeight, WeatherSample, RAYCAST, WATER_HEIGHT, WEATHER_SAMPLE};
-pub(crate) use flex::{wing_flex_stiffness, WING_FLEX, WING_FLEX_AERO, WING_FLEX_STIFFNESS};
-pub(crate) use jets::{fan_scale, jet_sample, note_engine_force, turboshaft_air};
+pub(crate) use flex::{WING_FLEX, WING_FLEX_AERO};
+pub(crate) use jets::{fan_scale, jet_sample, note_engine_force, note_flex_force, turboshaft_air};
 pub(crate) use net::{
     g_force_intensity, net_client, poll_host_link, props_on_by_default, setting, ADDON_VEHICLES, GROUND, G_FORCE, G_FORCE_INTENSITY, JET_RAM, PROPS, S_ADDONS,
     S_FLEX_AERO, S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS,
@@ -58,7 +58,7 @@ use debug::{flight_data, DEBUG_HYSTERESIS, DEBUG_RADIUS};
 use debug::watch_log;
 use env::{ground_factors, weather_at};
 use flex::CraftFlex;
-use jets::{fill_jets, ENGINE_FORCES, JETS};
+use jets::{fill_jets, ENGINE_FORCES, FLEX_LOCAL_FORCES, JETS};
 use net::{
     drain_motion, from_body, on, sent_motion, stream_sample, to_body, NetBody, MOTION_CHANNEL, MOTION_MS, MOTION_REST_MS, MOTION_TO, NET_MOTION_USED, NET_STREAM,
 };
@@ -210,18 +210,30 @@ unsafe fn live_angle(comp: usize, src: LiveSrc) -> Option<f64> {
 
 /// Write the vanilla air constants: zeros while enabled, the saved values when switched off.
 unsafe fn air_constants(st: &mut State, enabled: bool) {
-    let base = MODULE_BASE.load(Ordering::Relaxed) + RVA_GAME_SETTINGS;
+    let Some(rva_settings) = stormworks_core::addrs::get().game_settings else {
+        return;
+    };
+    let base = MODULE_BASE.load(Ordering::Relaxed) + rva_settings;
     if !ptr_ok(base, 0xF0) {
         return;
     }
     let rho0 = ((base + OFF_SETTINGS_AIR_DENSITY) as *const f32).read() as f64;
-    if rho0.is_finite() && rho0 > 0.0 {
+    if rho0.is_finite() && (0.1..10.0).contains(&rho0) {
         crate::physics::model::SEA_LEVEL_RHO.store(rho0.to_bits(), Ordering::Relaxed);
     }
     let at = |i: usize| (base + AIR_CONSTANTS[i]) as *mut f32;
     match (enabled, st.saved) {
         (true, None) => {
             let v: [f32; 6] = std::array::from_fn(|i| at(i).read());
+            let rho_ok = rho0.is_finite() && (0.1..10.0).contains(&rho0);
+            let vals_ok = v.iter().all(|&x| x.is_finite() && (0.0..100.0).contains(&x)) && v.iter().any(|&x| x > 0.0);
+            if !rho_ok || !vals_ok {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    log_line(&format!("flight: game_settings air constants failed sanity check (rho={rho0:.3}, vals={v:?}); skipping patch"));
+                }
+                return;
+            }
             log_line(&format!("flight: vanilla air constants {v:?} replaced"));
             st.saved = Some(v);
         }
@@ -233,7 +245,7 @@ unsafe fn air_constants(st: &mut State, enabled: bool) {
         }
         _ => {}
     }
-    if enabled {
+    if enabled && st.saved.is_some() {
         (0..6).for_each(|i| at(i).write(0.0));
     }
 }
@@ -250,14 +262,16 @@ pub(crate) fn restore_air_constants() {
 /// 0x48D5B0: a downward force, not body mass), kg. Every liquid weighs as water; gas only past
 /// the tank's capacity. shortcut: the game settings' defaults (water density 1000, factors 1,
 /// buoyancy mass 10..20 over 2000..25000 kg); read them from settings if a mod changes them.
-unsafe fn fluid_mass(body: usize, body_mass: f64) -> f64 {
+/// Also each compartment over 10 g: its box centre (body grid metres, as `LiveBody::world_to_grid`) and mass.
+unsafe fn body_fluid_compartments(body: usize, body_mass: f64) -> (f64, Vec<(V3, f64)>) {
     const LIQUIDS: [usize; 7] = [0, 1, 2, 5, 6, 8, 9];
     const GASES: [usize; 6] = [3, 4, 7, 10, 11, 12];
     let Some(items) = crate::game::editor::ring(body + OFF_BODY_COMPARTMENTS, 1 << 16) else {
-        return 0.0;
+        return (0.0, Vec::new());
     };
     let v14 = 10.0 + ((body_mass - 2000.0) / 23000.0).clamp(0.0, 1.0) * 10.0;
     let mut sum = 0.0;
+    let mut at_mass = Vec::new();
     for item in items {
         if !ptr_ok(item, OFF_COMPARTMENT_AMOUNTS + 13 * 4) {
             continue;
@@ -269,10 +283,53 @@ unsafe fn fluid_mass(body: usize, body_mass: f64) -> f64 {
         if m.is_finite() && m > 0.0 {
             sum += m;
         }
+        let box_at = |o: usize| [0, 1, 2].map(|k| read_u32_at(item + o + 4 * k) as i32);
+        let (lo, hi) = (box_at(OFF_COMPARTMENT_MIN), box_at(OFF_COMPARTMENT_MAX));
+        let sane = (0..3).all(|k| lo[k].abs() < 4096 && hi[k].abs() < 4096 && hi[k] >= lo[k]);
+        if sane && m.is_finite() && m > 0.01 {
+            let c = |k: usize| 0.5 * (lo[k] + hi[k]) as f64 * 0.25;
+            at_mass.push((v3(c(0), c(1), c(2)), m));
+        }
     }
-    sum
+    (sum, at_mass)
 }
 
+/// Every loaded vehicle by body pointer: (vehicle id, weight mass with tank fluid, CoM), for
+/// vehicles docked on a flexing wing's hardpoint or connector.
+unsafe fn vehicles_by_body(records: &[usize]) -> HashMap<usize, (u32, f64, V3)> {
+    let mut out = HashMap::new();
+    for &rec in records {
+        if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
+            continue;
+        }
+        let id = read_u32_at(rec + 4);
+        let Some(bodies) = vehicle_bodies(read_usize_at(rec + 8)) else {
+            continue;
+        };
+        let (mut mass, mut moment) = (0.0, V3::ZERO);
+        for &b in &bodies {
+            let obj = if ptr_ok(b + OFF_BODY_PHYS_OBJ, 8) { read_usize_at(b + OFF_BODY_PHYS_OBJ) } else { 0 };
+            if !ptr_ok(obj, OFF_OBJ_RIGID_BODY + 8) {
+                continue;
+            }
+            let (m, rb) = (f32_at(obj + OFF_OBJ_MASS) as f64, read_usize_at(obj + OFF_OBJ_RIGID_BODY));
+            if !(m.is_finite() && m > 0.0) || !ptr_ok(rb + OFF_RB_COM, 24) {
+                continue;
+            }
+            let com = v3_f64(rb + OFF_RB_COM);
+            if com.len().is_finite() {
+                // shortcut: tank fluid at the body's CoM; place it per compartment if docked tanks matter.
+                let m = m + body_fluid_compartments(b, m).0;
+                (mass, moment) = (mass + m, moment + com * m);
+            }
+        }
+        if mass > 0.0 {
+            let com = moment * (1.0 / mass);
+            out.extend(bodies.iter().map(|&b| (b, (id, mass, com))));
+        }
+    }
+    out
+}
 
 /// Live pose and motion of one body; None if it is not a simulated, movable body.
 unsafe fn live_body(body: usize, client: bool) -> Option<(LiveBody, usize, f64)> {
@@ -369,6 +426,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         st.scene = scene;
         JETS.lock().unwrap_or_else(|p| p.into_inner()).clear();
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
         prop_loads().clear();
         rotor_poses().clear();
@@ -384,6 +442,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let Some(records) = ring(scene + OFF_SCENE_VEHICLES, 1 << 16) else {
         FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
         crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
         flex::clear_visual();
@@ -435,6 +494,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let focus = if want_debug { debug_focus() } else { None };
     // The game's forces of the last step (applied after our previous tick, before the step).
     let engine_forces = std::mem::take(&mut *ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()));
+    let flex_local_forces = std::mem::take(&mut *FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()));
+    // Vehicles docked on a wing's hardpoint or connector, by body: (vehicle id, weight mass, CoM).
+    let ext_vehicles = if st.crafts.values().any(|c| !c.flex.wing_connectors.is_empty()) { vehicles_by_body(&records) } else { HashMap::new() };
     let mut debug = Vec::new();
     let mut stalled: HashMap<usize, HashSet<[i32; 3]>> = HashMap::new();
     // Stalled moving meshes (missile fins, vanilla control surfaces): component pointer -> red.
@@ -442,12 +504,11 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     // Live wing-flex descriptors per body pointer (shadow VBO wings + child sub-grid ride matrices).
     let mut flex_visual: HashMap<usize, crate::flex::FlexBody> = HashMap::new();
     let flex_visual_on = WING_FLEX.load(Ordering::Relaxed);
-    let flex_aero_on = on(S_FLEX_AERO);
-    let flex_stiff = wing_flex_stiffness();
+    let flex_aero_on = flex_visual_on && on(S_FLEX_AERO);
     crate::flex::set_visual(flex_visual_on);
     crate::flex::set_wheel_dynamic(flex_aero_on);
     let mut stepped = false;
-    for rec in records {
+    for &rec in &records {
         if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
             continue;
         }
@@ -683,7 +744,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         let lbs: Vec<LiveBody> = live.iter().map(|l| l.map_or(filler, |x| x.0)).collect();
         let total_mass: f64 = live.iter().flatten().map(|l| l.2).sum();
         // Tank fluid adds weight but not inertia: the game applies it as a force.
-        let weight_mass = total_mass + bodies.iter().zip(&live).filter_map(|(&b, l)| l.map(|l| fluid_mass(b, l.2))).sum::<f64>();
+        let fluid: Vec<(f64, Vec<(V3, f64)>)> = bodies.iter().zip(&live).map(|(&b, l)| l.map_or_else(Default::default, |l| body_fluid_compartments(b, l.2))).collect();
+        let weight_mass = total_mass + fluid.iter().map(|f| f.0).sum::<f64>();
         // Safety net against a blow-up: no single force above 60 g of the whole vehicle.
         let fmax = 60.0 * 9.81 * total_mass.max(1.0);
         let rbs: HashSet<usize> = live.iter().flatten().map(|l| l.1).collect();
@@ -704,16 +766,20 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             main,
             &mb,
             craft.dt,
-            craft.prev_vel,
             &craft.stall,
             &mut deflect,
+            &craft.comp_ptrs,
+            &live,
+            &fluid,
+            &flex_local_forces,
+            &ext_vehicles,
+            fmax,
             client,
             step,
             client_delay,
             now_ms,
             flex_visual_on,
             flex_aero_on,
-            flex_stiff,
             &flex_to,
             &flex_streams,
             &mut flex_visual,
@@ -910,6 +976,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             forces.push(crate::physics::model::LiveForce { body: u.body as usize, force: out.force, at: out.at, torque });
             prop_out.push((k, out, s.w, craft.prop_peak[k].0));
         }
+        craft.flex.prev_prop_forces = prop_out.iter().map(|(k, o, _, _)| (model.props[*k].body as usize, o.force, o.at)).collect();
         // Thrust = what accelerates the vehicle besides our air forces and gravity (engines, props;
         // also ground contact while rolling), along the nose.
         if let Some(pc) = craft.prev_com.filter(|_| !client) {

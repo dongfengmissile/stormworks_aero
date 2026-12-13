@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use super::flex::{CAP_FLEX, FLEX_TO, HOST_FLEX_STIFFNESS, NET_FLEX, WING_FLEX_AERO, WING_FLEX_STIFFNESS};
+use super::flex::{CAP_FLEX, FLEX_TO, NET_FLEX, WING_FLEX, WING_FLEX_AERO};
 use super::{f64_at, ENABLED, PROPS_HOOKED, VRS};
 use crate::game::editor::ptr_ok;
 use crate::logging::log_line;
@@ -36,13 +36,9 @@ pub(crate) fn g_force_intensity() -> f32 {
     f32::from_bits(slot.load(Ordering::Relaxed)).clamp(0.25, 3.0)
 }
 
-pub(super) fn host_known() -> bool {
-    HOST_KNOWN.load(Ordering::Relaxed)
-}
-
 /// Flight settings a host sends its clients: flight model, addon vehicles, propellers, vortex ring
 /// state, ground effect, jet tweaks, g-force effects, aeroelastic force feedback (indices below),
-/// plus g-force intensity and wing stiffness multipliers.
+/// plus g-force intensity multiplier.
 const HOST_SETTINGS: usize = 8;
 /// Settings an older host sends; the rest read as off from it.
 const HOST_SETTINGS_V1: usize = 6;
@@ -66,24 +62,27 @@ fn own_setting(i: usize) -> &'static AtomicBool {
 struct HostSettings {
     flags: [bool; HOST_SETTINGS],
     g_force_intensity: f32,
-    wing_flex_stiffness: f32,
 }
 
 /// This game's own flight settings as a host sends them: `0`/`1` per boolean setting, plus
-/// `;g=<f32>;k=<f32>` when G-force intensity or wing stiffness differs from 1.0x (keeping the
-/// default payload purely `0`/`1` for backwards compatibility with older clients).
+/// `;g=<f32>` when G-force intensity differs from 1.0x (keeping the default payload purely
+/// `0`/`1` for backwards compatibility with older clients). Wing stiffness rides on the vehicle.
 fn host_state() -> Vec<u8> {
-    let mut out: Vec<u8> = (0..HOST_SETTINGS).map(|i| if own_setting(i).load(Ordering::Relaxed) { b'1' } else { b'0' }).collect();
+    let mut out: Vec<u8> = (0..HOST_SETTINGS)
+        .map(|i| {
+            let active = own_setting(i).load(Ordering::Relaxed) && (i != S_FLEX_AERO || WING_FLEX.load(Ordering::Relaxed));
+            if active { b'1' } else { b'0' }
+        })
+        .collect();
     let g = f32::from_bits(G_FORCE_INTENSITY.load(Ordering::Relaxed)).clamp(0.25, 3.0);
-    let k = f32::from_bits(WING_FLEX_STIFFNESS.load(Ordering::Relaxed)).clamp(0.1, 10.0);
-    if (g - 1.0).abs() >= 1e-3 || (k - 1.0).abs() >= 1e-3 {
-        out.extend_from_slice(format!(";g={g:.3};k={k:.3}").as_bytes());
+    if (g - 1.0).abs() >= 1e-3 {
+        out.extend_from_slice(format!(";g={g:.3}").as_bytes());
     }
     out
 }
 
 /// The host's settings from its message; a newer host may send more flags or `;key=val` fields,
-/// the known ones come first and unknown keys are ignored.
+/// the known ones come first and unknown keys (an older host's `k`) are ignored.
 fn parse_host_state(s: &[u8]) -> Option<HostSettings> {
     let (bits, rest) = match s.iter().position(|&b| b == b';') {
         Some(i) => (&s[..i], &s[i + 1..]),
@@ -93,19 +92,18 @@ fn parse_host_state(s: &[u8]) -> Option<HostSettings> {
         return None;
     }
     let flags = std::array::from_fn(|i| bits.get(i) == Some(&b'1'));
-    let (mut g_force_intensity, mut wing_flex_stiffness) = (1.0f32, 1.0f32);
+    let mut g_force_intensity = 1.0f32;
     if !rest.is_empty() {
         let text = std::str::from_utf8(rest).ok()?;
         for part in text.split(';') {
             let (k, v) = part.split_once('=')?;
             match k {
                 "g" => g_force_intensity = v.parse::<f32>().ok().filter(|x| x.is_finite())?.clamp(0.25, 3.0),
-                "k" => wing_flex_stiffness = v.parse::<f32>().ok().filter(|x| x.is_finite())?.clamp(0.1, 10.0),
                 _ => {}
             }
         }
     }
-    Some(HostSettings { flags, g_force_intensity, wing_flex_stiffness })
+    Some(HostSettings { flags, g_force_intensity })
 }
 
 /// The flight setting in force: on a multiplayer client the host's (once it sent them; a host
@@ -132,12 +130,10 @@ fn note_host_settings(h: HostSettings) {
     let mut changed = !HOST_KNOWN.swap(true, Ordering::Relaxed);
     changed |= HOST.iter().zip(h.flags).fold(false, |c, (a, v)| c | (a.swap(v, Ordering::Relaxed) != v));
     changed |= HOST_GFORCE_INTENSITY.swap(h.g_force_intensity.to_bits(), Ordering::Relaxed) != h.g_force_intensity.to_bits();
-    changed |= HOST_FLEX_STIFFNESS.swap(h.wing_flex_stiffness.to_bits(), Ordering::Relaxed) != h.wing_flex_stiffness.to_bits();
     if changed {
-        let names = ["flight model", "addon and mission vehicles", "propellers", "vortex ring state", "ground effect", "jet tweaks", "g-force effects", "aeroelastic feedback"];
+        let names = ["flight model", "addon and mission vehicles", "propellers", "vortex ring state", "ground effect", "jet tweaks", "g-force effects", "wing flex affects flight"];
         let mut list: Vec<String> = names.iter().zip(h.flags).map(|(n, v)| format!("{n} {}", if v { "on" } else { "off" })).collect();
         list.push(format!("g-force intensity {:.2}x", h.g_force_intensity));
-        list.push(format!("wing stiffness {:.2}x", h.wing_flex_stiffness));
         log_line(&format!("flight: the host's settings: {}", list.join(", ")));
     }
 }
@@ -389,10 +385,14 @@ pub(super) fn from_body(v: &[f32], rot: &[V3; 3]) -> V3 {
 /// This game is a multiplayer client: the host flies the vehicles, bodies here only follow its poses.
 pub(crate) fn net_client() -> bool {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    if base == 0 || !ptr_ok(base + RVA_NET_IS_MULTIPLAYER, 2) {
+    let a = stormworks_core::addrs::get();
+    let (Some(rva_m), Some(rva_a)) = (a.net_is_multiplayer, a.net_is_authoritative) else {
+        return false;
+    };
+    if base == 0 || !ptr_ok(base + rva_m, 1) || !ptr_ok(base + rva_a, 1) {
         return false;
     }
-    unsafe { *((base + RVA_NET_IS_MULTIPLAYER) as *const u8) != 0 && *((base + RVA_NET_IS_AUTHORITATIVE) as *const u8) == 0 }
+    unsafe { *((base + rva_m) as *const u8) != 0 && *((base + rva_a) as *const u8) == 0 }
 }
 
 #[cfg(test)]
@@ -404,26 +404,24 @@ mod tests {
         // Legacy v1 (6 flags) and v2 (7 flags): missing flags default false, floats default 1.0.
         let v1 = parse_host_state(b"101011").unwrap();
         assert_eq!(v1.flags, [true, false, true, false, true, true, false, false]);
-        assert_eq!((v1.g_force_intensity, v1.wing_flex_stiffness), (1.0, 1.0));
+        assert_eq!(v1.g_force_intensity, 1.0);
 
         let v2 = parse_host_state(b"1110111").unwrap();
         assert_eq!(v2.flags, [true, true, true, false, true, true, true, false]);
-        assert_eq!((v2.g_force_intensity, v2.wing_flex_stiffness), (1.0, 1.0));
+        assert_eq!(v2.g_force_intensity, 1.0);
 
-        // Current 8-flag default payload (no float suffix when both are 1.0).
+        // Current 8-flag default payload (no float suffix at 1.0x).
         let v3_def = parse_host_state(b"11101111").unwrap();
         assert!(v3_def.flags[S_FLEX_AERO]);
-        assert_eq!((v3_def.g_force_intensity, v3_def.wing_flex_stiffness), (1.0, 1.0));
+        assert_eq!(v3_def.g_force_intensity, 1.0);
 
-        // Extended float payload + forward-compatible unknown key + clamping.
+        // Extended float payload + an older host's wing stiffness `k` and a future key, both ignored.
         let ext = parse_host_state(b"11111110;g=1.750;k=0.350;future=99").unwrap();
         assert!(!ext.flags[S_FLEX_AERO]);
         assert!((ext.g_force_intensity - 1.75).abs() < 1e-6);
-        assert!((ext.wing_flex_stiffness - 0.35).abs() < 1e-6);
 
         let clamped = parse_host_state(b"11111111;g=99.0;k=0.01").unwrap();
         assert_eq!(clamped.g_force_intensity, 3.0);
-        assert_eq!(clamped.wing_flex_stiffness, 0.1);
 
         // Malformed inputs are rejected.
         assert!(parse_host_state(b"10101").is_none());

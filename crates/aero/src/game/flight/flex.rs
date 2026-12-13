@@ -1,32 +1,26 @@
 //! In-flight wing flexibility: settings, multiplayer flex stream (`SWAH`), per-craft stepping,
-//! one-shot static pre-bend collision, and publishing live visual flex states to `stormworks_core::flex`.
+//! and publishing live visual flex states to `stormworks_core::flex`.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::{LazyLock, Mutex};
 
 use stormworks_core::hostsync::{flex_frame, parse_flex, FlexSample, Role, Transport};
 
 use super::debug::VehicleDebug;
-use super::net::{host_known, net_client, MOTION_KEEP};
+use super::net::MOTION_KEEP;
 use crate::flex::FlexBody;
 use crate::math::V3;
-use crate::physics::flex::WingFlexState;
-use crate::physics::model::{LiveBody, Model};
+use crate::memory::{read_usize_at, readable, PTR_MIN};
+use crate::offsets::{OFF_COMP_BODY, OFF_CONNECTOR_PARTNER};
+use crate::physics::body::aero_pos;
+use crate::physics::flex::{FlexPanelLoad, WingFlexState};
+use crate::physics::model::{grid_to_aero, LiveBody, Model};
 
-/// Visual wing flexibility and aeroelastic flutter (local Display toggle; never changes physics).
+/// Wing flexibility and flutter (master toggle; turning this off also turns off wing flex physics).
 pub(crate) static WING_FLEX: AtomicBool = AtomicBool::new(true);
 /// Feed wing elastic twist, plunge damping, sweep washout, and flutter back into aerodynamics (host-authoritative).
 pub(crate) static WING_FLEX_AERO: AtomicBool = AtomicBool::new(true);
-/// Global wing stiffness multiplier stored as f32 bits (default 1.0, range 0.1..10.0; host-authoritative).
-pub(crate) static WING_FLEX_STIFFNESS: AtomicU32 = AtomicU32::new(0x3F80_0000);
-/// Multiplayer client: the host's wing stiffness multiplier, as it last sent it.
-pub(super) static HOST_FLEX_STIFFNESS: AtomicU32 = AtomicU32::new(0x3F80_0000);
-
-pub(crate) fn wing_flex_stiffness() -> f64 {
-    let slot = if host_known() && net_client() { &HOST_FLEX_STIFFNESS } else { &WING_FLEX_STIFFNESS };
-    f32::from_bits(slot.load(Ordering::Relaxed)).clamp(0.1, 10.0) as f64
-}
 
 /// The host's live wing-flex stream (`hostsync::flex_frame`) on its own unreliable channel ("SWAH").
 const FLEX_CHANNEL: i32 = 0x5357_4148;
@@ -114,22 +108,142 @@ fn flex_stream_sample(
 #[derive(Default)]
 pub(super) struct CraftFlex {
     pub states: Vec<WingFlexState>,
+    /// Previous tick's main-body CoM velocity (`mb.vel`), kept separate from whole-vehicle `vcom`
+    /// so body rotation or moving sub-grids do not inject `(mb.vel - vcom) / dt` acceleration spikes.
+    pub prev_vel: Option<V3>,
     /// Low-pass filtered world acceleration for wing-flex inertial G-load (removes 60 Hz solver jitter).
     pub accel: V3,
-    /// True once static pre-bend collision deformation has been applied to Bullet compound shapes on spawn.
-    pub prebend_coll: bool,
     /// Host: when its live wing flex last went to clients (`editor::now_ms`).
     pub stream_ms: u64,
+    /// Connectors and hardpoints on flexing wings: (component pointer, parent body, parent panel).
+    pub(super) wing_connectors: Vec<(usize, usize, usize)>,
+    pub(super) wing_connectors_built: bool,
+    /// Last tick's propeller forces: (body index, world force, world point).
+    pub(super) prev_prop_forces: Vec<(usize, V3, V3)>,
+}
+
+/// The flexing wing panel carrying body `body` as a whole: a rigid rider's or a separate-body
+/// follower's parent, as (parent body, parent panel).
+fn flex_carrier(model: &Model, body: usize) -> Option<(usize, usize)> {
+    let ride = model.flex_rides.iter().find(|r| r.child_body == body).map(|r| (r.parent_body, r.parent_panel));
+    ride.or_else(|| model.flex_followers.iter().find(|f| f.child_body == body && f.child_body != f.parent_body).map(|f| (f.parent_body, f.parent_panel)))
 }
 
 impl CraftFlex {
     pub(super) fn reset_for_rebuild(&mut self) {
         self.states.clear();
-        self.prebend_coll = false;
+        self.prev_vel = None;
+        self.wing_connectors.clear();
+        self.wing_connectors_built = false;
+        self.prev_prop_forces.clear();
     }
 
-    /// Apply one-shot static pre-bend collision on spawn, advance aeroelastic states (or apply
-    /// host MP stream on clients), add aeroelastic AoA feedback into `deflect`, stream host flex
+    /// Find the connectors and hardpoints on flexing wings (or on bodies riding them), once per build.
+    unsafe fn build_wing_connectors(&mut self, model: &Model, comp_ptrs: &[usize]) {
+        self.wing_connectors_built = true;
+        let (Some(vt), true) = (stormworks_core::addrs::get().connector_vtable, model.flex_specs.iter().any(|s| s.active)) else {
+            return;
+        };
+        let vt = crate::state::MODULE_BASE.load(std::sync::atomic::Ordering::Relaxed) + vt;
+        for (c, &ptr) in model.comps.iter().zip(comp_ptrs) {
+            if ptr < PTR_MIN || !readable(ptr, 8) || *(ptr as *const usize) != vt {
+                continue;
+            }
+            let b = c.body as usize;
+            if let Some((pb, pp)) = flex_carrier(model, b).or_else(|| model.panel_for_aero_point(b, aero_pos(c.pos)).map(|p| (b, p))) {
+                self.wing_connectors.push((ptr, pb, pp));
+            }
+        }
+    }
+
+    /// Per-panel carried masses and local forces for the live flex step: riders and separate-body
+    /// followers (live mass with tank fluid, at their CoM), the wing's own tank compartments,
+    /// vehicles docked on its connectors, and engine, wheel and propeller forces on it.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn panel_loads(
+        &mut self,
+        model: &Model,
+        bodies: &[usize],
+        lbs: &[LiveBody],
+        live: &[Option<(LiveBody, usize, f64)>],
+        fluid: &[(f64, Vec<(V3, f64)>)],
+        flex_local_forces: &HashMap<usize, Vec<(V3, V3)>>,
+        ext_vehicles: &HashMap<usize, (u32, f64, V3)>,
+        fmax: f64,
+    ) -> Vec<FlexPanelLoad> {
+        let mut loads = vec![FlexPanelLoad::default(); model.panels.len()];
+        let mut add_mass = |pp: usize, m: f64, at: V3, r_g: f64| {
+            if let (Some(spec), Some(load)) = (model.flex_specs.get(pp), loads.get_mut(pp)) {
+                spec.add_point_mass(load, m, at, r_g);
+            }
+        };
+        // Riders and separate-body followers, each body once.
+        let mut seen = HashSet::new();
+        let rides = model.flex_rides.iter().map(|r| (r.child_body, r.parent_body, r.parent_panel, Some(r.anchor_aero), 0.35));
+        let followers = model.flex_followers.iter().filter(|f| f.child_body != f.parent_body).map(|f| (f.child_body, f.parent_body, f.parent_panel, None, 0.25));
+        for (cb, pb, pp, anchor, r_g) in rides.chain(followers) {
+            let (Some(l), Some(lp)) = (live.get(cb).copied().flatten(), lbs.get(pb)) else {
+                continue;
+            };
+            if !seen.insert(cb) {
+                continue;
+            }
+            let at = lp.to_aero(l.0.com);
+            let at = if at.len().is_finite() { at } else if let Some(a) = anchor { a } else { continue };
+            add_mass(pp, l.2 + fluid.get(cb).map_or(0.0, |f| f.0), at, r_g);
+        }
+        // Tank compartments inside the flexing wings themselves, each on at most one panel.
+        let wing_bodies: HashSet<usize> = model.panels.iter().zip(&model.flex_specs).filter(|(_, s)| s.active).map(|(p, _)| model.panel_body(p)).collect();
+        for &pb in &wing_bodies {
+            for &(g, m) in fluid.get(pb).map_or(&[][..], |f| &f.1[..]) {
+                let at = grid_to_aero(g);
+                if let Some(pp) = model.panel_for_aero_point(pb, at) {
+                    add_mass(pp, m, at, 0.25);
+                }
+            }
+        }
+        // Vehicles docked on a wing's connectors or hardpoints, each once per panel.
+        let mut docked = HashSet::new();
+        for &(ptr, pb, pp) in &self.wing_connectors {
+            if !readable(ptr + OFF_CONNECTOR_PARTNER, 8) {
+                continue;
+            }
+            let partner = read_usize_at(ptr + OFF_CONNECTOR_PARTNER);
+            if partner < PTR_MIN || !readable(partner + OFF_COMP_BODY, 8) {
+                continue;
+            }
+            let partner_body = read_usize_at(partner + OFF_COMP_BODY);
+            if partner_body < PTR_MIN || bodies.contains(&partner_body) {
+                continue;
+            }
+            if let (Some(&(ext_id, m, com)), Some(lp)) = (ext_vehicles.get(&partner_body), lbs.get(pb)) {
+                if docked.insert((pp, ext_id)) {
+                    add_mass(pp, m, lp.to_aero(com), 0.5);
+                }
+            }
+        }
+        // Local forces: engines and wheels queued this tick, propellers from the last.
+        let queued = live.iter().enumerate().filter_map(|(bi, l)| l.map(|l| (bi, l))).flat_map(|(bi, (lb, rb, _))| {
+            flex_local_forces.get(&rb).into_iter().flatten().map(move |&(f, rel)| (bi, f, lb.com + rel))
+        });
+        let props = std::mem::take(&mut self.prev_prop_forces);
+        for (bi, f, at) in queued.chain(props) {
+            let Some(lb) = lbs.get(bi) else {
+                continue;
+            };
+            let Some((pb, pp)) = flex_carrier(model, bi).or_else(|| model.panel_for_aero_point(bi, lb.to_aero(at)).map(|p| (bi, p))) else {
+                continue;
+            };
+            let (Some(lp), Some(spec), Some(load)) = (lbs.get(pb), model.flex_specs.get(pp), loads.get_mut(pp)) else {
+                continue;
+            };
+            let f = if f.len() > fmax { f * (fmax / f.len()) } else { f };
+            spec.add_local_force(load, lp.dir_to_aero(f), lp.to_aero(at));
+        }
+        loads
+    }
+
+    /// Advance aeroelastic states (or apply host MP stream on clients), add aeroelastic AoA feedback into `deflect`, stream host flex
     /// to MP clients, and append visual flex descriptors into `flex_visual`.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn step(
@@ -142,41 +256,32 @@ impl CraftFlex {
         main: usize,
         mb: &LiveBody,
         dt: f64,
-        prev_vel: Option<V3>,
         stall: &[f64],
         deflect: &mut [f64],
+        comp_ptrs: &[usize],
+        live: &[Option<(LiveBody, usize, f64)>],
+        fluid: &[(f64, Vec<(V3, f64)>)],
+        flex_local_forces: &HashMap<usize, Vec<(V3, V3)>>,
+        ext_vehicles: &HashMap<usize, (u32, f64, V3)>,
+        fmax: f64,
         client: bool,
         step: u64,
         client_delay: u64,
         now_ms: u64,
         flex_visual_on: bool,
         flex_aero_on: bool,
-        flex_stiff: f64,
         flex_to: &[u64],
         flex_streams: &HashMap<u32, VecDeque<(u64, Vec<FlexSample>)>>,
         flex_visual: &mut HashMap<usize, FlexBody>,
     ) {
+        let prev_vel = self.prev_vel.replace(mb.vel);
         if self.states.len() != model.panels.len() {
             self.states = model.fresh_flex();
         }
-        let n_active_wings = model.flex_specs.iter().filter(|s| s.active).count();
-        let has_prebend = model.flex_specs.iter().any(|s| s.active && s.prebend_h.abs() > 1e-4);
-        if !self.prebend_coll {
-            self.prebend_coll = true;
-            if has_prebend {
-                let rest_flex = model.fresh_flex();
-                let prebend_map: HashMap<usize, FlexBody> = model
-                    .flex_visual_bodies(lbs, &rest_flex, craft_key)
-                    .into_iter()
-                    .filter_map(|(b_idx, fb)| bodies.get(b_idx).map(|&b_ptr| (b_ptr, fb)))
-                    .collect();
-                let _moved = crate::flex::apply_static_prebend_collision(&prebend_map);
-                #[cfg(feature = "logging")]
-                if _moved > 0 {
-                    crate::logging::log_line(&format!("flight: vehicle {id}: pre-bent {_moved} Bullet collision shapes"));
-                }
-            }
+        if !self.wing_connectors_built {
+            self.build_wing_connectors(model, comp_ptrs);
         }
+        let n_active_wings = model.flex_specs.iter().filter(|s| s.active).count();
         let run_flex_sim = n_active_wings > 0 && (flex_aero_on || flex_visual_on || (!client && !flex_to.is_empty()));
         if run_flex_sim {
             let synced_client = if client {
@@ -213,7 +318,8 @@ impl CraftFlex {
                 };
                 let acc_alpha = (dt_flex / 0.06).clamp(0.05, 1.0);
                 self.accel = self.accel + (clamped_acc - self.accel) * acc_alpha;
-                let flex_defl = model.step_flex(lbs, main, dt_flex, self.accel, stall, deflect, &mut self.states, flex_stiff);
+                let panel_loads = self.panel_loads(model, bodies, lbs, live, fluid, flex_local_forces, ext_vehicles, fmax);
+                let flex_defl = model.step_flex(lbs, main, dt_flex, self.accel, stall, deflect, &mut self.states, model.flex_stiffness, &panel_loads);
                 if flex_aero_on {
                     for (d, fd) in deflect.iter_mut().zip(flex_defl) {
                         *d += fd;
@@ -250,7 +356,7 @@ impl CraftFlex {
         } else if self.states.iter().any(|f| f.q[0].abs() > 1e-6 || f.q[1].abs() > 1e-6) {
             self.states.iter_mut().for_each(|f| f.reset());
         }
-        if n_active_wings > 0 && (flex_visual_on || flex_aero_on || has_prebend) {
+        if n_active_wings > 0 && (flex_visual_on || flex_aero_on) {
             for (b_idx, fb) in model.flex_visual_bodies(lbs, &self.states, craft_key) {
                 if let Some(&b_ptr) = bodies.get(b_idx) {
                     flex_visual.insert(b_ptr, fb);

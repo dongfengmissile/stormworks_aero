@@ -316,7 +316,7 @@ uniform vec3 disc_up;
 uniform vec3 disc_e1;
 uniform vec4 disc_spin;   // first blade's angle from disc_e1, smear angle (signed: the way they turn), angle between blades, fade-in
 uniform vec4 disc_eye;    // the eye in the disc's frame
-uniform vec4 disc_box;    // slab bottom and top along the shaft
+uniform vec4 disc_box;    // slab bottom and top along the shaft, intact blade slots (bit mask), blade slots
 uniform vec3 sun_dir;     // the way the light travels
 uniform vec3 sun_rgb;
 uniform vec3 moon_dir;
@@ -416,6 +416,14 @@ void main() {
     float sx = max(min(s, 0.75 * period), 1e-3);
     float keep = mix(1.0, TRACE, clamp((s - 0.5 * period) / (0.25 * period), 0.0, 1.0));
     float turn = disc_spin.y < 0.0 ? -1.0 : 1.0;
+    int nb = max(int(disc_box.w + 0.5), 1);
+    int mask = int(disc_box.z + 0.5);
+    int full_mask = (1 << nb) - 1;
+    bool partial = mask > 0 && mask != full_mask;
+    // Blades lost: the rest are no longer evenly spaced, so each is smeared on its own round a full turn.
+    float full_rev = 2.0 * PI;
+    float sx_m = max(min(s, 0.75 * full_rev), 1e-3);
+    float keep_m = mix(1.0, TRACE, clamp((s - 0.5 * full_rev) / (0.25 * full_rev), 0.0, 1.0));
     vec3 side = cross(disc_up, disc_e1);
     float span = t_out - t_in;
     int steps = clamp(int(ceil(length(d.xy) * span * 12.0 + abs(d.z) * span / max(0.2 * (disc_box.y - disc_box.x), 1e-4))), 3, MAX_STEPS);
@@ -451,13 +459,31 @@ void main() {
         // Time-averaged cover: each blade smeared over the angle it turned through. Past 3/4 of
         // the angle between blades the smear stops growing and fades to an even disc but for TRACE.
         float w = min(2.0 * PI * ring.a, period);
-        float behind = mod(turn * (disc_spin.x - atan(p.y, p.x)), period);
         float sector = 0.0;
-        for (int j = -1; j <= 1; j++) {
-            float c = behind + float(j) * period;
-            sector += overlap(c - 0.5 * w, c + 0.5 * w, 0.0, sx);
+        float f;
+        if (partial) {
+            int active_n = 0;
+            for (int b = 0; b < 8; b++) {
+                if (b >= nb) break;
+                if (((mask >> b) & 1) == 0) continue;
+                active_n += 1;
+                float b_ang = disc_spin.x + float(b) * (full_rev / float(nb));
+                float behind_b = mod(turn * (b_ang - atan(p.y, p.x)), full_rev);
+                for (int j = -1; j <= 1; j++) {
+                    float c = behind_b + float(j) * full_rev;
+                    sector += overlap(c - 0.5 * w, c + 0.5 * w, 0.0, sx_m);
+                }
+            }
+            float steady = min(float(active_n) * w / full_rev, 1.0);
+            f = min(mix(steady, min(sector / sx_m, 1.0), keep_m) * mix(1.0, streak, 0.4), 0.97);
+        } else {
+            float behind = mod(turn * (disc_spin.x - atan(p.y, p.x)), period);
+            for (int j = -1; j <= 1; j++) {
+                float c = behind + float(j) * period;
+                sector += overlap(c - 0.5 * w, c + 0.5 * w, 0.0, sx);
+            }
+            f = min(mix(w / period, sector / sx, keep) * mix(1.0, streak, 0.4), 0.97);
         }
-        float f = min(mix(w / period, sector / sx, keep) * mix(1.0, streak, 0.4), 0.97);
         // Spread through the blades' depth: straight along the shaft it adds up to f.
         float sigma = -log(1.0 - f) * GAIN / depth;
         float soft = clamp((scene - w_per_t * t) / 0.05, 0.0, 1.0);

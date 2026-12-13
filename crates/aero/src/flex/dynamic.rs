@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 use super::{
-    bloom_ptr_idx, find_component_wing, mul_row4, tls_flex_snap, wing_local_flex_mat, AlignedMat4, FLEX_ACTIVE, FLEX_BODY_BITS, FLEX_STATIC_ACTIVE,
+    bloom_ptr_idx, find_component_wing, mul_row4, tls_flex_snap, wing_local_flex_mat, AlignedMat4, FLEX_ACTIVE, FLEX_BODY_BITS,
     FLEX_VISUAL, FLEX_WORLD_GEN,
 };
 use crate::logging::log_line;
@@ -16,18 +16,6 @@ use crate::memory::{read_u32_at, read_usize_at, readable, RegionCacheScope, PTR_
 use crate::offsets::{OFF_BODY_NO_FORCE, OFF_COMP_POS, OFF_COMP_ROT};
 use crate::paint::ClassDraw;
 
-/// `body_draw_dynamic(body, queue, mat_cur_f64, mat_prev_f64, a5, a6, a7, a8, a9, a10)`
-/// (Stormworks 1.15.28 / `ef7b6b1e688d` [high]).
-const RVA_BODY_DRAW_DYNAMIC: usize = 0x0050_8d90;
-/// Helper called at the top of `body_draw_dynamic` for ropes/pipes/decals on `body`.
-const RVA_BODY_DRAW_PIPES: usize = 0x0050_9110;
-const BODY_DRAW_PIPES_PROLOGUE: [u8; 20] = [
-    0x4c, 0x8b, 0xdc, 0x55, 0x53, 0x56, 0x49, 0x8d, 0xab, 0x98, 0xf9, 0xff, 0xff, 0x48, 0x81, 0xec, 0x50, 0x07, 0x00, 0x00,
-];
-const BODY_DRAW_DYNAMIC_PROLOGUE: [u8; 28] = [
-    0x48, 0x8b, 0xc4, 0x55, 0x53, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8d, 0xa8, 0x48, 0xfe, 0xff, 0xff, 0x48, 0x81, 0xec, 0x80, 0x02,
-    0x00, 0x00,
-];
 /// Dynamic-draw components ring on `body` (build `ef7b6b1e688d` [high]).
 const OFF_BODY_DYNAMIC_COMPONENTS: usize = 0x3B0;
 /// Component vtable draw slots called by `body_draw_dynamic` (shifted -0x10 in 1.15.28 / `ef7b6b1e688d` [high]).
@@ -40,16 +28,17 @@ type BodyDrawDynamic = unsafe extern "system" fn(usize, usize, *const [f64; 16],
 static ORIGINAL_BODY_DRAW: OnceLock<BodyDrawDynamic> = OnceLock::new();
 type BodyDrawPipes = unsafe extern "system" fn(usize, usize, *const [f64; 16], *const [f64; 16]);
 
+/// `body_draw_dynamic(body, queue, mat_cur_f64, mat_prev_f64, a5, a6, a7, a8, a9, a10)`; the detour
+/// redraws the body itself, calling `body_draw_pipes` (ropes/pipes/decals) as the original does.
 pub(super) unsafe fn install(base: usize) {
-    let dyn_at = base + RVA_BODY_DRAW_DYNAMIC;
-    let pipes_at = base + RVA_BODY_DRAW_PIPES;
-    if crate::hook::verify(dyn_at, &BODY_DRAW_DYNAMIC_PROLOGUE) && crate::hook::verify(pipes_at, &BODY_DRAW_PIPES_PROLOGUE) {
-        match crate::hook::install("body dynamic mesh flex", dyn_at, &[], body_draw_dynamic_detour as *mut std::ffi::c_void, &ORIGINAL_BODY_DRAW) {
-            Ok(()) => log_line(&format!("body dynamic mesh flex hook installed ({dyn_at:#x})")),
-            Err(e) => log_line(&e),
-        }
-    } else {
-        log_line(&format!("body_draw_dynamic/pipes prologue mismatch at {dyn_at:#x}/{pipes_at:#x}; moving meshes unbent"));
+    let a = stormworks_core::addrs::get();
+    if a.body_draw_pipes.is_none() {
+        log_line("body_draw_pipes: address not resolved; moving meshes unbent");
+        return;
+    }
+    match crate::hook::install_rva("body dynamic mesh flex", base, a.body_draw_dynamic, body_draw_dynamic_detour as *mut std::ffi::c_void, &ORIGINAL_BODY_DRAW) {
+        Ok(at) => log_line(&format!("body dynamic mesh flex hook installed ({at:#x})")),
+        Err(e) => log_line(&format!("{e}; moving meshes unbent")),
     }
 }
 
@@ -79,8 +68,7 @@ unsafe extern "system" fn body_draw_dynamic_detour(
     if !FLEX_ACTIVE[slot].load(Ordering::Relaxed) {
         return orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10);
     }
-    let vis_dyn = slot == 1 || FLEX_VISUAL.load(Ordering::Relaxed);
-    if !vis_dyn && !FLEX_STATIC_ACTIVE.load(Ordering::Relaxed) {
+    if slot == 0 && !FLEX_VISUAL.load(Ordering::Relaxed) {
         return orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10);
     }
     let (bw, bb) = bloom_ptr_idx(body);
@@ -89,7 +77,7 @@ unsafe extern "system" fn body_draw_dynamic_detour(
     }
     let mut drew = false;
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        body_draw_dynamic_inner(orig, body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10, slot, vis_dyn, &mut drew)
+        body_draw_dynamic_inner(orig, body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10, slot, &mut drew)
     })) {
         Ok(r) => r,
         Err(_) if !drew => orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10),
@@ -111,7 +99,6 @@ unsafe fn body_draw_dynamic_inner(
     a9: usize,
     a10: usize,
     slot: usize,
-    vis_dyn: bool,
     drew: &mut bool,
 ) -> usize {
     let Some(snap) = tls_flex_snap(slot) else {
@@ -123,32 +110,29 @@ unsafe fn body_draw_dynamic_inner(
 
     let m_cur = mat_cur.read_unaligned();
     let m_prev = mat_prev.read_unaligned();
-    let ride_cur = if vis_dyn { fb.ride } else { fb.static_ride };
-    let ride_prev = if vis_dyn { fb.prev_ride.or(fb.ride) } else { fb.static_ride };
-    let cur_base = AlignedMat4(match ride_cur {
+    let cur_base = AlignedMat4(match fb.ride {
         Some(r) => mul_row4(&r.map(|v| v as f64), &m_cur),
         None => m_cur,
     });
-    let prev_base = AlignedMat4(match ride_prev {
+    let prev_base = AlignedMat4(match fb.prev_ride.or(fb.ride) {
         Some(r) => mul_row4(&r.map(|v| v as f64), &m_prev),
         None => m_prev,
     });
 
     // Fast path: ridden sub-grid without its own flexing wing panels (e.g. landing gear leg, pylon, pod).
-    let has_wing_bend = fb.wings.iter().any(|w| {
-        if vis_dyn {
-            w.tip_h.abs() > 1e-5 || w.tip_alpha.abs() > 1e-5 || w.prev_tip_h.abs() > 1e-5 || w.prev_tip_alpha.abs() > 1e-5
-        } else {
-            w.static_h.abs() > 1e-5
-        }
-    });
+    let has_wing_bend = fb
+        .wings
+        .iter()
+        .any(|w| w.tip_h.abs() > 1e-5 || w.tip_alpha.abs() > 1e-5 || w.prev_tip_h.abs() > 1e-5 || w.prev_tip_alpha.abs() > 1e-5);
     if !has_wing_bend {
         *drew = true;
         return orig(body, queue, &cur_base.0, &prev_base.0, a5, a6, a7, a8, a9, a10);
     }
 
     let _cache = RegionCacheScope::new();
-    let pipes_addr = crate::state::MODULE_BASE.load(Ordering::SeqCst) + RVA_BODY_DRAW_PIPES;
+    // Checked in `install`: the hook is only placed when `body_draw_pipes` resolved.
+    let Some(pipes_rva) = stormworks_core::addrs::get().body_draw_pipes else { return orig(body, queue, &cur_base.0, &prev_base.0, a5, a6, a7, a8, a9, a10) };
+    let pipes_addr = crate::state::MODULE_BASE.load(Ordering::SeqCst) + pipes_rva;
     let draw_pipes: BodyDrawPipes = std::mem::transmute(pipes_addr);
     *drew = true;
     draw_pipes(body, queue, &cur_base.0, &prev_base.0);
@@ -224,7 +208,7 @@ unsafe fn body_draw_dynamic_inner(
             ];
             let (cur, prev) = match wing {
                 Some(w) => {
-                    let (th, ta, pth, pta) = if vis_dyn { (w.tip_h, w.tip_alpha, w.prev_tip_h, w.prev_tip_alpha) } else { (w.static_h, 0.0, w.static_h, 0.0) };
+                    let (th, ta, pth, pta) = (w.tip_h, w.tip_alpha, w.prev_tip_h, w.prev_tip_alpha);
                     if th.abs() > 1e-5 || ta.abs() > 1e-5 || pth.abs() > 1e-5 || pta.abs() > 1e-5 {
                         let f_cur = wing_local_flex_mat(w, p, th, ta);
                         let f_prev = wing_local_flex_mat(w, p, pth, pta);
@@ -256,7 +240,7 @@ unsafe fn body_draw_dynamic_inner(
             let extra_draw: unsafe extern "system" fn(usize, usize, *const [f64; 16]) = std::mem::transmute(extra_draw_ptr);
             let extra_m = AlignedMat4(match wing {
                 Some(w) => {
-                    let (th, ta) = if vis_dyn { (w.tip_h, w.tip_alpha) } else { (w.static_h, 0.0) };
+                    let (th, ta) = (w.tip_h, w.tip_alpha);
                     if th.abs() > 1e-5 || ta.abs() > 1e-5 {
                         mul_row4(&wing_local_flex_mat(w, p, th, ta), &cur_base.0)
                     } else {

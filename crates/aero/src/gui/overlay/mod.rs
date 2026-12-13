@@ -192,17 +192,16 @@ pub(crate) struct Overlay {
     /// Frames left to keep the mouse from the game after the F8 list closed.
     mouse_hold: u8,
     /// Settings tab: Alt+Click numeric edit state for sliders.
-    stiff_slider: AltSliderState,
     gforce_slider: AltSliderState,
     /// Wings tab: wing-flex connection visualizer & live workbench bend preview.
     flex_show_conn: bool,
     flex_bench_live: bool,
     flex_load_g: f32,
     flex_load_slider: AltSliderState,
-    prebend_slider: AltSliderState,
-    prebend_before_drag: Option<Designations>,
-    /// Memoization key for published workbench flex preview: (model_ptr, load_g, stiff, prebend, posed).
-    flex_pub_key: Option<(usize, u32, u32, u32, bool)>,
+    stiff_slider: AltSliderState,
+    stiff_before_drag: Option<Designations>,
+    /// Memoization key for published workbench flex preview: (model_ptr, load_g, stiff, posed).
+    flex_pub_key: Option<(usize, u32, u32, bool)>,
 }
 
 impl Overlay {
@@ -282,14 +281,13 @@ impl Overlay {
             flight_order: Vec::new(),
             hide_fixed: true,
             mouse_hold: 0,
-            stiff_slider: AltSliderState::default(),
             gforce_slider: AltSliderState::default(),
             flex_show_conn: true,
             flex_bench_live: false,
             flex_load_g: 0.0,
             flex_load_slider: AltSliderState::default(),
-            prebend_slider: AltSliderState::default(),
-            prebend_before_drag: None,
+            stiff_slider: AltSliderState::default(),
+            stiff_before_drag: None,
             flex_pub_key: None,
         }
     }

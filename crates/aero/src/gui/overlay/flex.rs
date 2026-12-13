@@ -1,4 +1,4 @@
-//! Workbench wing-flex visualizer, live 3D workbench bend preview, static pre-bend controls,
+//! Workbench wing-flex visualizer, live 3D workbench bend preview, wing stiffness control,
 //! and F7 Wings-tab deformed face rendering.
 
 use std::sync::atomic::Ordering;
@@ -58,49 +58,48 @@ impl Overlay {
             }
         }
 
-        // Static per-vehicle wing pre-bend (saved on the vehicle XML marks, active in flight too).
+        // Per-vehicle wing stiffness (saved on the vehicle XML marks, used in flight too).
         ui.dummy([0.0, 2.0]);
-        ui.text_colored(DIM, "Pre-bend (saved)");
-        let mut pb_pct = (self.des.flex_prebend * 100.0) as f32;
-        let prebend_w = (ui.content_region_avail()[0] - 32.0).max(80.0);
-        let (pb_chg, pb_commit) = alt_slider_f32(
+        ui.text_colored(DIM, "Wing stiffness (saved)");
+        let mut k = self.des.flex_stiffness() as f32;
+        let stiff_w = (ui.content_region_avail()[0] - 32.0).max(80.0);
+        let (k_chg, k_commit) = alt_slider_f32(
             ui,
-            &mut self.prebend_slider,
-            "##flex_prebend",
-            &mut pb_pct,
-            -15.0,
-            15.0,
-            "%+.1f%%",
-            "%.1f",
-            prebend_w,
-            false,
-            "Static wing pre-bend at 0G (% of wing span). Negative = ground droop (e.g. B-52), positive = upward pre-camber. Saved on the vehicle and active in flight. Alt+Click to type a value.",
+            &mut self.stiff_slider,
+            "##flex_stiffness",
+            &mut k,
+            0.1,
+            3.0,
+            "%.2fx",
+            "%.2f",
+            stiff_w,
+            true,
+            "Per-vehicle wing stiffness multiplier (higher = stiffer). Alt+Click to type.",
         );
         ui.same_line_with_spacing(0.0, 4.0);
-        let reset_pb = ui.small_button("0##pb_rst");
+        let reset_k = ui.small_button("1x##fs_rst");
         if ui.is_item_hovered() {
-            hover_tip(ui, "Reset static pre-bend to 0%.");
+            hover_tip(ui, "Reset wing stiffness to 1.0x.");
         }
-        if reset_pb && self.des.flex_prebend.abs() >= 1e-4 {
+        if reset_k && self.des.flex_stiffness.is_some() {
             let before = self.des.clone();
-            self.des.flex_prebend = 0.0;
+            self.des.flex_stiffness = None;
             self.push_undo(before);
             self.designations_changed();
-            self.prebend_before_drag = None;
-        } else if pb_chg || pb_commit {
-            if self.prebend_before_drag.is_none() {
-                self.prebend_before_drag = Some(self.des.clone());
+            self.stiff_before_drag = None;
+        } else if k_chg || k_commit {
+            if self.stiff_before_drag.is_none() {
+                self.stiff_before_drag = Some(self.des.clone());
             }
-            let next = ((pb_pct as f64 / 100.0) * 1000.0).round() / 1000.0;
-            let next = if next.abs() < 0.0005 { 0.0 } else { next.clamp(-0.20, 0.20) };
-            if (next - self.des.flex_prebend).abs() > 1e-6 {
-                self.des.flex_prebend = next;
-                self.model_dirty = true;
+            let next = ((k as f64 * 100.0).round() / 100.0).clamp(0.1, 3.0);
+            let next = ((next - 1.0).abs() >= 0.005).then_some(next);
+            if next != self.des.flex_stiffness {
+                self.des.flex_stiffness = next;
                 self.store_marks();
                 self.view_dirty = true;
             }
-            if pb_commit {
-                if let Some(before) = self.prebend_before_drag.take() {
+            if k_commit {
+                if let Some(before) = self.stiff_before_drag.take() {
                     if before != self.des {
                         self.push_undo(before);
                         self.designations_changed();
@@ -152,7 +151,7 @@ impl Overlay {
             for (wi, &pi) in active_wings.iter().take(6).enumerate() {
                 let sp = &m.flex_specs[pi];
                 let st = &flex_states[pi];
-                let h_cm = (sp.prebend_h + st.q[0]) * 100.0;
+                let h_cm = st.q[0] * 100.0;
                 let col = if st.strain > 1.0 {
                     BAD
                 } else if st.strain > 0.7 {
@@ -176,14 +175,8 @@ impl Overlay {
             self.clear_workbench_flex();
             return;
         };
-        let stiff = crate::game::flight::wing_flex_stiffness();
-        let key = (
-            Arc::as_ptr(&m) as usize,
-            self.flex_load_g.to_bits(),
-            (stiff as f32).to_bits(),
-            (self.des.flex_prebend as f32).to_bits(),
-            self.mech_posed,
-        );
+        let stiff = self.des.flex_stiffness();
+        let key = (Arc::as_ptr(&m) as usize, self.flex_load_g.to_bits(), (stiff as f32).to_bits(), self.mech_posed);
         let need_pub = self.flex_pub_key != Some(key);
         if !need_pub && !self.flex_show_conn {
             return;
@@ -294,7 +287,7 @@ pub(super) fn draw_flex_overlay(
         let spec = &m.flex_specs[pi];
         let st = &states[pi];
         let pb = panel_body(pi);
-        let total_h = spec.prebend_h + st.q[0];
+        let total_h = st.q[0];
         let pose_apply = |p: V3| m.poses.get(pb).map_or(p, |t| t.apply(p));
         let root_p = pose_apply(ea_point_local(spec, 0.0));
         let tip_unbent = pose_apply(ea_point_local(spec, 1.0));
@@ -404,7 +397,7 @@ pub(super) fn flex_role_summary(m: &Model, body: usize, panel_opt: Option<usize>
                 format!(
                     "Flex: Primary wing W{wi}  span {:.2} m  tip {:+.1} cm  twist {:+.1}°  strain {:.0}%",
                     spec.visual_span.max(spec.span),
-                    (spec.prebend_h + st.q[0]) * 100.0,
+                    st.q[0] * 100.0,
                     st.q[1].to_degrees(),
                     st.strain * 100.0
                 ),

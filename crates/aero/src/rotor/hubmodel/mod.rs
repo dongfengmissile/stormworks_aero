@@ -14,6 +14,7 @@ pub mod part;
 pub mod shape;
 mod hinged;
 mod hingeless;
+pub mod propeller;
 mod swash;
 mod teeter;
 
@@ -34,6 +35,9 @@ pub enum Look {
     /// to the part's top power connection; the upper rotor ends in a fairing.
     KamovLower,
     KamovUpper,
+    /// An Aircraft Propeller: hub, spinner and rigid blades in its style (thrust line and port
+    /// left out: `PropStyle::look`).
+    Propeller(crate::marks::PropStyle),
 }
 
 impl Look {
@@ -67,6 +71,7 @@ impl Look {
             Look::Hingeless => "Hingeless (Bo 105)",
             Look::KamovLower => "Coaxial lower (Ka-32)",
             Look::KamovUpper => "Coaxial upper (Ka-32)",
+            Look::Propeller(_) => "Propeller",
         }
     }
 }
@@ -226,6 +231,12 @@ pub fn base_fit(mesh_name: &str) -> Option<BaseFit> {
     let n = mesh_name.rsplit(['/', '\\']).next()?;
     // Gearbox top at 0.065; the rods (r 0.005) run from feet whose tops are at −0.067 to 0.095,
     // the plates to 0.145 / 0.165; the feet sit on the part's x and z axes.
+    // The Aircraft Propeller's base carries a collar on the part's block (wider than the block)
+    // and a still copy of the vanilla spinner: the modelled spinner turns and draws its own
+    // collar (`propeller`), so all but the flat back face goes. No actuators.
+    if n == "component_aircraft_propeller_static.mesh" {
+        return Some(BaseFit { strip: -0.124, mounts: Mounts { r: 0.0, y: 0.0, n: 0, phase: 0.0 } });
+    }
     let r = match n {
         "component_coaxial_rotor_small_static.mesh" => 0.138,
         "component_coaxial_rotor_large_static.mesh" => 0.123,
@@ -366,6 +377,7 @@ enum Geo {
     Teeter(teeter::Geo),
     Hinged(hinged::Geo),
     Hingeless(hingeless::Geo),
+    Prop(propeller::Geo),
 }
 
 /// Kinematic checks of one pose: how far each link is from its length (m).
@@ -389,6 +401,7 @@ pub fn build(look: Look, fit: Fit) -> Kit {
         Look::KamovLower => (Geo::Hinged(hinged::build(&fit, &mut meshes, hinged::Style::KamovLower)), hinged::grip(&fit)),
         Look::KamovUpper => (Geo::Hinged(hinged::build(&fit, &mut meshes, hinged::Style::KamovUpper)), hinged::grip(&fit)),
         Look::Hingeless => (Geo::Hingeless(hingeless::build(&fit, &mut meshes)), hingeless::grip(&fit)),
+        Look::Propeller(style) => (Geo::Prop(propeller::build(&fit, style, &mut meshes)), propeller::grip(&fit)),
     };
     // Drive shaft from the hub to the top power connection, open on top where the game's
     // octagon sits (as the game's coaxial hubs end). The lower Kamov head's is a thick column
@@ -417,6 +430,7 @@ pub fn pose(kit: &Kit, inp: &Input) -> (Vec<Placed>, Check) {
         Geo::Teeter(g) => teeter::pose(g, &kit.fit, inp, &mut out),
         Geo::Hinged(g) => hinged::pose(g, &kit.fit, inp, &mut out),
         Geo::Hingeless(g) => hingeless::pose(g, &kit.fit, inp, &mut out),
+        Geo::Prop(g) => propeller::pose(g, &kit.fit, inp, &mut out),
     };
     if let Some(m) = kit.shaft {
         put(&mut out, m, Xf::rot(Y, inp.azimuth), None);

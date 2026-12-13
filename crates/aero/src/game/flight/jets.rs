@@ -213,6 +213,7 @@ pub(super) unsafe fn fill_jets(rbs: &HashSet<usize>, apply: unsafe extern "syste
         let r = [j.rel[0], j.rel[1], j.rel[2], 0.0];
         apply(j.rb, f.as_ptr(), r.as_ptr());
         touch(j.rb, 1);
+        note_flex_force(j.rb, [f[0], f[1], f[2]], [r[0], r[1], r[2]], 0.0, 0.0);
         let at = if crate::game::editor::ptr_ok(j.rb + OFF_RB_COM, 24) { v3_f64(j.rb + OFF_RB_COM) } else { V3::ZERO } + v3(r[0], r[1], r[2]);
         sum = (sum.0 + v3(f[0], f[1], f[2]), sum.1 + 1, sum.2 + at * out, sum.3 + out);
     }
@@ -223,10 +224,28 @@ pub(super) unsafe fn fill_jets(rbs: &HashSet<usize>, apply: unsafe extern "syste
 /// Value: (force sum, calls, source bits, Σ|F|·point, Σ|F|) — the last two give the centre of thrust.
 pub(super) static ENGINE_FORCES: LazyLock<Mutex<HashMap<usize, (V3, u32, u8, V3, f64)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Local forces queued per rigid body since our last tick, for wing-flex loads: (force, point from
+/// the centre of mass), both world axes. Engines, wheels and the plugin's filled-in jets.
+pub(super) static FLEX_LOCAL_FORCES: LazyLock<Mutex<HashMap<usize, Vec<(V3, V3)>>>> = LazyLock::new(Default::default);
+
+/// Note a local force for wing flex, capped as the queue-force wrapper caps it (`|F| <= max·|scale|`;
+/// `scale` 0: no cap).
+pub(crate) fn note_flex_force(rb: usize, f: [f64; 3], rel: [f64; 3], max: f32, scale: f32) {
+    let (mut f, rel) = (v3(f[0], f[1], f[2]), v3(rel[0], rel[1], rel[2]));
+    let cap = max as f64 * (scale as f64).abs();
+    if scale.abs() > 1e-9 && cap.is_finite() && cap > 0.0 && f.len() > cap {
+        f = f * (cap / f.len());
+    }
+    if f.len().is_finite() && rel.len().is_finite() {
+        FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).entry(rb).or_default().push((f, rel));
+    }
+}
+
 pub(crate) fn note_engine_force(rb: usize, f: [f64; 3], source: u8, rel: Option<[f64; 3]>, max: f32, scale: f32) {
     if !f.iter().all(|x| x.is_finite()) {
         return;
     }
+    note_flex_force(rb, f, rel.unwrap_or([0.0; 3]), max, scale);
     // The wrapper clamps |F|/scale to max: log the first time a capture would exceed it (then ours reads high).
     static WARNED: AtomicBool = AtomicBool::new(false);
     let n = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();

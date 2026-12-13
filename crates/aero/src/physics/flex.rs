@@ -114,8 +114,6 @@ pub struct WingFlexSpec {
     pub cm0: f64,
     /// Panel's 1G aerodynamic lift share (N) for static load previews in the editor.
     pub lift_share: f64,
-    /// Static per-vehicle wing pre-bend tip displacement (m along `+e_n` at 0G rest; negative = droop).
-    pub prebend_h: f64,
 }
 
 impl Default for WingFlexSpec {
@@ -152,7 +150,6 @@ impl Default for WingFlexSpec {
             m_dd: 0.80,
             cm0: 0.0,
             lift_share: 0.0,
-            prebend_h: 0.0,
         }
     }
 }
@@ -258,9 +255,12 @@ impl WingFlexSpec {
         // high-AR airliners/gliders (AR >= 12) -> 1.0 (flexible 3.5G wing, smooth ~3 Hz).
         let slender_t = ((eff_ar - 4.0) / 8.0).clamp(0.0, 1.0);
         let n_lim = 8.0 - 4.5 * slender_t;
-        // Effective structural slenderness driven by planform AR with mild airfoil thickness sensitivity
-        // (so a thin 4% supersonic delta wing stays fighter-stiff, not sailplane-floppy).
-        let foil_sens = (0.10 / af.t_c.clamp(0.04, 0.20)).powf(0.25);
+        // Sweep-aware Korn drag-divergence Mach, the same figure the drag model uses.
+        let cos_sweep = 1.0 / (1.0 + panel.tan_sweep * panel.tan_sweep).sqrt();
+        let m_dd = ((af.kappa - af.t_c) / cos_sweep.sqrt()).clamp(0.55, 1.15);
+        // Effective structural slenderness driven by planform AR with mild airfoil thickness sensitivity;
+        // sweep shortens the structural span, so a thin swept supersonic wing keeps a fighter-stiff spar.
+        let foil_sens = (0.10 / af.t_c.clamp(0.04, 0.20)).powf(0.12).clamp(0.90, 1.12) * cos_sweep.powf(0.25);
         let eff_slender = (eff_ar.clamp(2.0, 25.0) * 2.5 * foil_sens).clamp(7.0, 60.0);
         // 1G static tip deflection ratio from cantilever stress limit: δ_1g / L = 0.5/n_lim * (σ/E) * λ_eff.
         // Calibrated for clear, realistic visual arch on true full-wing panels:
@@ -305,9 +305,9 @@ impl WingFlexSpec {
         //   high-AR gliders/airliners  -> LCO ~180-220 m/s.
         let ar_cl = panel.ar.max(1.0);
         let cl_a_ref = (2.0 * PI * ar_cl) / (2.0 + (4.0 + ar_cl * ar_cl * 0.16 * (1.0 + panel.tan_sweep * panel.tan_sweep)).sqrt());
-        let v_d_design = (1020.0 - 500.0 * slender_t)
-            * (af.t_c / 0.08).clamp(0.45, 2.0).powf(0.15)
-            * vert_boost.sqrt();
+        // Faster sections (later drag divergence) are built for higher design dives.
+        let m_dd_scale = (m_dd / 0.80).clamp(0.85, 1.35);
+        let v_d_design = (1020.0 - 500.0 * slender_t) * m_dd_scale * vert_boost.sqrt();
         let k_aa_aero = 0.5 * 1.225 * v_d_design * v_d_design * mac * e_ac.max(0.05) * cl_a_ref * span / 3.0;
         let k_aa = k_aa_aero.max(500.0);
 
@@ -381,18 +381,18 @@ impl WingFlexSpec {
             h_soft_limit,
             a_soft_limit,
             lco_h_frac,
-            m_dd: (af.kappa - af.t_c).clamp(0.65, 0.92),
+            m_dd,
             cm0: -0.22 * af.cl0,
             lift_share,
-            prebend_h: 0.0,
         };
         spec.fit_swept_ea(grid, panel.cells.iter().copied());
         spec
     }
 
     /// Static equilibrium elastic state under a steady `load_g` (e.g. 0G parked, 1G cruise, 5G turn)
-    /// for editor visual previews, solving the exact same nonlinear stiffening curve as `step`.
-    pub fn static_state(&self, load_g: f64, stiffness_scale: f64) -> WingFlexState {
+    /// for editor visual previews, solving the exact same nonlinear stiffening curve as `step`,
+    /// with the panel's carried masses and local forces `load`.
+    pub fn static_state(&self, load_g: f64, stiffness_scale: f64, load: FlexPanelLoad) -> WingFlexState {
         let mut st = WingFlexState::default();
         if !self.active || !load_g.is_finite() || load_g.abs() < 1e-6 {
             return st;
@@ -419,11 +419,12 @@ impl WingFlexSpec {
             }
             q
         };
-        // Generalized 1G lift (∫φ_h dη = 0.4) minus inertial wing self-weight relief.
-        let f_h = (0.4 * self.lift_share - self.m_g_h * 9.81) * load_g * horiz;
+        // Generalized 1G lift (∫φ_h dη = 0.4) minus inertial relief of the wing and what it carries.
+        let accel_n = -9.81 * load_g * horiz;
+        let f_h = 0.4 * self.lift_share * load_g * horiz + (self.m_g_h + load.dm_g_h) * accel_n + load.f_ext_h;
         let q_h = solve_nl(f_h, self.k_hh * k_scale, self.h_soft_limit, 1.55 * self.h_soft_limit);
         // Torsion from quarter-chord lift acting ahead of elastic axis (∫η dη = 0.5).
-        let f_a = 0.5 * self.lift_share * load_g * horiz * self.e_ac;
+        let f_a = 0.5 * self.lift_share * load_g * horiz * self.e_ac + (self.m_g_a + load.dm_g_a) * accel_n + load.f_ext_a;
         let q_a = solve_nl(f_a, self.k_aa * k_scale, self.a_soft_limit, 1.45 * self.a_soft_limit);
         st.q = [q_h, q_a];
         st.prev_q = [q_h, q_a];
@@ -502,6 +503,63 @@ impl WingFlexSpec {
     }
 }
 
+/// Non-aerodynamic loads on one wing panel this tick, in its generalized coordinates `[q_h, q_a]`:
+/// point masses it carries (fuel, pods, stores, sub-grids) and local forces on it (engines, wheels).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlexPanelLoad {
+    /// Added generalized mass `[[dm_hh, dm_ha], [dm_ha, dm_aa]]`.
+    pub dm_hh: f64,
+    pub dm_ha: f64,
+    pub dm_aa: f64,
+    /// Added inertial forcing coefficients (times `accel_n`), as `m_g_h` / `m_g_a`.
+    pub dm_g_h: f64,
+    pub dm_g_a: f64,
+    /// Generalized external forces (N on `q_h`, N·m on `q_a`).
+    pub f_ext_h: f64,
+    pub f_ext_a: f64,
+}
+
+impl WingFlexSpec {
+    /// Mode shapes and offsets from the elastic axis of aero-frame point `p`: `(φ_h, φ_α, du, dn)`.
+    fn modal_point(&self, p: V3) -> (f64, f64, f64, f64) {
+        let s = p.dot(self.e_s);
+        let vspan = self.visual_span.max(self.span).max(0.25);
+        let eta = ((s - self.s_root) / vspan).clamp(0.0, 1.0);
+        let ea_u_s = self.ea_u - (s - self.s_root) * self.ea_sweep;
+        let du = (p.dot(self.e_u) - ea_u_s).clamp(-2.5 * self.semi_chord, 2.5 * self.semi_chord);
+        let dn = (p.dot(self.e_n) - self.n_mid).clamp(-3.0, 3.0);
+        (cantilever_phi(eta), eta, du, dn)
+    }
+
+    /// Add a point mass `mass` (kg) at `pos_aero` (this panel's body aero frame) with its own
+    /// radius of gyration `radius_gyr` (m) about the elastic axis.
+    pub fn add_point_mass(&self, load: &mut FlexPanelLoad, mass: f64, pos_aero: V3, radius_gyr: f64) {
+        let finite = pos_aero.x.is_finite() && pos_aero.y.is_finite() && pos_aero.z.is_finite();
+        if !(self.active && mass.is_finite() && mass > 0.0 && finite) {
+            return;
+        }
+        let (phi_h, phi_a, du, dn) = self.modal_point(pos_aero);
+        load.dm_hh += mass * phi_h * phi_h;
+        load.dm_ha += mass * du * phi_h * phi_a;
+        load.dm_aa += mass * (du * du + dn * dn + radius_gyr * radius_gyr) * phi_a * phi_a;
+        load.dm_g_h += mass * phi_h;
+        load.dm_g_a += mass * du * phi_a;
+    }
+
+    /// Add a local force `force_aero` (N, this panel's body aero axes) acting at `pos_aero`.
+    pub fn add_local_force(&self, load: &mut FlexPanelLoad, force_aero: V3, pos_aero: V3) {
+        let finite = |v: V3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if !(self.active && finite(force_aero) && finite(pos_aero)) {
+            return;
+        }
+        let (phi_h, phi_a, du, dn) = self.modal_point(pos_aero);
+        let (f_n, f_u) = (force_aero.dot(self.e_n), force_aero.dot(self.e_u));
+        load.f_ext_h += f_n * phi_h;
+        // Torque about the elastic axis, nose-up (+e_u toward +e_n).
+        load.f_ext_a += (f_n * du - f_u * dn) * phi_a;
+    }
+}
+
 /// Live aeroelastic state of one wing panel.
 #[derive(Clone, Debug, Default)]
 pub struct WingFlexState {
@@ -543,6 +601,8 @@ pub struct FlexInput {
     pub accel_n: f64,
     /// User/tuning multiplier on structural stiffness (default 1.0).
     pub stiffness_scale: f64,
+    /// Carried masses and local forces (fuel, stores, sub-grids, engines, wheels).
+    pub load: FlexPanelLoad,
 }
 
 /// Aeroelastic feedback returned to the steady/quasi-steady panel force solver.
@@ -556,12 +616,12 @@ pub struct FlexAeroFeedback {
     pub tip_alpha: f64,
 }
 
-/// Airfoil-specific transonic dip centered near `M_dd + 0.14` (shock-induced separation & phase lag),
-/// extending gently into low supersonic Mach (~1.26) so sea-level overspeed dashes keep LCO active.
+/// Airfoil-specific transonic dip centered near `M_dd + 0.08` (shock-induced separation & phase lag),
+/// gone by low supersonic Mach (~1.18) once the shocks attach.
 fn transonic_dip(mach: f64, m_dd: f64) -> f64 {
-    let peak = (m_dd + 0.14).max(0.92);
+    let peak = (m_dd + 0.08).max(0.90);
     let lo = m_dd - 0.06;
-    let hi = (m_dd + 0.44).max(1.26);
+    let hi = (m_dd + 0.24).max(1.18);
     if mach <= lo || mach >= hi {
         return 0.0;
     }
@@ -592,8 +652,20 @@ impl WingFlexState {
         let cm0_fade = (1.0 - ((inp.mach - 0.65) / 0.55).clamp(0.0, 1.0)) * spec.cm0;
         let stall = inp.stall.clamp(0.0, 1.0);
 
-        // Effective AC-to-EA offset shifts mildly in the transonic dip.
-        let e_ac = spec.e_ac * (1.0 + 0.12 * dip);
+        // AC-to-EA offset follows the AC with Mach: aft past mid-chord supersonic, where it goes
+        // negative and the circulatory pitch stiffness turns restoring. Grows mildly in the dip.
+        let x_ac_mid = crate::physics::wing::flex_ac_from_mid_chord(inp.mach, spec.mac, spec.tan_sweep.abs());
+        let x_ea_mid = -a * b;
+        let mut e_ac = x_ac_mid - x_ea_mid;
+        if e_ac > 0.0 {
+            e_ac *= 1.0 + 0.12 * dip;
+        }
+        // Subsonic Theodorsen/Wagner fades to supersonic piston theory by Mach 1.35: no apparent
+        // mass, no wake lag (φ(0) = 1) and downwash taken at mid-chord instead of 3/4 chord.
+        let sub_t = ((inp.mach - 0.90) / 0.45).clamp(0.0, 1.0);
+        let sub_u = 1.0 - sub_t * sub_t * (3.0 - 2.0 * sub_t);
+        let pitch_arm = b * (0.5 * sub_u - a);
+        let phi0_eff = JONES_PHI0 + (1.0 - JONES_PHI0) * (1.0 - sub_u);
         // Past stall, differential lift slope dCl/dα collapses (separated flow), preventing false
         // torsional divergence / high-Hz buzz during high-AoA turns while keeping static normal-force bend.
         let el_frac = 1.0 - 0.80 * stall;
@@ -602,9 +674,12 @@ impl WingFlexState {
         let nc_damp_scale = (1.0 - 0.30 * dip) * (1.0 - 0.50 * stall);
 
         // 1. Assemble structural + apparent-mass matrices and strip-wise unsteady aerodynamic forces.
-        let mut m00 = spec.m_hh;
-        let mut m01 = spec.m_ha;
-        let mut m11 = spec.m_aa;
+        let ld = &inp.load;
+        let mut m00 = spec.m_hh + ld.dm_hh;
+        let mut m11 = spec.m_aa + ld.dm_aa;
+        // Keep the loaded structural mass matrix positive definite (m_ha² < 0.7225·m_hh·m_aa).
+        let max_ha = 0.85 * (m00 * m11).sqrt();
+        let mut m01 = (spec.m_ha + ld.dm_ha).clamp(-max_ha, max_ha);
 
         // Linearized aerodynamic damping contributions added to C_eff for unconditional stability.
         let mut c01 = 0.0;
@@ -642,13 +717,13 @@ impl WingFlexState {
         let mut k11 = k_aa_base * tan_scale_a;
 
         // Inertial G-load forcing from body acceleration minus gravity + implicit nonlinear residual.
-        let mut f0 = spec.m_g_h * inp.accel_n + rhs_nl_h;
-        let mut f1 = spec.m_g_a * inp.accel_n + rhs_nl_a;
+        let mut f0 = (spec.m_g_h + ld.dm_g_h) * inp.accel_n + ld.f_ext_h + rhs_nl_h;
+        let mut f1 = (spec.m_g_a + ld.dm_g_a) * inp.accel_n + ld.f_ext_a + rhs_nl_a;
 
         // Apparent mass coefficients per unit span (Theodorsen non-circulatory terms):
         //   L_nc  = -π ρ b² (ḧ - a b α̈ + U α̇)     (for h positive UP, α positive nose-up)
         //   M_nc  = -π ρ b² (-a b ḧ + b²(1/8 + a²) α̈ + U b (0.5 - a) α̇)
-        let am_coeff = PI * inp.rho * b * b;
+        let am_coeff = PI * inp.rho * b * b * sub_u;
 
         let mut aoa_num = 0.0;
         let mut aoa_den = 0.0;
@@ -666,9 +741,11 @@ impl WingFlexState {
             if u > 0.5 {
                 // Non-circulatory pitch-rate damping terms (strictly stabilizing, on LHS C_eff).
                 let c_nc_01 = am_coeff * u * phi_h * phi_a * dy;
-                let c_nc_11 = am_coeff * u * b * (0.5 - a) * phi_a * phi_a * dy * nc_damp_scale;
+                let c_nc_11 = am_coeff * u * pitch_arm * phi_a * phi_a * dy * nc_damp_scale;
                 c01 += c_nc_01;
                 c11 += c_nc_11;
+                // Supersonic piston-theory pitch damping about the elastic axis: ∫ (x − x_ea)² over the chord.
+                c11 += (1.0 - sub_u) * 0.5 * inp.rho * u * spec.mac * inp.cl_alpha * b * b * (1.0 / 3.0 + a * a) * phi_a * phi_a * dy;
 
                 // Sweep-bending aeroelastic twist: swept-back (+) washes out when bent up.
                 let alpha_sweep = -dphi_h * spec.tan_sweep * self.q[0];
@@ -678,7 +755,7 @@ impl WingFlexState {
 
                 // 3/4-chord effective downwash (positive = increases upward lift along +e_n):
                 // Static rigid AoA drives mean bend; elastic perturbation scales with `el_frac` (attached slope).
-                let w34 = u * (inp.alpha_rigid + el_frac * alpha_el) + el_frac * (-h_dot + b * (0.5 - a) * a_dot);
+                let w34 = u * (inp.alpha_rigid + el_frac * alpha_el) + el_frac * (-h_dot + pitch_arm * a_dot);
 
                 // Advance Jones 2-state Wagner lag analytically (exact exponential step).
                 let lam1 = JONES_E1 * u / b.max(0.05);
@@ -692,18 +769,18 @@ impl WingFlexState {
                 // Circulatory downwash = φ(0) * w_34(t) + wake memory from x1, x2.
                 // Split instantaneous φ(0) elastic terms into LHS C_eff / K_eff for unconditional stability,
                 // keeping wake memory and static rigid AoA on RHS.
-                let w_wake = JONES_C1 * lam1 * x1_new + JONES_C2 * lam2 * x2_new;
+                let w_wake = (JONES_C1 * lam1 * x1_new + JONES_C2 * lam2 * x2_new) * sub_u;
                 let lift_coeff_per_w = 0.5 * inp.rho * u * spec.mac * inp.cl_alpha; // q * c * cl_a / U
-                let inst_gain_el = lift_coeff_per_w * JONES_PHI0 * el_frac;
+                let inst_gain_el = lift_coeff_per_w * phi0_eff * el_frac;
 
                 // Instantaneous circulatory damping:
-                //   L_inst_vel = inst_gain_el * (-h_dot + b*(0.5 - a)*a_dot)
-                // Moving to LHS: +inst_gain_el * h_dot - inst_gain_el * b*(0.5 - a) * a_dot
+                //   L_inst_vel = inst_gain_el * (-h_dot + pitch_arm*a_dot)
+                // Moving to LHS: +inst_gain_el * h_dot - inst_gain_el * pitch_arm * a_dot
                 c00 += inst_gain_el * phi_h * phi_h * dy;
-                c01 += -inst_gain_el * b * (0.5 - a) * phi_h * phi_a * dy;
+                c01 += -inst_gain_el * pitch_arm * phi_h * phi_a * dy;
                 // Moment M_inst_vel = e_ac * L_inst_vel
                 c10 += e_ac * inst_gain_el * phi_a * phi_h * dy;
-                c11 += -e_ac * inst_gain_el * b * (0.5 - a) * phi_a * phi_a * dy;
+                c11 += -e_ac * inst_gain_el * pitch_arm * phi_a * phi_a * dy;
 
                 // Instantaneous circulatory elastic stiffness moved to LHS K_eff so 60 Hz stepping
                 // introduces ZERO artificial 1-tick phase-lag flutter:
@@ -716,7 +793,7 @@ impl WingFlexState {
                 k11 -= e_ac * k_inst * phi_a * phi_a * dy;
 
                 // Remaining circulatory lift (rigid AoA + lagged Wagner wake memory).
-                let l_circ_rhs = lift_coeff_per_w * (JONES_PHI0 * u * inp.alpha_rigid + w_wake);
+                let l_circ_rhs = lift_coeff_per_w * (phi0_eff * u * inp.alpha_rigid + w_wake);
                 // Control-surface pitching moment + airfoil camber zero-lift moment about EA.
                 let m_ctrl = q_dyn * spec.mac * spec.mac * (inp.cm_control + cm0_fade);
 
@@ -724,8 +801,8 @@ impl WingFlexState {
                 f1 += (e_ac * l_circ_rhs + m_ctrl) * phi_a * dy;
 
                 // Accumulate span-weighted elastic AoA feedback (weighted by lift effectiveness).
-                let w_eff_el = (JONES_PHI0 * el_frac * (u * alpha_el - h_dot + b * (0.5 - a) * a_dot)
-                    + (w_wake - (1.0 - JONES_PHI0) * u * inp.alpha_rigid))
+                let w_eff_el = (phi0_eff * el_frac * (u * alpha_el - h_dot + pitch_arm * a_dot)
+                    + (w_wake - (1.0 - phi0_eff) * u * inp.alpha_rigid))
                     / u;
                 aoa_num += w_eff_el * dy;
                 aoa_den += dy;
@@ -906,7 +983,6 @@ mod tests {
             m_dd: 0.80,
             cm0: 0.0,
             lift_share: 10000.0,
-            prebend_h: 0.0,
         }
     }
 
@@ -932,6 +1008,7 @@ mod tests {
             cm_control: 0.0,
             accel_n: 0.0,
             stiffness_scale: 1.0,
+            load: FlexPanelLoad::default(),
         };
         for _ in 0..800 {
             st_low.step(&spec, &inp_low);
@@ -968,6 +1045,7 @@ mod tests {
                 cm_control: 0.0,
                 accel_n: 0.0,
                 stiffness_scale: 1.0,
+                load: FlexPanelLoad::default(),
             };
             let mut early_max = 0.0f64;
             let mut late_max = 0.0f64;
@@ -1016,6 +1094,7 @@ mod tests {
                 cm_control: 0.0,
                 accel_n: 0.0,
                 stiffness_scale: 1.0,
+                load: FlexPanelLoad::default(),
             };
             let mut late = 0.0f64;
             for i in 0..600 {
@@ -1047,6 +1126,7 @@ mod tests {
             cm_control: -0.12,
             accel_n: 0.0,
             stiffness_scale: 1.0,
+            load: FlexPanelLoad::default(),
         };
         let mut fb = FlexAeroFeedback::default();
         for _ in 0..300 {
@@ -1073,6 +1153,7 @@ mod tests {
                 cm_control: 0.0,
                 accel_n: 0.0,
                 stiffness_scale: 1.0,
+                load: FlexPanelLoad::default(),
             };
             let mut fb = FlexAeroFeedback::default();
             for _ in 0..300 {
@@ -1102,6 +1183,7 @@ mod tests {
             cm_control: 0.0,
             accel_n: -9.81,
             stiffness_scale: 1.0,
+            load: FlexPanelLoad::default(),
         };
         for _ in 0..300 {
             st.step(&spec, &ground);
@@ -1133,6 +1215,7 @@ mod tests {
             cm_control: 0.0,
             accel_n: -30.0,
             stiffness_scale: 1.0,
+            load: FlexPanelLoad::default(),
         };
         for _ in 0..600 {
             st.step(&spec, &inp);
@@ -1164,6 +1247,7 @@ mod tests {
             cm_control: 0.0,
             accel_n: -9.81,
             stiffness_scale: 1.0,
+            load: FlexPanelLoad::default(),
         };
         let (mut min_aoa, mut max_aoa) = (f64::MAX, f64::MIN);
         for i in 0..480 {
@@ -1253,11 +1337,11 @@ mod tests {
                 let alpha_rigid = 0.04; // ~2.3 deg cruise/turn
                 let fb_in = st_in.step(&sp_in, &FlexInput {
                     dt, rho: 1.225, mach: speed / 340.0, speed, alpha_rigid, cl_alpha: 3.2,
-                    stall: 0.0, cm_control: 0.0, accel_n, stiffness_scale: 1.0,
+                    stall: 0.0, cm_control: 0.0, accel_n, stiffness_scale: 1.0, load: FlexPanelLoad::default(),
                 });
                 let fb_out = st_out.step(&sp_out, &FlexInput {
                     dt, rho: 1.225, mach: speed / 340.0, speed, alpha_rigid, cl_alpha: 3.2,
-                    stall: 0.0, cm_control: 0.0, accel_n, stiffness_scale: 1.0,
+                    stall: 0.0, cm_control: 0.0, accel_n, stiffness_scale: 1.0, load: FlexPanelLoad::default(),
                 });
                 let q = 0.5 * 1.225 * speed * speed;
                 let lift = 2.0 * q * 3.2 * (p_in.area * (alpha_rigid + fb_in.delta_aoa) + p_out.area * (alpha_rigid + fb_out.delta_aoa));
@@ -1325,6 +1409,7 @@ mod tests {
             cm_control: 0.0,
             accel_n: -8.0 * 9.81,
             stiffness_scale: 1.0,
+            load: FlexPanelLoad::default(),
         };
         let (mut lo, mut hi) = (f64::MAX, f64::MIN);
         for i in 0..360 {
@@ -1343,17 +1428,205 @@ mod tests {
         let mut spec = test_wing(5.0, 1.5, 4.0e4, 2.0e5, 30.0, 0.1, -0.2, 0.3);
         spec.lift_share = 50_000.0;
         spec.h_soft_limit = 0.40;
-        let s0 = spec.static_state(0.0, 1.0);
+        let s0 = spec.static_state(0.0, 1.0, FlexPanelLoad::default());
         assert_eq!(s0.q, [0.0, 0.0]);
-        let s1 = spec.static_state(1.0, 1.0);
-        let s5 = spec.static_state(5.0, 1.0);
-        let s5_stiff = spec.static_state(5.0, 2.0);
-        let s_neg = spec.static_state(-2.0, 1.0);
+        let s1 = spec.static_state(1.0, 1.0, FlexPanelLoad::default());
+        let s5 = spec.static_state(5.0, 1.0, FlexPanelLoad::default());
+        let s5_stiff = spec.static_state(5.0, 2.0, FlexPanelLoad::default());
+        let s_neg = spec.static_state(-2.0, 1.0, FlexPanelLoad::default());
         assert!(s1.q[0] > 0.05 && s5.q[0] > s1.q[0], "higher G must bend more: s1={}, s5={}", s1.q[0], s5.q[0]);
         assert!(s5_stiff.q[0] < s5.q[0], "higher stiffness must bend less: stiff={}, base={}", s5_stiff.q[0], s5.q[0]);
         assert!(s_neg.q[0] < 0.0, "negative G must bend downward: {}", s_neg.q[0]);
         // Vertical fin ignores symmetric G-load preview.
         spec.e_n = v3(0.0, 1.0, 0.0);
-        assert_eq!(spec.static_state(5.0, 1.0).q, [0.0, 0.0]);
+        assert_eq!(spec.static_state(5.0, 1.0, FlexPanelLoad::default()).q, [0.0, 0.0]);
+    }
+
+    /// Settle `spec` under `inp` with `load` and return the final `[q_h, q_a]`.
+    fn settle(spec: &WingFlexSpec, inp: FlexInput, load: FlexPanelLoad) -> [f64; 2] {
+        let mut st = WingFlexState::default();
+        let inp = FlexInput { load, ..inp };
+        for _ in 0..900 {
+            st.step(spec, &inp);
+        }
+        st.q
+    }
+
+    fn rest_input() -> FlexInput {
+        FlexInput {
+            dt: 1.0 / 60.0,
+            rho: 1.225,
+            mach: 0.0,
+            speed: 0.0,
+            alpha_rigid: 0.0,
+            cl_alpha: 5.5,
+            stall: 0.0,
+            cm_control: 0.0,
+            accel_n: -9.81,
+            stiffness_scale: 1.0,
+            load: FlexPanelLoad::default(),
+        }
+    }
+
+    #[test]
+    fn carried_mass_droops_relieves_lift_lowers_frequency_and_twists_by_chord_position() {
+        // Zero static unbalance so any twist comes from the carried mass alone.
+        let spec = test_wing(6.0, 1.4, 1.2e4, 2.5e4, 30.0, 0.0, -0.2, 0.0);
+        // test_wing axes: e_s = +y, e_u = +x, e_n = -z; root at s = 0.5, elastic axis at u = 0.
+        let at = |s: f64, u: f64, n: f64| v3(u, s, -n);
+        let load_at = |p: V3| {
+            let mut l = FlexPanelLoad::default();
+            spec.add_point_mass(&mut l, 300.0, p, 0.2);
+            l
+        };
+        let outboard = load_at(at(5.0, 0.0, 0.0));
+        assert!(outboard.dm_hh > 0.0 && outboard.dm_g_h > 0.0 && outboard.dm_ha.abs() < 1e-9);
+
+        let ground = rest_input();
+        let bare = settle(&spec, ground, FlexPanelLoad::default());
+        let loaded = settle(&spec, ground, outboard);
+        assert!(loaded[0] < bare[0] - 0.02, "outboard mass must droop the wing more: bare={}, loaded={}", bare[0], loaded[0]);
+
+        // Upward lift in moderate cruise (well under the tip cap): the carried mass's weight relieves the bend.
+        let flight = FlexInput { speed: 60.0, mach: 0.18, alpha_rigid: 0.05, ..ground };
+        let lift_bare = settle(&spec, flight, FlexPanelLoad::default());
+        let lift_loaded = settle(&spec, flight, outboard);
+        assert!(lift_bare[0] > 0.05 && lift_loaded[0] < lift_bare[0] - 0.02, "inertial relief: bare={}, loaded={}", lift_bare[0], lift_loaded[0]);
+
+        // Free bending vibration: zero crossings over 3 s fall with the added mass.
+        let crossings = |load: FlexPanelLoad| {
+            let mut st = WingFlexState { q: [0.05, 0.0], ..Default::default() };
+            let inp = FlexInput { accel_n: 0.0, load, ..ground };
+            let mut n = 0;
+            for _ in 0..180 {
+                let before = st.q[0];
+                st.step(&spec, &inp);
+                n += (before.signum() != st.q[0].signum()) as u32;
+            }
+            n
+        };
+        let (n_bare, n_loaded) = (crossings(FlexPanelLoad::default()), crossings(outboard));
+        assert!(n_loaded + 2 < n_bare, "added mass must lower the bending frequency: bare={n_bare}, loaded={n_loaded}");
+
+        // Weight ahead of the elastic axis pitches the wing nose-down, aft of it nose-up.
+        let fwd = settle(&spec, ground, load_at(at(5.0, 0.5, 0.0)));
+        let aft = settle(&spec, ground, load_at(at(5.0, -0.5, 0.0)));
+        assert!(fwd[1] < -1e-3 && aft[1] > 1e-3, "twist follows chord position: fwd={}, aft={}", fwd[1], aft[1]);
+    }
+
+    #[test]
+    fn local_forces_bend_and_twist_the_wing() {
+        let spec = test_wing(6.0, 1.4, 1.2e4, 2.5e4, 30.0, 0.0, -0.2, 0.0);
+        let at = |s: f64, u: f64, n: f64| v3(u, s, -n);
+        let ground = rest_input();
+        let bare = settle(&spec, ground, FlexPanelLoad::default());
+
+        // Landing-gear wheel at mid-span pushed up by the ground (+e_n).
+        let mut wheel = FlexPanelLoad::default();
+        spec.add_local_force(&mut wheel, spec.e_n * 20_000.0, at(3.5, 0.0, -0.6));
+        let q = settle(&spec, ground, wheel);
+        assert!(q[0] > 0.0 && q[0] > bare[0] + 0.05, "upward wheel force must bend the wing up: bare={}, wheel={}", bare[0], q[0]);
+
+        // Forward thrust on an underwing pod (dn < 0) pitches the wing nose-up.
+        let mut pod = FlexPanelLoad::default();
+        spec.add_local_force(&mut pod, spec.e_u * 5_000.0, at(4.0, 0.8, -0.8));
+        let q = settle(&spec, FlexInput { accel_n: 0.0, ..ground }, pod);
+        assert!(q[1] > 1e-3, "underwing thrust must twist nose-up: q_a={}", q[1]);
+
+        // Nothing finite to add: no load.
+        let mut none = FlexPanelLoad::default();
+        spec.add_local_force(&mut none, v3(f64::NAN, 0.0, 0.0), at(3.0, 0.0, 0.0));
+        spec.add_point_mass(&mut none, -5.0, at(3.0, 0.0, 0.0), 0.0);
+        assert_eq!((none.f_ext_h, none.f_ext_a, none.dm_hh), (0.0, 0.0, 0.0));
+    }
+    #[test]
+    fn supersonic_ac_shift_stabilizes_past_transonic_bucket() {
+        use crate::physics::wing::{flex_ac_from_mid_chord, flex_lift_slope, Panel, Role, AEROFOILS};
+        use crate::voxel::Grid;
+
+        let mac = 2.5;
+        assert!((flex_ac_from_mid_chord(0.5, mac, 1.0) - 0.25 * mac).abs() < 1e-12);
+        assert!(flex_ac_from_mid_chord(1.8, mac, 1.0).abs() < 1e-12, "AC at mid-chord once the leading edge is supersonic");
+        // Continuous through Mach 1.
+        assert!((flex_ac_from_mid_chord(1.0 - 1e-9, mac, 1.0) - flex_ac_from_mid_chord(1.0, mac, 1.0)).abs() < 1e-6);
+
+        // 45 deg swept biconvex wing: 4 m semispan, 2.5 m chord, 1 voxel thick.
+        let (span_vox, chord_vox) = (16usize, 10usize);
+        let dims = [span_vox + 2, 3, chord_vox + 2];
+        let n = dims[0] * dims[1] * dims[2];
+        let mut fill = vec![0.0f32; n];
+        let mut owner = vec![crate::voxel::EMPTY; n];
+        let mut cells = Vec::new();
+        for x in 1..=span_vox {
+            for z in 0..chord_vox {
+                let idx = z * dims[1] * dims[0] + x;
+                fill[idx] = 1.0;
+                owner[idx] = 0;
+                cells.push(idx);
+            }
+        }
+        let grid = Grid { min: [0, 0, 0], dims, fill, owner, solids: Vec::new(), moving: Default::default(), blades: Default::default(), missing: Default::default() };
+        let b = span_vox as f64 * VOXEL_M;
+        let foil = AEROFOILS.iter().position(|f| f.id == "biconvex4").unwrap();
+        let panel = Panel {
+            cells,
+            role: Role::None,
+            n: v3(0.0, 0.0, -1.0),
+            u: v3(1.0, 0.0, 0.0),
+            s: v3(0.0, 1.0, 0.0),
+            b,
+            mac,
+            area: b * mac,
+            taper: 0.3,
+            tan_sweep: 1.0,
+            centroid: v3(0.5 * mac, 0.5 * b, 0.0),
+            ar: 2.8,
+            root_covered: 1.0,
+            tip_covered: 0.0,
+            tip_next: None,
+            fwd: Vec::new(),
+            aft: Vec::new(),
+            interference: 1.0,
+            ctrl_sign: 1.0,
+            foil,
+        };
+        let spec = WingFlexSpec::from_panel(&panel, &grid, &|_| 10.0, 15_000.0, 2.0 * panel.area, b, 0.0);
+        assert!(spec.active);
+
+        // Sea-level and high-altitude supersonic dashes.
+        for &(rho, a_snd) in &[(1.225, 340.0), (0.41, 299.5)] {
+            for &mach in &[1.6, 1.8, 2.0] {
+                let cl_alpha = flex_lift_slope(&panel, mach);
+                assert!(cl_alpha > 1.0 && cl_alpha < 4.0, "supersonic slope at M{mach}: {cl_alpha}");
+                let mut st = WingFlexState { q: [0.05, 0.01], ..Default::default() };
+                let inp = FlexInput {
+                    dt: 1.0 / 60.0,
+                    rho,
+                    mach,
+                    speed: mach * a_snd,
+                    alpha_rigid: 0.03,
+                    cl_alpha,
+                    stall: 0.0,
+                    cm_control: 0.0,
+                    accel_n: -9.81,
+                    stiffness_scale: 1.0,
+                    load: FlexPanelLoad::default(),
+                };
+                let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+                for i in 0..600 {
+                    st.step(&spec, &inp);
+                    assert!(st.q[0].is_finite() && st.q[1].is_finite());
+                    if i >= 480 {
+                        for d in 0..2 {
+                            lo[d] = lo[d].min(st.q[d]);
+                            hi[d] = hi[d].max(st.q[d]);
+                        }
+                    }
+                }
+                assert!(st.flutter < 1.0, "no flutter at M{mach} rho {rho}: {}", st.flutter);
+                assert!(hi[0] - lo[0] < 1e-3 && hi[1] - lo[1] < 1e-4, "must settle at M{mach} rho {rho}: h [{:.5}, {:.5}], a [{:.6}, {:.6}]", lo[0], hi[0], lo[1], hi[1]);
+                assert!(st.q[0].abs() < spec.h_soft_limit && st.q[1].abs() < spec.a_soft_limit, "static bend within limits at M{mach}: {:?}", st.q);
+            }
+        }
     }
 }

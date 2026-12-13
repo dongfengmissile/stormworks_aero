@@ -37,7 +37,12 @@ pub struct PropLive {
     /// Blade pitch −1..1 (blade angle 0.75·pitch rad, as drawn) and the cyclic inputs.
     pub pitch: f64,
     pub cyclic: [f64; 2],
+    /// Blades still on (`OFF_PROP_ACTIVE`), of the part's `total_blades` slots: `active_mask`
+    /// bit i is slot i, at `angle + i·2π/total_blades` (`OFF_PROP_ANGLE`, rad).
     pub blades: u32,
+    pub total_blades: u32,
+    pub active_mask: u32,
+    pub angle: f64,
     pub length: f64,
     pub reversed: bool,
     /// The hinge turns the hub against the shaft speed's sign (`blur::hinge_against`).
@@ -235,7 +240,7 @@ impl Model {
     /// `max_force/1000 · blades/8` (blade parts), shaft torque = blade torque × `rotation_speed`.
     pub fn prop_load(&self, k: usize, blades: u32) -> f64 {
         let d = &self.props[k].def;
-        let mass = d.max_force / 1000.0 * blades.clamp(2, 8) as f64 / 8.0;
+        let mass = d.max_force / 1000.0 * blades.clamp(1, 8) as f64 / 8.0;
         let inertia = if self.props[k].airscrew { SHAFT_INERTIA } else { ROTOR_SHAFT_INERTIA };
         if mass > 0.0 {
             d.rotation_speed / (60.0 * 2.0 * PI * inertia * mass)
@@ -280,7 +285,18 @@ impl Model {
             wind: V3::ZERO,
         };
         lb.vel = lb.dir_to_world(u.axis).norm() * speed;
-        let s = PropLive { w: rps / u.def.rotation_speed, pitch, cyclic: [0.0; 2], blades, length, reversed: false, flip: false };
+        let s = PropLive {
+            w: rps / u.def.rotation_speed,
+            pitch,
+            cyclic: [0.0; 2],
+            blades,
+            total_blades: blades,
+            active_mask: (1u32 << blades.clamp(1, 8)) - 1,
+            angle: 0.0,
+            length,
+            reversed: false,
+            flip: false,
+        };
         // Bisect the inflow: more inflow, less thrust, so `v_target − v` falls with v. (Fixed-point
         // iteration oscillates near zero thrust.)
         let vtip = 2.0 * PI * rps * self.prop_geom(k, blades, length).radius;
@@ -304,7 +320,7 @@ impl Model {
             radius: d.radius * s,
             hub: d.root * s,
             chord: d.chord * s * self.props[k].width,
-            blades: blades.clamp(2, 8),
+            blades: blades.clamp(1, 8),
             foil: if self.props[k].airscrew { 2 } else { 4 }, // NACA 2412 propellers, NACA 0012 rotors
             propeller: self.props[k].airscrew,
             hub_type: self.props[k].hub_type,
@@ -363,10 +379,43 @@ impl Model {
         // The thrust and coning act along `axis`, which is the part's shaft turned round when reversed.
         let cone = geom.coning(f.thrust, flow.omega, 9.81 * axis.y);
         let turn = if s.reversed { -1.0 } else { 1.0 };
+        let (mut force, mut moment) = (f.force, f.moment);
+        // Blades lost unevenly: the rest whirl the hub round with the spin (their centrifugal pull)
+        // and lift on one side of it. The averaged-over-a-turn model above has neither.
+        if s.total_blades >= 2 && s.blades > 0 && s.blades < s.total_blades && flow.omega > 0.5 {
+            let (mut ux, mut uz) = (0.0f64, 0.0f64);
+            let step = std::f64::consts::TAU / s.total_blades as f64;
+            for i in 0..s.total_blades {
+                if (s.active_mask & (1u32 << i)) != 0 {
+                    let psi = s.angle + i as f64 * step;
+                    ux += psi.cos();
+                    uz += psi.sin();
+                }
+            }
+            if ux.hypot(uz) > 1e-4 {
+                let mut ex_w = lb.dir_to_world(u.ex).reject(axis);
+                if ex_w.len() < 1e-6 {
+                    let t = if axis.x.abs() < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 1.0, 0.0) };
+                    ex_w = t.reject(axis);
+                }
+                let ex_w = ex_w.norm();
+                let ez_w = axis.cross(ex_w);
+                let u_world = ex_w * ux + ez_w * uz;
+                // Blade first mass moment from the Lock-number blade (`prop::LOCK_NUMBER` ~ 8), capped
+                // at 2.5 g of the airframe so a light build is shaken, not thrown.
+                let s_blade = 1.5 * (1.225 * 2.0 * PI * geom.chord * geom.radius.powi(3) / 8.0);
+                let f_cf_raw = s_blade * flow.omega * flow.omega * u_world.len();
+                let f_cf_cap = 2.5 * 9.81 * self.mass.max(50.0);
+                force = force + u_world.norm() * f_cf_raw.min(f_cf_cap);
+                let m_asym_raw = (u_world * (0.7 * geom.radius)).cross(axis * (f.thrust / s.blades as f64));
+                let m_cap = f_cf_cap * geom.radius.max(0.5);
+                moment = moment + if m_asym_raw.len() > m_cap { m_asym_raw.norm() * m_cap } else { m_asym_raw };
+            }
+        }
         PropOut {
-            force: f.force,
+            force,
             at,
-            moment: f.moment,
+            moment,
             axial: axis * f.moment.dot(axis),
             thrust: f.thrust,
             torque: f.torque,

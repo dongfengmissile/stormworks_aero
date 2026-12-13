@@ -100,8 +100,17 @@ pub struct Designations {
     pub stiffness: HashMap<[i32; 3], f64>,
     /// Rotor lag damping by position, x the hub's own (`lag::Params`).
     pub lag_damping: HashMap<[i32; 3], f64>,
-    /// Static vehicle-wide wing pre-bend ratio at 0G (fraction of full wing span; negative = droop).
-    pub flex_prebend: f64,
+    /// Vehicle-wide wing stiffness, x the default (None: 1x).
+    pub flex_stiffness: Option<f64>,
+    /// Aircraft Propeller look and thrust line by position.
+    pub prop_styles: HashMap<[i32; 3], crate::marks::PropStyle>,
+}
+
+impl Designations {
+    /// Wing stiffness multiplier (`marks::FLEX_STIFFNESS_RANGE`).
+    pub fn flex_stiffness(&self) -> f64 {
+        self.flex_stiffness.unwrap_or(1.0).clamp(0.1, 3.0)
+    }
 }
 
 /// Whole wings: union of panels with face-adjacent cells (a wing and the surfaces hinged on it).
@@ -131,7 +140,7 @@ fn aero_to_grid(p: V3) -> V3 {
     v3(p.y, -p.z, p.x)
 }
 
-fn grid_to_aero(g: V3) -> V3 {
+pub(crate) fn grid_to_aero(g: V3) -> V3 {
     v3(g.z, g.x, -g.y)
 }
 
@@ -150,6 +159,10 @@ impl LiveBody {
     /// Grid metres (the vehicle file's voxel·0.25 frame) of a world point: inverse of `to_world` before the aero map.
     pub fn world_to_grid(&self, w: V3) -> V3 {
         self.world_dir_to_grid(w - self.trans) + self.origin
+    }
+    /// Aero-frame model point of a world point: inverse of `to_world`.
+    pub fn to_aero(&self, w: V3) -> V3 {
+        grid_to_aero(self.world_to_grid(w))
     }
     pub fn world_dir_to_grid(&self, w: V3) -> V3 {
         v3(self.rot[0].dot(w), self.rot[1].dot(w), self.rot[2].dot(w))
@@ -328,6 +341,10 @@ pub struct Model {
     pub flex_rides: Vec<FlexRide>,
     /// Control surfaces (flaps, ailerons, slats) that deform continuously along their parent wing's curve.
     pub flex_followers: Vec<FlexFollower>,
+    /// Wing stiffness multiplier (`Designations::flex_stiffness`).
+    pub flex_stiffness: f64,
+    /// Per body: dry mass (kg) and centroid (aero frame as built), for wing-flex carried loads.
+    pub flex_body_dry: Vec<(f64, V3)>,
 }
 
 /// A body without lifting panels (a landing gear leg, a door, anything on a pivot) as its own
@@ -595,11 +612,21 @@ impl Model {
                 // A tilted mast turns the shaft and the cyclic axes with it, about its base.
                 let (lo, hi) = crate::marks::MAST_TILT_RANGE;
                 let tilt = des.tilts.get(&c.pos).filter(|_| def.rotor()).map_or(0.0, |&d| d.clamp(lo as f64, hi as f64));
-                let lean = |p: V3| crate::rotor::bladepose::mast_lean(p, tilt);
+                // An Aircraft Propeller's thrust line offset turns it the same way about its base;
+                // the vehicle's up and right in the part frame are columns of `r` (orthogonal).
+                let turn = des.prop_styles.get(&c.pos).filter(|s| (s.side, s.down) != (0, 0) && crate::marks::aircraft_propeller(&c.def)).map(|s| {
+                    let (up, right) = (v3(r[1], r[4], r[7]).norm(), v3(r[0], r[3], r[6]).norm());
+                    crate::rotor::bladepose::thrust_turn(up, right, s.side as f64 / 10.0, s.down as f64 / 10.0)
+                });
+                let lean = |p: V3| match turn {
+                    Some(e) => e[0] * p.x + e[1] * p.y + e[2] * p.z,
+                    None => crate::rotor::bladepose::mast_lean(p, tilt),
+                };
+                let hub = v3(0.0, def.mast_base, 0.0) + lean(v3(0.0, def.blade_height - def.mast_base, 0.0));
                 Some(PropUnit {
                     comp: i,
                     body: c.body,
-                    hub: grid_to_aero(pos + dir(crate::rotor::bladepose::mast_hub(def.blade_height, def.mast_base, tilt))),
+                    hub: grid_to_aero(pos + dir(hub)),
                     axis: grid_to_aero(dir(lean(def.axis))),
                     ex: grid_to_aero(dir(lean(v3(1.0, 0.0, 0.0)))),
                     ez: grid_to_aero(dir(lean(v3(0.0, 0.0, 1.0)))),
@@ -649,6 +676,8 @@ impl Model {
             flex_voxels: fb.voxels,
             flex_rides: fb.rides,
             flex_followers: fb.followers,
+            flex_stiffness: des.flex_stiffness(),
+            flex_body_dry: fb.body_dry,
         }
     }
 

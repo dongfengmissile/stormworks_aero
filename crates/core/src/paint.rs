@@ -59,6 +59,10 @@ pub type ChunkTransform = unsafe fn(
     &mut [f32; 16],
 ) -> (usize, u32, u32, *const f32, *const f32, *const f32, bool);
 pub static CHUNK_TRANSFORM: OnceLock<ChunkTransform> = OnceLock::new();
+/// Optional index-run remapper `(orig_mesh, orig_vbo, first, count) -> (new_first, new_count)`
+/// used when `CHUNK_TRANSFORM` substitutes a subdivided shadow IBO for greedy-meshed wings.
+pub type ChunkRemapRun = unsafe fn(usize, u32, u32, u32) -> Option<(u32, u32)>;
+pub static CHUNK_REMAP_RUN: OnceLock<ChunkRemapRun> = OnceLock::new();
 /// Optional once-per-presented-frame hook invoked by `new_frame()`.
 pub static ON_NEW_FRAME: OnceLock<fn()> = OnceLock::new();
 /// Whether flight paint shows now (the aero plugin: its flight model on and F9 open).
@@ -70,11 +74,11 @@ fn flight_shown() -> bool {
 
 /// The block paint in the game render (workbench and flight). Failure only loses the paint.
 pub unsafe fn install() {
-    let at = crate::state::MODULE_BASE.load(Ordering::SeqCst) + crate::offsets::RVA_CHUNK_DRAW;
-    if !crate::hook::verify(at, &crate::offsets::CHUNK_DRAW_PROLOGUE) {
-        log_line(&format!("opaque_chunk_draw_item prologue mismatch at {at:#x}; blocks not painted"));
+    let Some(rva) = crate::addrs::get().chunk_draw else {
+        log_line("opaque_chunk_draw_item not resolved; blocks not painted");
         return;
-    }
+    };
+    let at = crate::state::MODULE_BASE.load(Ordering::SeqCst) + rva;
     // Batches the paint's draws (`draw_elements_detour`); without it each run is its own draw.
     let gl32 = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(c"opengl32.dll".as_ptr().cast());
     let de = if gl32.is_null() { None } else { windows_sys::Win32::System::LibraryLoader::GetProcAddress(gl32, c"glDrawElements".as_ptr().cast()) };
@@ -566,7 +570,9 @@ pub unsafe extern "system" fn chunk_draw_detour(
     if !bench && !flight {
         return;
     }
-    let _ = std::panic::catch_unwind(|| paint(orig, bench, flight, a1, mesh, first, count, m, mp, mn, light, c1, c2, c3, preview, force, no_replace, a15, wire));
+    let _ = std::panic::catch_unwind(|| {
+        paint(orig, bench, flight, a1, mesh, first, count, m, mp, mn, mesh_arg, m_arg, mp_arg, mn_arg, light, c1, c2, c3, preview, force, no_replace, a15, wire)
+    });
 }
 
 fn log_once_gl() {
@@ -600,9 +606,13 @@ unsafe fn paint(
     mesh: usize,
     first: u32,
     count: u32,
-    m: *const f32,
-    mp: *const f32,
-    mn: *const f32,
+    _m: *const f32,
+    _mp: *const f32,
+    _mn: *const f32,
+    draw_mesh: usize,
+    draw_m: *const f32,
+    draw_mp: *const f32,
+    draw_mn: *const f32,
     light: f32,
     c1: u32,
     c2: u32,
@@ -683,24 +693,47 @@ unsafe fn paint(
         return;
     }
     let Some(gl) = gl else { return };
+    let subdivided = draw_mesh != mesh && read_u32_at(draw_mesh + MESH_IBO) != ibo;
+    let orig_vbo = if subdivided { read_u32_at(mesh + MESH_VBO) } else { 0 };
     let mut prev = 0i32;
     (gl.get_integerv)(GL_DEPTH_FUNC, &mut prev);
     // Same program and inputs give identical depth: LEQUAL lets the red pass over the game's own draw.
     (gl.depth_func)(GL_LEQUAL);
     N_PAINTED.fetch_add(1, Ordering::Relaxed);
+    let mut remapped_firsts: Vec<u32> = Vec::new();
+    let mut remapped_counts: Vec<i32> = Vec::new();
     for g in runs.iter() {
+        let (firsts, counts): (&[u32], &[i32]) = if subdivided {
+            let Some(&remap) = CHUNK_REMAP_RUN.get() else { continue };
+            remapped_firsts.clear();
+            remapped_counts.clear();
+            for (&f, &n) in g.firsts.iter().zip(&g.counts) {
+                if let Some((nf, nn)) = remap(mesh, orig_vbo, f, n as u32) {
+                    if nn > 0 {
+                        remapped_firsts.push(nf);
+                        remapped_counts.push(nn as i32);
+                    }
+                }
+            }
+            if remapped_firsts.is_empty() {
+                continue;
+            }
+            (&remapped_firsts, &remapped_counts)
+        } else {
+            (&g.firsts, &g.counts)
+        };
         let draw = |f: u32, n: i32| {
             if g.col == 0 {
                 // Grid lines: drawn as the game did, over the paint.
-                orig(a1, mesh, f, n as u32, m, mp, mn, light, c1, c2, c3, preview, force, no_replace, a15, wire);
+                orig(a1, draw_mesh, f, n as u32, draw_m, draw_mp, draw_mn, light, c1, c2, c3, preview, force, no_replace, a15, wire);
             } else {
-                orig(a1, mesh, f, n as u32, m, mp, mn, light, g.col, c2, c3, preview, 1, no_replace, a15, wire);
+                orig(a1, draw_mesh, f, n as u32, draw_m, draw_mp, draw_mn, light, g.col, c2, c3, preview, 1, no_replace, a15, wire);
             }
         };
         let mut from = 0;
-        if batched && g.firsts.len() > 1 && BATCH_OK.load(Ordering::Relaxed) {
-            MULTI.with(|q| q.set((g.firsts.as_ptr(), g.counts.as_ptr(), g.firsts.len())));
-            draw(g.firsts[0], g.counts[0]);
+        if batched && firsts.len() > 1 && BATCH_OK.load(Ordering::Relaxed) {
+            MULTI.with(|q| q.set((firsts.as_ptr(), counts.as_ptr(), firsts.len())));
+            draw(firsts[0], counts[0]);
             if MULTI.with(|q| q.replace(NO_MULTI)).2 == 0 {
                 continue;
             }
@@ -709,8 +742,8 @@ unsafe fn paint(
             log_line("paint: batched draw did not reach glDrawElements; drawing runs one by one");
             from = 1;
         }
-        for i in from..g.firsts.len() {
-            draw(g.firsts[i], g.counts[i]);
+        for i in from..firsts.len() {
+            draw(firsts[i], counts[i]);
         }
     }
     (gl.depth_func)(prev as u32);

@@ -149,3 +149,20 @@ mod tests {
         assert!(len(sub(back.p([0.4, 0.5, 0.6]), [0.4, 0.5, 0.6])) < 1e-12);
     }
 }
+
+/// Where a ray from `o` along `dir` meets a triangle (either side): its distance in `dir`s and
+/// the hit's barycentric weights of corners 1 and 2.
+pub fn ray_triangle(o: V3, dir: V3, p: [V3; 3]) -> Option<(f64, f64, f64)> {
+    let (e1, e2) = (sub(p[1], p[0]), sub(p[2], p[0]));
+    let h = cross(dir, e2);
+    let a = dot(e1, h);
+    if a.abs() < 1e-12 {
+        return None;
+    }
+    let s = sub(o, p[0]);
+    let u = dot(s, h) / a;
+    let q = cross(s, e1);
+    let v = dot(dir, q) / a;
+    let t = dot(e2, q) / a;
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0).then_some((t, u, v))
+}

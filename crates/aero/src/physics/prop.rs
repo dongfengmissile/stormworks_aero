@@ -372,6 +372,11 @@ pub const ROTOR_TWIST: f64 = -10.0 * PI / 180.0;
 pub fn rotor_twist(r: f64, radius: f64, hub: f64) -> f64 {
     ROTOR_TWIST * (r - 0.75 * radius) / (radius - hub).max(1e-6)
 }
+/// A propeller blade's helical twist at radius `r` (rad, nose up positive): a constant geometric
+/// pitch for the design pitch at 0.75 R, zero there.
+pub fn prop_twist(r: f64, radius: f64) -> f64 {
+    (0.75 * radius * DESIGN_PITCH.tan() / r.max(1e-6)).atan() - DESIGN_PITCH
+}
 /// Hub springs, as the blades' flap frequency ratio squared less one, ν_β² − 1 (Padfield,
 /// Helicopter Flight Dynamics: Puma 0.052 articulated, Lynx 0.193 and Bo 105 0.248 hingeless). With
 /// the Lock number below the hub's moment is (N/2)·(ν_β² − 1)·I_b·Ω² per radian of disc tilt.
@@ -451,7 +456,7 @@ impl Prop {
 
     fn twist(&self, r: f64) -> f64 {
         if self.propeller {
-            (0.75 * self.radius * DESIGN_PITCH.tan() / r).atan() - DESIGN_PITCH
+            prop_twist(r, self.radius)
         } else {
             rotor_twist(r, self.radius, self.hub)
         }

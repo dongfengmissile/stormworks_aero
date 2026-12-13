@@ -515,6 +515,24 @@ impl Overlay {
             saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, setting(S_VRS), (props.0 && host, props.1 && vehicle), Some(&mut sw.vrs));
             saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut sw.ground));
             saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut sw.jet));
+            saved |= setting_row(
+                ui,
+                1,
+                "Wing flexibility & flutter",
+                "Bend and twist wings under lift, G-loads, touchdown bounce, and flutter.",
+                &crate::game::flight::WING_FLEX,
+                (true, false),
+                None,
+            );
+            saved |= setting_row(
+                ui,
+                2,
+                "Wing flex affects flight",
+                "Wing bending, twisting, and flutter affect lift, roll control, and handling.",
+                setting(S_FLEX_AERO),
+                (fly.0 && host && on(&crate::game::flight::WING_FLEX), false),
+                None,
+            );
             const G_TIP: &str = "Simulate G-force vision effects, blackout, and damage on seated players.";
             saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(S_GFORCE), (fly.0 && host, false), None);
         }
@@ -551,67 +569,6 @@ impl Overlay {
             saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::game::hooks::JET_SMOKE, (true, false), None);
             saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails and wing condensation in humid air during high-G pulls or transonic flight.", &crate::fx::ENABLED, (true, false), None);
             saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
-            saved |= setting_row(
-                ui,
-                0,
-                "Wing flexibility & flutter",
-                "Visually bend and twist wings under lift, G-loads, touchdown bounce, and aeroelastic flutter. Visual only; does not change physics.",
-                &crate::game::flight::WING_FLEX,
-                (true, false),
-                None,
-            );
-            saved |= setting_row(
-                ui,
-                1,
-                "Aeroelastic force feedback",
-                "Feed wing elastic twist, sweep washout, aileron reversal and flutter into flight physics.",
-                setting(S_FLEX_AERO),
-                (fly.0 && host, false),
-                None,
-            );
-        }
-        if let Some(_t) = table(ui, "##display_sliders", &SETTING_SLIDER_COLS) {
-            let flex_en = fly.0 && host;
-            let mut k = crate::game::flight::wing_flex_stiffness() as f32;
-            let mut flex_tip = format!(
-                "Global wing structural stiffness multiplier (Alt+Click to type).\n\
-                Deflection: {:.0}% | Flutter speed: {:.0}%",
-                100.0 / k.max(0.1),
-                k.max(0.1).sqrt() * 100.0,
-            );
-            if let Some(m) = &self.model {
-                if m.flex_specs.iter().any(|sp| sp.active) {
-                    let s1 = m.flex_static_states(1.0, k as f64);
-                    let s5 = m.flex_static_states(5.0, k as f64);
-                    let max_cm = |st: &[crate::physics::flex::WingFlexState]| {
-                        m.flex_specs.iter().zip(st).filter(|(sp, _)| sp.active).map(|(_, s)| s.q[0].abs() * 100.0).fold(0.0f64, f64::max)
-                    };
-                    flex_tip.push_str(&format!("\nCurrent vehicle: {:.1} cm at 1G | {:.1} cm at 5G", max_cm(&s1), max_cm(&s5)));
-                }
-            }
-            let (chg, commit) = setting_slider_row(
-                ui,
-                1,
-                "Wing stiffness",
-                "##flex_k",
-                &flex_tip,
-                flex_en,
-                &mut self.stiff_slider,
-                &mut k,
-                0.1,
-                10.0,
-                1.0,
-                "%.2fx",
-                "%.2f",
-                true,
-            );
-            if chg && host {
-                crate::game::flight::WING_FLEX_STIFFNESS.store(k.clamp(0.1, 10.0).to_bits(), Ordering::Relaxed);
-                self.view_dirty = true;
-            }
-            if commit && host {
-                saved = true;
-            }
         }
 
         if saved {

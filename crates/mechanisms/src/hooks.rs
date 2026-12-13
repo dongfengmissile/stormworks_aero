@@ -5,9 +5,8 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
-use crate::hook::install;
+use crate::hook::install_rva;
 use crate::logging::log_line;
-use crate::offsets::*;
 use crate::state::MODULE_BASE;
 
 type EditorUpdate = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize);
@@ -28,14 +27,15 @@ unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, 
 /// `crate::hook::Exclusive`.
 pub(crate) unsafe fn install_hooks() -> Result<(), String> {
     let base = MODULE_BASE.load(Ordering::SeqCst);
-    install("editor update", base + RVA_EDITOR_UPDATE, &EDITOR_UPDATE_PROLOGUE, editor_update_detour as *mut c_void, &ORIGINAL_EDITOR_UPDATE)?;
-    log_line(&format!("editor update hooked at {:#x}", base + RVA_EDITOR_UPDATE));
+    let a = stormworks_core::addrs::get();
+    let at = install_rva("editor update", base, a.editor_update, editor_update_detour as *mut c_void, &ORIGINAL_EDITOR_UPDATE)?;
+    log_line(&format!("editor update hooked at {at:#x}"));
     crate::toolbar::install();
     // Workbench pose drawn in the game's view (sub-grids at their joints' workbench angles).
-    if let Err(e) = install("editor scene draw", base + RVA_EDITOR_RENDER_SCENE, &EDITOR_RENDER_SCENE_PROLOGUE, crate::posing::render_scene_detour as *mut c_void, &crate::posing::ORIGINAL_RENDER_SCENE) {
+    if let Err(e) = install_rva("editor scene draw", base, a.editor_render_scene, crate::posing::render_scene_detour as *mut c_void, &crate::posing::ORIGINAL_RENDER_SCENE) {
         log_line(&format!("{e}: sub-grids are not moved in the workbench view"));
     }
-    if let Err(e) = install("joint config panel", base + crate::toolbar::RVA_JOINT_PANEL, &crate::toolbar::JOINT_PANEL_PROLOGUE, crate::toolbar::joint_panel_detour as *mut c_void, &crate::toolbar::ORIGINAL_JOINT_PANEL) {
+    if let Err(e) = install_rva("joint config panel", base, a.joint_panel, crate::toolbar::joint_panel_detour as *mut c_void, &crate::toolbar::ORIGINAL_JOINT_PANEL) {
         log_line(&format!("{e}: no Workbench Angle row"));
     }
     Ok(())

@@ -21,24 +21,6 @@ use crate::memory::{read_u32_at, read_usize_at};
 use crate::offsets::*;
 use crate::state::MODULE_BASE;
 
-// Hook points (sim thread, build 22e792753489).
-const RVA_APPLY_SEAT_INPUT: usize = 0x543d90;
-const APPLY_SEAT_INPUT_PROLOGUE: [u8; 24] = [0x48, 0x85, 0xD2, 0x0F, 0x84, 0x1B, 0x0A, 0x00, 0x00, 0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x18, 0x57, 0x48, 0x81, 0xEC, 0xD0, 0x00, 0x00, 0x00];
-const RVA_DETACH_FROM_SEAT: usize = 0x7dc6e0;
-const DETACH_FROM_SEAT_PROLOGUE: [u8; 32] = [
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x45, 0x8B, 0xD9, 0x4C,
-];
-const RVA_KEY_EVENT: usize = 0x7ecd70;
-const KEY_EVENT_PROLOGUE: [u8; 32] = [
-    0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0x4C, 0x89, 0x40, 0x18, 0x48, 0x89, 0x50, 0x10, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0x98,
-];
-const RVA_PLAYER_HEALTH: usize = 0x7c63f0;
-const PLAYER_HEALTH_PROLOGUE: [u8; 32] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x98, 0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x30, 0x02, 0x00, 0x00];
-const RVA_VIEW_PUBLISH: usize = 0x8ff330;
-const VIEW_PUBLISH_PROLOGUE: [u8; 29] = [
-    0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xEA, 0x48, 0x8B, 0xF1, 0x48, 0x8B, 0x19, 0x48, 0x85, 0xDB, 0x0F, 0x84, 0xB1, 0x00, 0x00, 0x00,
-];
-
 // Players (c_scene_object_character) and their data (D).
 const OFF_SCENE_CHARACTERS: usize = 0x6430; // ring of D
 const OFF_SCENE_LOCAL: usize = 0xbbc10; // record, kind 4 = a character; `**(rec+0x90)` = the local player
@@ -544,20 +526,21 @@ unsafe fn edit_view(view: usize) {
 /// # Safety
 /// Hooks the game.
 pub(crate) unsafe fn install() {
-    use crate::hook::install;
+    use crate::hook::install_rva;
     use std::ffi::c_void;
     let base = MODULE_BASE.load(Ordering::SeqCst);
+    let a = stormworks_core::addrs::get();
     let results = [
-        ("seat input", install("player_apply_input_to_seat", base + RVA_APPLY_SEAT_INPUT, &APPLY_SEAT_INPUT_PROLOGUE, apply_seat_input_detour as *mut c_void, &O_APPLY_SEAT_INPUT), "G-LOC does not cut a pilot's controls"),
-        ("leave seat", install("sim_apply_detach_character_from_seat", base + RVA_DETACH_FROM_SEAT, &DETACH_FROM_SEAT_PROLOGUE, detach_detour as *mut c_void, &O_DETACH), "an unconscious pilot can leave the seat"),
-        ("keys", install("sim_on_key_event", base + RVA_KEY_EVENT, &KEY_EVENT_PROLOGUE, key_event_detour as *mut c_void, &O_KEY_EVENT), "keys work while unconscious"),
-        ("health", install("character_tick_player_health", base + RVA_PLAYER_HEALTH, &PLAYER_HEALTH_PROLOGUE, player_health_detour as *mut c_void, &O_PLAYER_HEALTH), "no g damage"),
-        ("view", install("view_slot_reset_destroy_old", base + RVA_VIEW_PUBLISH, &VIEW_PUBLISH_PROLOGUE, view_publish_detour as *mut c_void, &O_VIEW_PUBLISH), "no g vision effects"),
+        ("seat input", install_rva("player_apply_input_to_seat", base, a.apply_seat_input, apply_seat_input_detour as *mut c_void, &O_APPLY_SEAT_INPUT), "G-LOC does not cut a pilot's controls"),
+        ("leave seat", install_rva("sim_apply_detach_character_from_seat", base, a.detach_from_seat, detach_detour as *mut c_void, &O_DETACH), "an unconscious pilot can leave the seat"),
+        ("keys", install_rva("sim_on_key_event", base, a.key_event, key_event_detour as *mut c_void, &O_KEY_EVENT), "keys work while unconscious"),
+        ("health", install_rva("character_tick_player_health", base, a.player_health, player_health_detour as *mut c_void, &O_PLAYER_HEALTH), "no g damage"),
+        ("view", install_rva("view_slot_reset_destroy_old", base, a.view_publish, view_publish_detour as *mut c_void, &O_VIEW_PUBLISH), "no g vision effects"),
     ];
     let mut ok = Vec::new();
     for (name, r, lost) in results {
         match r {
-            Ok(()) => ok.push(name),
+            Ok(_) => ok.push(name),
             Err(e) => log_line(&format!("{e}; {lost}")),
         }
     }

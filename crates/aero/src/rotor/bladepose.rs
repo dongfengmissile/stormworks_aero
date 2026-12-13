@@ -18,6 +18,26 @@ pub fn mast_hub(height: f64, base: f64, deg: f64) -> V3 {
     v3(0.0, base, 0.0) + mast_lean(v3(0.0, height - base, 0.0), deg)
 }
 
+/// An Aircraft Propeller's thrust line offset (part frame, spinner along +y): turned `down`
+/// degrees toward the vehicle's down, then `side` toward its right (`up`, `right`: the vehicle's
+/// axes in the part frame, unit). A turn toward a direction along the shaft (a propeller facing up
+/// or sideways) has no direction and is left out. The images of the part's x, y and z.
+pub fn thrust_turn(up: V3, right: V3, side: f64, down: f64) -> [V3; 3] {
+    let y = v3(0.0, 1.0, 0.0);
+    let turn = |e: [V3; 3], toward: V3, deg: f64| -> [V3; 3] {
+        let t = toward.reject(y);
+        if deg == 0.0 || t.len() < 0.3 {
+            return e;
+        }
+        // About y × t: y turns toward t (Rodrigues).
+        let k = y.cross(t.norm()).norm();
+        let (s, c) = deg.to_radians().sin_cos();
+        e.map(|v| v * c + k.cross(v) * s + k * (k.dot(v) * (1.0 - c)))
+    };
+    let e = [v3(1.0, 0.0, 0.0), y, v3(0.0, 0.0, 1.0)];
+    turn(turn(e, up * -1.0, down), right, side)
+}
+
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -368,5 +388,19 @@ mod pitch_tests {
             fit.add([0.6, 0.8], 0.5);
         }
         assert!((fit.predict([-0.6, -0.8]).unwrap() + 0.5).abs() < 1e-2);
+    }
+
+    #[test]
+    fn thrust_turn_tilts_the_spinner_down_and_right() {
+        // Spinner along the part's y, the vehicle's up along the part's z, right along its x.
+        let (up, right) = (v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0));
+        let [_, y, _] = thrust_turn(up, right, 0.0, 3.0);
+        assert!((y.z + 3f64.to_radians().sin()).abs() < 1e-12 && y.x.abs() < 1e-12, "down: {y:?}");
+        let [_, y, _] = thrust_turn(up, right, 2.0, 0.0);
+        assert!((y.x - 2f64.to_radians().sin()).abs() < 1e-12 && y.z.abs() < 1e-12, "right: {y:?}");
+        // Still a rotation; a propeller facing up has no down to tilt toward.
+        let e = thrust_turn(up, right, 4.0, -5.0);
+        assert!((e[0].cross(e[1]).dot(e[2]) - 1.0).abs() < 1e-12);
+        assert_eq!(thrust_turn(v3(0.0, 1.0, 0.0), right, 0.0, 5.0)[1], v3(0.0, 1.0, 0.0));
     }
 }

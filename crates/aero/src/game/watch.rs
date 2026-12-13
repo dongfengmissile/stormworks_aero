@@ -8,16 +8,6 @@ use std::sync::{Mutex, OnceLock};
 use crate::math::V3;
 use crate::memory::readable;
 
-pub(crate) const RVA_CAMERA_STEP: usize = 0x77b4b0;
-pub(crate) const CAMERA_STEP_PROLOGUE: [u8; 24] =
-    [0x48, 0x8B, 0xC4, 0xF3, 0x0F, 0x11, 0x50, 0x18, 0x53, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, 0x0F, 0x29, 0x70, 0xD8, 0x48];
-pub(crate) const RVA_CAMERA_STATUS: usize = 0x77bd80;
-pub(crate) const CAMERA_STATUS_PROLOGUE: [u8; 24] =
-    [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x48, 0x89, 0x70, 0x20, 0x55, 0x57, 0x41, 0x56, 0x48, 0x8D, 0x68, 0xA1, 0x48, 0x81, 0xEC, 0xC0, 0x00];
-/// `game_window_set_cursor_disabled(W, u8 disabled)`: the game sets the GLFW cursor mode with it
-/// every frame (knowledge/input.md). Bytes past the 12th are a RIP-relative operand.
-pub(crate) const RVA_SET_CURSOR_DISABLED: usize = 0x21ba70;
-pub(crate) const SET_CURSOR_DISABLED_PROLOGUE: [u8; 12] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x3D];
 pub(crate) type SetCursorDisabled = unsafe extern "system" fn(usize, usize) -> usize;
 pub(crate) static ORIGINAL_SET_CURSOR: OnceLock<SetCursorDisabled> = OnceLock::new();
 /// The overlay wants a free cursor (the F8 list is open).
@@ -36,25 +26,11 @@ const HOLD_MS: u64 = 2000;
 /// Not published for this long: the vehicle is gone (destroyed, despawned, out of the flight model).
 const LOST_MS: u64 = 300;
 
-pub(crate) const RVA_CAMERA_SYNC: usize = 0x77ae00;
-/// `camera_ctrl_sync_from_frame`; bytes past the 22nd are a RIP-relative operand.
-pub(crate) const CAMERA_SYNC_PROLOGUE: [u8; 22] =
-    [0x4C, 0x8B, 0xDC, 0x55, 0x56, 0x57, 0x41, 0x54, 0x49, 0x8D, 0x6B, 0xA1, 0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x05];
-pub(crate) const RVA_MOUSE_LOOK_ALLOWED: usize = 0x816390;
-pub(crate) const MOUSE_LOOK_ALLOWED_PROLOGUE: [u8; 16] = [0x0F, 0xB6, 0x91, 0x80, 0x3C, 0x00, 0x00, 0x84, 0xD2, 0x74, 0x09, 0x80, 0xB9, 0x08, 0x1B, 0x00];
 /// In the simulation state: "mouse button 1 held", which lets the mouse look while seated.
 const OFF_SIM_LOOK_BUTTON: usize = 0x1b08;
 pub(crate) type CameraSync = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
 pub(crate) type MouseLookAllowed = unsafe extern "system" fn(usize, usize, usize, usize) -> u8;
 pub(crate) static ORIGINAL_SYNC: OnceLock<CameraSync> = OnceLock::new();
-/// `game_state_in_game_build_frame(S, ..)` (sim thread, once per tick): its part-detail gates
-/// (750 m: every component drawn with its own mesh, e.g. rocket fins) measure from the camera
-/// block's anchor `S+0xAC0+0x60` (knowledge/camera.md, LOD).
-pub(crate) const RVA_BUILD_FRAME: usize = 0x7acc30;
-pub(crate) const BUILD_FRAME_PROLOGUE: [u8; 32] = [
-    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x18, 0xFB, 0xFF, 0xFF, 0x48, 0x81,
-    0xEC, 0xB0, 0x05, 0x00, 0x00,
-];
 const OFF_SIM_SCENE_ANCHOR_POS: usize = 0xAC0 + 0x60;
 pub(crate) type BuildFrame = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
 pub(crate) static ORIGINAL_BUILD_FRAME: OnceLock<BuildFrame> = OnceLock::new();
@@ -290,11 +266,4 @@ pub(crate) unsafe extern "system" fn status_detour(c: usize, a2: usize, a3: usiz
         return 0;
     }
     orig(c, a2, a3, a4)
-}
-
-pub(crate) fn prologues_match(base: usize) -> bool {
-    crate::hook::verify(base + RVA_CAMERA_STEP, &CAMERA_STEP_PROLOGUE)
-        && crate::hook::verify(base + RVA_CAMERA_STATUS, &CAMERA_STATUS_PROLOGUE)
-        && crate::hook::verify(base + RVA_CAMERA_SYNC, &CAMERA_SYNC_PROLOGUE)
-        && crate::hook::verify(base + RVA_MOUSE_LOOK_ALLOWED, &MOUSE_LOOK_ALLOWED_PROLOGUE)
 }

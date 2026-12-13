@@ -1,13 +1,13 @@
 //! Wing-flex structural topology discovery, live stepping, and visual/preview deformation on `Model`.
 
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::PI;
 use std::sync::Arc;
 
 use super::{atmosphere, grid_to_aero, Designations, JointLink, LiveBody, Model};
 use crate::defs::Library;
 use crate::math::{v3, V3};
-use crate::physics::flex::{cantilever_dphi, deform_aero_point, FlexInput, WingFlexSpec, WingFlexState};
+use crate::physics::body::aero_pos;
+use crate::physics::flex::{cantilever_dphi, deform_aero_point, FlexInput, FlexPanelLoad, WingFlexSpec, WingFlexState};
 use crate::physics::wing::{Panel, Role, AEROFOILS};
 use crate::vehicle::Comp;
 use crate::voxel::{Grid, VOXEL_M};
@@ -40,6 +40,7 @@ pub(super) struct FlexBuild {
     pub voxels: Vec<Arc<HashSet<[i32; 3]>>>,
     pub rides: Vec<FlexRide>,
     pub followers: Vec<FlexFollower>,
+    pub body_dry: Vec<(f64, V3)>,
 }
 
 /// Discover flexing wing specs, continuous followers (wingtips, strips, control surfaces),
@@ -49,7 +50,7 @@ pub(super) fn build_flex(
     comps: &[Comp],
     grid: &Grid,
     lib: &mut Library,
-    des: &Designations,
+    _des: &Designations,
     panels: &[Panel],
     wing_of: &[usize],
     joints: &[JointLink],
@@ -77,6 +78,36 @@ pub(super) fn build_flex(
         let o = grid.owner[ci] as usize;
         comp_mass_per_cell.get(o).copied().unwrap_or(0.0)
     };
+    // Per-body dry mass and centroid (aero frame as built), parts weighed as `mass_properties` does.
+    let n_bodies = comps.iter().map(|c| c.body as usize + 1).chain(joints.iter().map(|l| l.parent.max(l.child) + 1)).max().unwrap_or(1);
+    let mut body_dry = vec![(0.0f64, V3::ZERO); n_bodies];
+    for c in comps {
+        let m = c.size.map(|s| (s[0] * s[1]) as f64).or_else(|| lib.get(&c.def).map(|d| d.mass as f64)).unwrap_or(1.0);
+        let e = &mut body_dry[c.body as usize];
+        (e.0, e.1) = (e.0 + m, e.1 + aero_pos(c.pos) * m);
+    }
+    for e in &mut body_dry {
+        e.1 = if e.0 > 0.0 { e.1 * (1.0 / e.0) } else { V3::ZERO };
+    }
+    // Bodies the aircraft can drop never stiffen its spars: those under a hardpoint or connector
+    // joint, what they carry, and bodies no joint ties to the airframe (a store held only by a hardpoint).
+    // Joints come parent first, so one pass gives each jointed group its root.
+    let mut group: Vec<usize> = (0..n_bodies).collect();
+    for jl in joints {
+        group[jl.child] = group[jl.parent];
+    }
+    let mut group_parts = vec![0usize; n_bodies];
+    comps.iter().for_each(|c| group_parts[group[c.body as usize]] += 1);
+    let airframe = (0..n_bodies).max_by_key(|&g| (group_parts[g], std::cmp::Reverse(g))).unwrap_or(0);
+    let mut detachable: Vec<bool> = group.iter().map(|&g| g != airframe).collect();
+    for jl in joints {
+        let dock = comps.get(jl.comp).is_some_and(|c| c.def.contains("hardpoint") || c.def.contains("connector"));
+        if dock || detachable[jl.parent] {
+            detachable[jl.child] = true;
+        }
+    }
+    let detachable_mass: f64 = body_dry.iter().zip(&detachable).filter(|(_, &d)| d).map(|(e, _)| e.0).sum();
+    let airframe_mass = (mass - detachable_mass).max(10.0);
     let flex_voxels: Vec<Arc<HashSet<[i32; 3]>>> = panels.iter().map(|p| Arc::new(p.cells.iter().map(|&ci| grid.cell(ci)).collect())).collect();
 
     // Compute chained total span and continuous root_frac (0 = fuselage root, -> 1 = free tip)
@@ -199,7 +230,7 @@ pub(super) fn build_flex(
             }
             let total_wing = (inboard_span[i] + outboard_span[i]).max(p.b.max(0.25));
             let root_frac = (inboard_span[i] / total_wing).clamp(0.0, 0.75);
-            WingFlexSpec::from_panel(p, grid, &cell_mass, mass, s_ref, outboard_span[i], root_frac)
+            WingFlexSpec::from_panel(p, grid, &cell_mass, airframe_mass, s_ref, outboard_span[i], root_frac)
         })
         .collect();
     let flex_bb: Vec<([f32; 3], [f32; 3])> = panels
@@ -280,10 +311,6 @@ pub(super) fn build_flex(
             }
         }
         flex_specs[pi].fit_swept_ea(grid, all_cells);
-        if des.flex_prebend.abs() >= 0.0005 && flex_specs[pi].e_n.z.abs() >= 0.35 {
-            let vspan = flex_specs[pi].visual_span.max(flex_specs[pi].span);
-            flex_specs[pi].prebend_h = des.flex_prebend.clamp(-0.20, 0.20) * vspan * flex_specs[pi].e_n.z.abs();
-        }
     }
 
     // 2. Rigid riders: pylons, tanks, pods, landing gear, and multi-hop grandchildren.
@@ -375,7 +402,7 @@ pub(super) fn build_flex(
         }
     }
 
-    FlexBuild { specs: flex_specs, bb: flex_bb, voxels: flex_voxels, rides: flex_rides, followers: flex_followers }
+    FlexBuild { specs: flex_specs, bb: flex_bb, voxels: flex_voxels, rides: flex_rides, followers: flex_followers, body_dry }
 }
 
 impl Model {
@@ -385,7 +412,48 @@ impl Model {
 
     /// Static equilibrium wing-flex states for editor visual previews at `load_g` and `stiffness_scale`.
     pub fn flex_static_states(&self, load_g: f64, stiffness_scale: f64) -> Vec<WingFlexState> {
-        self.flex_specs.iter().map(|spec| spec.static_state(load_g, stiffness_scale)).collect()
+        self.flex_specs.iter().zip(self.flex_workbench_loads()).map(|(spec, load)| spec.static_state(load_g, stiffness_scale, load)).collect()
+    }
+
+    /// Per-panel carried masses as built (editor previews): sub-grids riding on flexing wings and
+    /// separate-body followers (wingtips, control surfaces), dry, at their centroids.
+    pub fn flex_workbench_loads(&self) -> Vec<FlexPanelLoad> {
+        let mut loads = vec![FlexPanelLoad::default(); self.panels.len()];
+        let mut seen = HashSet::new();
+        let rides = self.flex_rides.iter().map(|r| (r.child_body, r.parent_panel, 0.35));
+        let followers = self.flex_followers.iter().filter(|f| f.child_body != f.parent_body).map(|f| (f.child_body, f.parent_panel, 0.25));
+        for (body, panel, r_g) in rides.chain(followers) {
+            if let (true, Some(&(m, at)), Some(spec), Some(load)) = (seen.insert(body), self.flex_body_dry.get(body), self.flex_specs.get(panel), loads.get_mut(panel)) {
+                spec.add_point_mass(load, m, at, r_g);
+            }
+        }
+        loads
+    }
+
+    /// The active flexing wing panel of body `body_idx` that aero-frame point `pos_aero` lies on
+    /// (span within root..tip + 0.25 m, chord within 1.25 semi-chords of mid-chord, near the
+    /// midplane), the closest if several.
+    pub fn panel_for_aero_point(&self, body_idx: usize, pos_aero: V3) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        for (pi, (p, spec)) in self.panels.iter().zip(&self.flex_specs).enumerate() {
+            if !spec.active || self.panel_body(p) != body_idx {
+                continue;
+            }
+            let s = pos_aero.dot(spec.e_s) - spec.s_root;
+            // Mid-chord lies `a_ea` semi-chords ahead (+e_u) of the swept elastic axis.
+            let u_mid = spec.ea_u - s * spec.ea_sweep + spec.a_ea * spec.semi_chord;
+            let half_thick = (AEROFOILS[p.foil.min(AEROFOILS.len() - 1)].t_c * spec.mac * 0.5).max(0.5 * VOXEL_M);
+            let (lim_u, lim_n) = (spec.semi_chord * 1.25, half_thick + 0.45);
+            let (du, dn) = ((pos_aero.dot(spec.e_u) - u_mid).abs(), (pos_aero.dot(spec.e_n) - spec.n_mid).abs());
+            if !(0.0..=spec.visual_span.max(spec.span) + 0.25).contains(&s) || du > lim_u || dn > lim_n {
+                continue;
+            }
+            let d = du / lim_u.max(1e-6) + dn / lim_n;
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((pi, d));
+            }
+        }
+        best.map(|(pi, _)| pi)
     }
 
     /// Per-body `LiveBody` transforms for the workbench (identity as built, or from `self.poses`
@@ -404,7 +472,7 @@ impl Model {
     }
 
     /// Transform a body-local aero-frame point `p_local` (on `body_idx`, optionally on `panel_idx`)
-    /// through wing flex `flex` (including static `prebend_h`) and workbench pose `lbs` into final
+    /// through wing flex `flex` and workbench pose `lbs` into final
     /// posed+deformed aero coordinates (metres).
     pub fn deform_preview_point(
         &self,
@@ -425,7 +493,7 @@ impl Model {
                 self.flex_specs.get(r.parent_panel),
                 flex.get(r.parent_panel),
             ) {
-                let total_h = spec.prebend_h + st.q[0];
+                let total_h = st.q[0];
                 if spec.active && (total_h.abs() > 1e-6 || st.q[1].abs() > 1e-6) {
                     let vspan = spec.visual_span.max(spec.span).max(0.25);
                     let eta = ((r.anchor_aero.dot(spec.e_s) - spec.s_root) / vspan).clamp(0.0, 1.0);
@@ -454,7 +522,7 @@ impl Model {
         if let Some(pi) = panel_opt {
             if let (Some(spec), Some(st)) = (self.flex_specs.get(pi), flex.get(pi)) {
                 if spec.active {
-                    let total_h = spec.prebend_h + st.q[0];
+                    let total_h = st.q[0];
                     if total_h.abs() > 1e-6 || st.q[1].abs() > 1e-6 {
                         let (p_def, _) = deform_aero_point(spec, total_h, st.q[1], p_local, spec.e_n);
                         return pose_apply(body_idx, p_def);
@@ -475,7 +543,7 @@ impl Model {
                 self.flex_specs.get(fl.parent_panel),
                 flex.get(fl.parent_panel),
             ) {
-                let total_h = spec.prebend_h + st.q[0];
+                let total_h = st.q[0];
                 if spec.active && (total_h.abs() > 1e-6 || st.q[1].abs() > 1e-6) {
                     let p_in_parent = if fl.child_body == fl.parent_body {
                         p_local
@@ -505,6 +573,7 @@ impl Model {
         deflect: &[f64],
         flex: &mut [WingFlexState],
         stiffness_scale: f64,
+        panel_loads: &[FlexPanelLoad],
     ) -> Vec<f64> {
         let mut out = vec![0.0; self.panels.len()];
         let Some(mb) = bodies.get(main) else {
@@ -526,13 +595,7 @@ impl Model {
             let speed = v.len();
             let mach = speed / at.a.max(1.0);
             let af = &AEROFOILS[p.foil.min(AEROFOILS.len() - 1)];
-            let ar = p.ar.max(1.0);
-            let beta = if mach <= 1.0 {
-                (1.0 - (mach * mach).min(0.84)).sqrt()
-            } else {
-                0.40_f64.max(((mach * mach - 1.0).max(0.0)).sqrt() * 0.65)
-            };
-            let cl_alpha = (2.0 * PI * ar) / (2.0 + (4.0 + ar * ar * beta * beta * (1.0 + p.tan_sweep * p.tan_sweep)).sqrt());
+            let cl_alpha = crate::physics::wing::flex_lift_slope(p, mach);
             let alpha_rigid = if speed > 0.5 {
                 let vn = v * (1.0 / speed);
                 let camber = af.camber_aoa() * (1.0 - ((mach - 0.65) / 0.35).clamp(0.0, 1.0));
@@ -571,6 +634,7 @@ impl Model {
                     cm_control,
                     accel_n: g_eff_w.dot(e_n_w),
                     stiffness_scale,
+                    load: panel_loads.get(i).copied().unwrap_or_default(),
                 },
             );
             out[i] = -spec.n_sign * fb.delta_aoa;
@@ -608,11 +672,10 @@ impl Model {
                 bb_max,
                 voxels: self.flex_voxels[i].clone(),
                 whole_body: false,
-                prev_tip_h: (spec.prebend_h + st.prev_q[0]) as f32,
+                prev_tip_h: (st.prev_q[0]) as f32,
                 prev_tip_alpha: st.prev_q[1] as f32,
-                tip_h: (spec.prebend_h + st.q[0]) as f32,
+                tip_h: (st.q[0]) as f32,
                 tip_alpha: st.q[1] as f32,
-                static_h: spec.prebend_h as f32,
             });
         }
 
@@ -657,15 +720,14 @@ impl Model {
                 bb_max,
                 voxels: self.flex_voxels[fl.child_panel].clone(),
                 whole_body: fl.whole_body,
-                prev_tip_h: (spec.prebend_h + st.prev_q[0]) as f32,
+                prev_tip_h: (st.prev_q[0]) as f32,
                 prev_tip_alpha: st.prev_q[1] as f32,
-                tip_h: (spec.prebend_h + st.q[0]) as f32,
+                tip_h: (st.q[0]) as f32,
                 tip_alpha: st.q[1] as f32,
-                static_h: spec.prebend_h as f32,
             });
         }
 
-        let mut rides_by_body: HashMap<usize, (Option<[f32; 16]>, Option<[f32; 16]>, Option<[f32; 16]>)> = HashMap::new();
+        let mut rides_by_body: HashMap<usize, (Option<[f32; 16]>, Option<[f32; 16]>)> = HashMap::new();
         for r in &self.flex_rides {
             let (Some(lb_p), Some(lb_c), Some(spec), Some(st)) = (
                 bodies.get(r.parent_body),
@@ -675,11 +737,10 @@ impl Model {
             ) else {
                 continue;
             };
-            let prev_h = spec.prebend_h + st.prev_q[0];
-            let cur_h = spec.prebend_h + st.q[0];
+            let prev_h = st.prev_q[0];
+            let cur_h = st.q[0];
             let has_dyn = cur_h.abs() >= 1e-5 || st.q[1].abs() >= 1e-5 || prev_h.abs() >= 1e-5 || st.prev_q[1].abs() >= 1e-5;
-            let has_static = spec.prebend_h.abs() >= 1e-5;
-            if !spec.active || (!has_dyn && !has_static) {
+            if !spec.active || !has_dyn {
                 continue;
             }
             let vspan = spec.visual_span.max(spec.span).max(0.25);
@@ -723,9 +784,7 @@ impl Model {
                     o.x as f32, o.y as f32, o.z as f32, 1.0,
                 ]
             };
-            let (prev_r, cur_r) = if has_dyn { (Some(build_ride(prev_h, st.prev_q[1])), Some(build_ride(cur_h, st.q[1]))) } else { (None, None) };
-            let static_r = has_static.then(|| build_ride(spec.prebend_h, 0.0));
-            rides_by_body.insert(r.child_body, (prev_r, cur_r, static_r));
+            rides_by_body.insert(r.child_body, (Some(build_ride(prev_h, st.prev_q[1])), Some(build_ride(cur_h, st.q[1]))));
         }
 
         let mut all_bodies: HashSet<usize> = wings_by_body.keys().copied().collect();
@@ -735,8 +794,8 @@ impl Model {
             .into_iter()
             .map(|b| {
                 let wings = wings_by_body.remove(&b).map(Arc::new).unwrap_or_else(|| empty_wings.clone());
-                let (prev_ride, ride, static_ride) = rides_by_body.remove(&b).unwrap_or((None, None, None));
-                (b, crate::flex::FlexBody { geom_key, prev_ride, ride, static_ride, wings })
+                let (prev_ride, ride) = rides_by_body.remove(&b).unwrap_or((None, None));
+                (b, crate::flex::FlexBody { geom_key, prev_ride, ride, wings })
             })
             .collect()
     }

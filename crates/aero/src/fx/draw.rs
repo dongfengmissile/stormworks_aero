@@ -56,14 +56,15 @@ extern "system" {
 pub(crate) static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
-    use crate::offsets::*;
-    let (at, site) = (base + RVA_GL_SET_DEPTH_TEST_MASK, base + RVA_FX_CALL_SITE);
-    if !crate::hook::verify(at, &GL_SET_DEPTH_TEST_MASK_PROLOGUE) || !crate::hook::verify(site, &FX_CALL_SITE_BYTES) {
-        return Err(format!("effects: gl_set_depth_test_mask {at:#x} or its call site {site:#x} not as expected; no effects drawn"));
-    }
+    let a = stormworks_core::addrs::get();
+    let (Some(rva_gl), Some(rva_site)) = (a.gl_set_depth_test_mask, a.fx_call_site) else {
+        return Err("effects: gl_set_depth_test_mask or its call site not resolved; no effects drawn".to_string());
+    };
+    let (at, site) = (base + rva_gl, base + rva_site);
     let o = minhook::MinHook::create_hook(at as *mut c_void, aero_fx_depth_mask_detour as *mut c_void).map_err(|e| format!("effects: create hook: {e:?}"))?;
     ORIGINAL.store(o as usize, Ordering::SeqCst);
-    RET_SITE.store(site + FX_CALL_SITE_BYTES.len() + 4, Ordering::SeqCst);
+    // `45 33 C0 B2 01 49 8B CE E8 <rel32>` is 13 bytes; return address is right after the call.
+    RET_SITE.store(site + 13, Ordering::SeqCst);
     minhook::MinHook::enable_hook(at as *mut c_void).map_err(|e| format!("effects: enable hook: {e:?}"))?;
     log_line(&format!("effects: drawing at {site:#x}"));
     INSTALLED.store(true, Ordering::Relaxed);
@@ -71,6 +72,7 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
 }
 
 extern "system" fn draw(rt_set: usize, view: usize, renderer: usize) {
+    let _ = std::panic::catch_unwind(|| unsafe { crate::rotor::spiralshader::scan() });
     let _ = std::panic::catch_unwind(|| unsafe { draw_main(rt_set, view, renderer) });
 }
 
@@ -234,7 +236,7 @@ fn disc_draw<'a>(d: &'a crate::rotor::blur::Disc, eye: crate::math::V3, alpha: f
         e1: f(e1),
         spin: [(d.phase.0 + turn * alpha) as f32, d.sweep as f32, d.period as f32, d.fade],
         eye: [(-rel.dot(e1) / r) as f32, (-rel.dot(e2) / r) as f32, (-rel.dot(up) / r) as f32, 0.0],
-        slab: [d.slab.0, d.slab.1, 0.0, 0.0],
+        slab: [d.slab.0, d.slab.1, d.mask as f32, d.total_blades as f32],
     }
 }
 

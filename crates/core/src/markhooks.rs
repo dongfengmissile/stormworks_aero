@@ -26,51 +26,6 @@ use crate::offsets::*;
 use crate::state::MODULE_BASE;
 use crate::trailer;
 
-const RVA_BODY_SER_XML: usize = 0x51a5b0;
-const RVA_DEF_REF_SER: usize = 0x51abe0;
-const RVA_CREATE_BY_CLASS: usize = 0x51b2f0;
-const RVA_BODY_SER_BIN: usize = 0x51ad90;
-const RVA_FACTORY: usize = 0x4c0710;
-const RVA_CLONE_STATE: usize = 0x38c350;
-const RVA_SER_STRING_FIELD: usize = 0x957780;
-const RVA_ATTR_FIND: usize = 0x93b160;
-const RVA_UNDO_FROM_COMP: usize = 0x4c04a0;
-const RVA_UNDO_COPY: usize = 0x4c02d0;
-const RVA_UNDO_APPLY: usize = 0x86e6b0;
-/// `vehicle_serialize_xml(vehicle, ctx, ser, node)`: every binary vehicle read and write (build
-/// 22e792753489, knowledge/vehicle-binary-spawn.md).
-const RVA_VEHICLE_SER: usize = 0x526810;
-/// `host_handle_request_spawn_vehicle_msg`: the host (or single player) builds a vehicle a player
-/// spawned, from the request's binary data; addon and mission spawns never run it (build
-/// 22e792753489, knowledge/vehicle-binary-spawn.md "Player spawns and persistence").
-const RVA_PLAYER_SPAWN: usize = 0x7e53d0;
-
-const P_BODY_SER_XML: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57, 0x41];
-const P_DEF_REF_SER: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x49, 0x8B, 0xE9, 0x49];
-const P_CREATE_BY_CLASS: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x20, 0x83, 0xFA, 0x42, 0x0F, 0x87, 0x75];
-const P_BODY_SER_BIN: [u8; 24] =
-    [0x4C, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41];
-const P_FACTORY: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x20, 0x45, 0x8B, 0xF8, 0x4C, 0x8B];
-const P_CLONE_STATE: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x30, 0xF2, 0x0F, 0x10, 0x41, 0x18, 0x49];
-const P_SER_STRING_FIELD: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x41, 0x20];
-const P_ATTR_FIND: [u8; 24] =
-    [0x48, 0x83, 0xEC, 0x08, 0x4C, 0x8B, 0xDA, 0x48, 0x85, 0xD2, 0x0F, 0x84, 0x88, 0x00, 0x00, 0x00, 0x80, 0x3A, 0x00, 0x4C, 0x8B, 0xD2, 0x74, 0x11];
-// undo_record_from_component and undo_record_copy share these bytes.
-const P_UNDO_RECORD: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC];
-const P_VEHICLE_SER: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
-const P_PLAYER_SPAWN: [u8; 24] =
-    [0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x18, 0xFF, 0xFF, 0xFF, 0x48, 0x81];
-const P_UNDO_APPLY: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
-
 const OFF_SER_MODE: usize = 0x20; // 0 XML, 1 binary
 const OFF_SER_WRITE: usize = 0x24; // 1 write, 0 read
 /// Binary mode: the stream `{+0 ser*, +8 u8* cursor, +0x10 u32 bytes left}`. Bytes that do not fit
@@ -445,12 +400,8 @@ pub unsafe fn tag_player_spawns(tag: fn(&str) -> String) {
     }
     let _ = PLAYER_TAG.set(tag);
     let base = MODULE_BASE.load(Ordering::SeqCst);
-    match hook(base, "host_handle_request_spawn_vehicle_msg", RVA_PLAYER_SPAWN, &P_PLAYER_SPAWN, player_spawn_detour as *mut c_void) {
-        Ok(x) => {
-            let _ = O_PLAYER_SPAWN.set(std::mem::transmute::<*mut c_void, Fn5>(x));
-            enable(base, &[RVA_PLAYER_SPAWN]);
-            log_line("player spawn hook installed (vehicles players spawn are tagged)");
-        }
+    match crate::hook::install_rva("host_handle_request_spawn_vehicle_msg", base, crate::addrs::get().player_spawn, player_spawn_detour as *mut c_void, &O_PLAYER_SPAWN) {
+        Ok(_) => log_line("player spawn hook installed (vehicles players spawn are tagged)"),
         Err(e) => log_line(&format!("{e}; vehicles players spawn are not tagged")),
     }
 }
@@ -582,11 +533,16 @@ unsafe extern "system" fn undo_apply_detour(a1: usize, a2: usize, a3: usize, a4:
     r
 }
 
-unsafe fn hook(base: usize, name: &str, rva: usize, prologue: &[u8], detour: *mut c_void) -> Result<*mut c_void, String> {
-    if !crate::hook::verify(base + rva, prologue) {
-        return Err(format!("{name} prologue mismatch at {:#x}", base + rva));
+unsafe fn hook(base: usize, name: &str, rva: Option<usize>, detour: *mut c_void) -> Result<(usize, *mut c_void), String> {
+    let Some(rva) = rva else {
+        return Err(format!("{name}: address not resolved"));
+    };
+    let at = base + rva;
+    if !crate::hook::verify(at, &[]) {
+        return Err(format!("{name}: invalid address {at:#x}"));
     }
-    MinHook::create_hook((base + rva) as *mut c_void, detour).map_err(|e| format!("create {name} hook: {e:?}"))
+    let orig = MinHook::create_hook(at as *mut c_void, detour).map_err(|e| format!("create {name} hook: {e:?}"))?;
+    Ok((rva, orig))
 }
 
 unsafe fn enable(base: usize, rvas: &[usize]) {
@@ -603,26 +559,25 @@ pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&st
     assert!(attr.ends_with(&[0]) && legacy.is_none_or(|(a, _)| a.ends_with(&[0])));
     let _ = ATTR.set((attr, legacy));
     let base = MODULE_BASE.load(Ordering::SeqCst);
-    for (name, rva, p) in [("ser_string_field", RVA_SER_STRING_FIELD, &P_SER_STRING_FIELD), ("xml attr find", RVA_ATTR_FIND, &P_ATTR_FIND)] {
-        if !crate::hook::verify(base + rva, p) {
-            log_line(&format!("{name} prologue mismatch at {:#x}; designations are not stored in vehicle files", base + rva));
-            return;
-        }
-    }
-    let core: [(&str, usize, &[u8], *mut c_void); 6] = [
-        ("body_serialize_components", RVA_BODY_SER_XML, &P_BODY_SER_XML, body_ser_xml_detour as *mut c_void),
-        ("component_def_ref_serialize", RVA_DEF_REF_SER, &P_DEF_REF_SER, def_ref_ser_detour as *mut c_void),
-        ("body_create_component_by_class", RVA_CREATE_BY_CLASS, &P_CREATE_BY_CLASS, create_by_class_detour as *mut c_void),
-        ("body_serialize_components_binary", RVA_BODY_SER_BIN, &P_BODY_SER_BIN, body_ser_bin_detour as *mut c_void),
-        ("veh_component_factory", RVA_FACTORY, &P_FACTORY, factory_detour as *mut c_void),
-        ("component_clone_state", RVA_CLONE_STATE, &P_CLONE_STATE, clone_state_detour as *mut c_void),
+    let addrs = crate::addrs::get();
+    let (Some(rva_ser_str), Some(rva_attr_find)) = (addrs.ser_string_field, addrs.attr_find) else {
+        log_line("ser_string_field or xml attr find not resolved; designations are not stored in vehicle files");
+        return;
+    };
+    let core: [(&str, Option<usize>, *mut c_void); 6] = [
+        ("body_serialize_components", addrs.body_ser_xml, body_ser_xml_detour as *mut c_void),
+        ("component_def_ref_serialize", addrs.def_ref_ser, def_ref_ser_detour as *mut c_void),
+        ("body_create_component_by_class", addrs.create_by_class, create_by_class_detour as *mut c_void),
+        ("body_serialize_components_binary", addrs.body_ser_bin, body_ser_bin_detour as *mut c_void),
+        ("veh_component_factory", addrs.factory, factory_detour as *mut c_void),
+        ("component_clone_state", addrs.clone_state, clone_state_detour as *mut c_void),
     ];
-    let mut o = Vec::new();
-    for (name, rva, p, d) in core {
-        match hook(base, name, rva, p, d) {
-            Ok(x) => o.push(x),
+    let mut hooked = Vec::new();
+    for (name, rva, d) in core {
+        match hook(base, name, rva, d) {
+            Ok(x) => hooked.push(x),
             Err(e) => {
-                for (_, rva, _, _) in &core[..o.len()] {
+                for &(rva, _) in &hooked {
                     let _ = MinHook::remove_hook((base + rva) as *mut c_void);
                 }
                 log_line(&format!("{e}; designations are not stored in vehicle files"));
@@ -630,38 +585,35 @@ pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&st
             }
         }
     }
-    let _ = SER_STRING_FIELD.set(std::mem::transmute::<usize, SerStringField>(base + RVA_SER_STRING_FIELD));
-    let _ = ATTR_FIND.set(std::mem::transmute::<usize, AttrFind>(base + RVA_ATTR_FIND));
-    let _ = O_BODY_SER_XML.set(std::mem::transmute::<*mut c_void, Fn5>(o[0]));
-    let _ = O_DEF_REF_SER.set(std::mem::transmute::<*mut c_void, Fn5>(o[1]));
-    let _ = O_CREATE_BY_CLASS.set(std::mem::transmute::<*mut c_void, Fn2>(o[2]));
-    let _ = O_BODY_SER_BIN.set(std::mem::transmute::<*mut c_void, Fn5>(o[3]));
-    let _ = O_FACTORY.set(std::mem::transmute::<*mut c_void, Fn3>(o[4]));
-    let _ = O_CLONE_STATE.set(std::mem::transmute::<*mut c_void, Fn4>(o[5]));
-    enable(base, &core.map(|c| c.1));
+    let _ = SER_STRING_FIELD.set(std::mem::transmute::<usize, SerStringField>(base + rva_ser_str));
+    let _ = ATTR_FIND.set(std::mem::transmute::<usize, AttrFind>(base + rva_attr_find));
+    let _ = O_BODY_SER_XML.set(std::mem::transmute::<*mut c_void, Fn5>(hooked[0].1));
+    let _ = O_DEF_REF_SER.set(std::mem::transmute::<*mut c_void, Fn5>(hooked[1].1));
+    let _ = O_CREATE_BY_CLASS.set(std::mem::transmute::<*mut c_void, Fn2>(hooked[2].1));
+    let _ = O_BODY_SER_BIN.set(std::mem::transmute::<*mut c_void, Fn5>(hooked[3].1));
+    let _ = O_FACTORY.set(std::mem::transmute::<*mut c_void, Fn3>(hooked[4].1));
+    let _ = O_CLONE_STATE.set(std::mem::transmute::<*mut c_void, Fn4>(hooked[5].1));
+    let rvas: Vec<usize> = hooked.iter().map(|&(r, _)| r).collect();
+    enable(base, &rvas);
     HOOKED.store(true, Ordering::Relaxed);
     log_line("mark hooks installed (designations stored in vehicle files)");
 
-    match hook(base, "vehicle_serialize_xml", RVA_VEHICLE_SER, &P_VEHICLE_SER, vehicle_ser_detour as *mut c_void) {
-        Ok(x) => {
-            let _ = O_VEHICLE_SER.set(std::mem::transmute::<*mut c_void, Fn4>(x));
-            enable(base, &[RVA_VEHICLE_SER]);
-            log_line("vehicle data hook installed (designations travel with a spawned vehicle)");
-        }
+    match crate::hook::install_rva("vehicle_serialize_xml", base, addrs.vehicle_ser, vehicle_ser_detour as *mut c_void, &O_VEHICLE_SER) {
+        Ok(_) => log_line("vehicle data hook installed (designations travel with a spawned vehicle)"),
         Err(e) => log_line(&format!("{e}; a multiplayer host does not get a client's designations")),
     }
 
-    let undo: [(&str, usize, &[u8], *mut c_void); 3] = [
-        ("undo_record_from_component", RVA_UNDO_FROM_COMP, &P_UNDO_RECORD, undo_from_comp_detour as *mut c_void),
-        ("undo_record_copy", RVA_UNDO_COPY, &P_UNDO_RECORD, undo_copy_detour as *mut c_void),
-        ("undo_record_apply_component", RVA_UNDO_APPLY, &P_UNDO_APPLY, undo_apply_detour as *mut c_void),
+    let undo: [(&str, Option<usize>, *mut c_void); 3] = [
+        ("undo_record_from_component", addrs.undo_from_comp, undo_from_comp_detour as *mut c_void),
+        ("undo_record_copy", addrs.undo_copy, undo_copy_detour as *mut c_void),
+        ("undo_record_apply_component", addrs.undo_apply, undo_apply_detour as *mut c_void),
     ];
-    let mut o = Vec::new();
-    for (name, rva, p, d) in undo {
-        match hook(base, name, rva, p, d) {
-            Ok(x) => o.push(x),
+    let mut hooked = Vec::new();
+    for (name, rva, d) in undo {
+        match hook(base, name, rva, d) {
+            Ok(x) => hooked.push(x),
             Err(e) => {
-                for (_, rva, _, _) in &undo[..o.len()] {
+                for &(rva, _) in &hooked {
                     let _ = MinHook::remove_hook((base + rva) as *mut c_void);
                 }
                 log_line(&format!("{e}; undoing a delete loses the part's designations"));
@@ -669,8 +621,9 @@ pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&st
             }
         }
     }
-    let _ = O_UNDO_FROM_COMP.set(std::mem::transmute::<*mut c_void, Fn3>(o[0]));
-    let _ = O_UNDO_COPY.set(std::mem::transmute::<*mut c_void, Fn2>(o[1]));
-    let _ = O_UNDO_APPLY.set(std::mem::transmute::<*mut c_void, Fn6>(o[2]));
-    enable(base, &undo.map(|c| c.1));
+    let _ = O_UNDO_FROM_COMP.set(std::mem::transmute::<*mut c_void, Fn3>(hooked[0].1));
+    let _ = O_UNDO_COPY.set(std::mem::transmute::<*mut c_void, Fn2>(hooked[1].1));
+    let _ = O_UNDO_APPLY.set(std::mem::transmute::<*mut c_void, Fn6>(hooked[2].1));
+    let rvas: Vec<usize> = hooked.iter().map(|&(r, _)| r).collect();
+    enable(base, &rvas);
 }

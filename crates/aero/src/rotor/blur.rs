@@ -149,6 +149,9 @@ pub(crate) struct Disc {
     /// Angle the blades smear over (rad, the way they turn), the angle between them, fade-in 0..1.
     pub sweep: f64,
     pub period: f64,
+    /// Blade slots still on (bit i: `period · i` past `phase`'s blade) of `total_blades`.
+    pub mask: u8,
+    pub total_blades: u8,
     pub fade: f32,
     pub radius: f64,
     /// Seen from the up side, then from below: colours and cover, normals.
@@ -182,11 +185,29 @@ fn to_local(m: &[f64; 16], d: V3) -> V3 {
     v3(d.dot(row(m, 0)) / row(m, 0).dot(row(m, 0)), d.dot(row(m, 1)) / row(m, 1).dot(row(m, 1)), d.dot(row(m, 2)) / row(m, 2).dot(row(m, 2)))
 }
 
-/// From the first blade's matrices (`ba` this build, `bb` the last; `mesh1_detour`): where the
-/// disc is and how it turns. `up`: the part's y (the blade mesh's +y) in the world, or the plane
-/// the tips ride in when the blades flap, and `cone` their coning toward it (rad).
+/// The part's blade slots and the ones still on (`OFF_PROP_ACTIVE`).
+unsafe fn blade_mask(comp: usize) -> (u32, u32) {
+    let total = read_u32_at(comp + OFF_PROP_BLADES).clamp(1, 8);
+    (total, read_u32_at(comp + OFF_PROP_ACTIVE) & ((1u32 << total) - 1))
+}
+
+/// The widest angle (rad) between neighbouring blades still on of `total` evenly spaced slots.
+fn max_blade_gap(total: u32, mask: u32) -> f64 {
+    let slots: Vec<u32> = (0..total).filter(|i| mask & (1 << i) != 0).collect();
+    if slots.len() <= 1 {
+        return std::f64::consts::TAU;
+    }
+    let widest = slots.windows(2).map(|w| w[1] - w[0]).chain([slots[0] + total - slots[slots.len() - 1]]).max().unwrap_or(1);
+    std::f64::consts::TAU * widest as f64 / total as f64
+}
+
+/// From the first blade's matrices (`captured[0]`: this build, the last; `mesh1_detour`): where the
+/// disc is and how it turns; the other blades drawn (`captured`) tell which of `total` slots are
+/// on. `up`: the part's y (the blade mesh's +y) in the world, or the plane the tips ride in when
+/// the blades flap, and `cone` their coning toward it (rad).
 #[allow(clippy::too_many_arguments)]
-fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, cone: f64, shape: &DiscShape, blades: u32, paint: [u32; 3], forced: bool, fade: f32, sweep: f64) {
+fn note_disc(comp: usize, captured: &[BladePair], up: V3, cone: f64, shape: &DiscShape, active: u32, total: u32, paint: [u32; 3], forced: bool, fade: f32, sweep: f64) {
+    let Some((ba, bb)) = captured.first() else { return };
     let body = unsafe { read_usize_at(comp + 0x28) };
     // The poses the blade matrices were made from (submit: matA = `body+0x2C8` · `vehicle+0x190`,
     // matB = `body+0x308` · `vehicle+0x210`, which still holds the last build here).
@@ -206,6 +227,17 @@ fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, cone: f64, sha
     };
     let phase = (angle(&mp, bb), angle(&m, ba));
     let turn = (phase.1 - phase.0 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    let total = total.clamp(1, 8);
+    let period = std::f64::consts::TAU / total as f64;
+    // Blades lost: which slots the drawn ones sit in, counted from the first drawn one.
+    let rot_mask = if active >= total {
+        (1u32 << total) - 1
+    } else {
+        captured.iter().fold(1u32, |m_acc, (b, _)| {
+            let delta = (angle(&m, b) - phase.1).rem_euclid(std::f64::consts::TAU);
+            m_acc | 1 << (((delta / period).round() as u32) % total)
+        })
+    };
     let world_dir = |d: V3| (row(&m, 0) * d.x + row(&m, 1) * d.y + row(&m, 2) * d.z).norm();
     // Ring normals in the blade's own frame (across, up, along the turn): the same at every angle.
     let e1 = (-row(ba, 0) - up * (-row(ba, 0)).dot(up)).norm();
@@ -270,7 +302,9 @@ fn note_disc(comp: usize, ba: &[f64; 16], bb: &[f64; 16], up: V3, cone: f64, sha
         ref_world: world_dir(ref_local),
         phase,
         sweep: if turn < 0.0 { -sweep } else { sweep },
-        period: std::f64::consts::TAU / blades.max(1) as f64,
+        period,
+        mask: rot_mask as u8,
+        total_blades: total as u8,
         fade,
         radius: shape.0 * row(ba, 0).len(),
         rings: [r0, r1],
@@ -350,10 +384,41 @@ impl<F: FnOnce()> Drop for Reset<F> {
     }
 }
 
+static PROP_LIB: OnceLock<Option<Mutex<crate::defs::Library>>> = OnceLock::new();
+
+fn load_prop_info(name: &str) -> Option<Arc<PropInfo>> {
+    let heavy = name.rsplit(['/', '\\']).next().is_some_and(|n| n.starts_with("heavy"));
+    let lib = PROP_LIB.get_or_init(|| crate::game::flight::PATHS.get().map(|(g, a)| Mutex::new(crate::defs::Library::new(g, a))));
+    let prop = lib.as_ref().and_then(|l| l.lock().unwrap_or_else(|p| p.into_inner()).get(name)).and_then(|d| d.prop.clone());
+    prop.map(|p| {
+        let airscrew = p.airscrew;
+        let disc = (p.radius > 0.05 && p.disc.iter().all(|s| !s.is_empty())).then(|| Arc::new((p.radius, p.disc.clone())));
+        let text = disc.as_ref().map_or("no blade colours, drawn as blade copies".into(), |s| {
+            let cover: Vec<String> = s.1[0].iter().step_by(8).map(|b| format!("{:.2}", b.cover)).collect();
+            format!("disc, tip {:.2} m at scale 1, one blade covers {} (hub to tip)", s.0, cover.join(" "))
+        });
+        log_line(&format!("rotor blur: {name}: {text}; mast from {:.2} m", p.mast_base));
+        Arc::new(PropInfo { disc, mast_base: p.mast_base, airscrew, blade_height: p.blade_height, heavy })
+    })
+}
+
+/// Synchronous version of [`prop_info`] for definition-load hooks.
+pub(crate) fn prop_info_sync(def: usize) -> Option<Arc<PropInfo>> {
+    if let Some((_, s)) = PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner()).get(&def) {
+        if s.is_some() {
+            return s.clone();
+        }
+    }
+    let name = unsafe { crate::game::editor::def_name(def) }?;
+    let info = load_prop_info(&name);
+    let gen = PROP_INFO_GEN.fetch_add(1, Ordering::Relaxed);
+    PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner()).insert(def, (gen, info.clone()));
+    info
+}
+
 /// A propeller definition's draw data, read from its files on a worker thread the first time:
 /// None until then, or if it is not a propeller with blades.
 pub(crate) fn prop_info(def: usize) -> Option<Arc<PropInfo>> {
-    static LIB: OnceLock<Option<Mutex<crate::defs::Library>>> = OnceLock::new();
     let mut infos = PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, s)) = infos.get(&def) {
         return s.clone();
@@ -362,22 +427,8 @@ pub(crate) fn prop_info(def: usize) -> Option<Arc<PropInfo>> {
     infos.insert(def, (gen, None));
     drop(infos);
     let name = unsafe { crate::game::editor::def_name(def) }?;
-    let heavy = name.rsplit(['/', '\\']).next().is_some_and(|n| n.starts_with("heavy"));
     let _ = std::thread::Builder::new().name("aero-disc".into()).spawn(move || {
-        let lib = LIB.get_or_init(|| crate::game::flight::PATHS.get().map(|(g, a)| Mutex::new(crate::defs::Library::new(g, a))));
-        let prop = lib.as_ref().and_then(|l| l.lock().unwrap_or_else(|p| p.into_inner()).get(&name)).and_then(|d| d.prop.clone()).map(|p| {
-            let a = p.airscrew;
-            (p, a)
-        });
-        let info = prop.map(|(p, airscrew)| {
-            let disc = (p.radius > 0.05 && p.disc.iter().all(|s| !s.is_empty())).then(|| Arc::new((p.radius, p.disc.clone())));
-            let text = disc.as_ref().map_or("no blade colours, drawn as blade copies".into(), |s| {
-                let cover: Vec<String> = s.1[0].iter().step_by(8).map(|b| format!("{:.2}", b.cover)).collect();
-                format!("disc, tip {:.2} m at scale 1, one blade covers {} (hub to tip)", s.0, cover.join(" "))
-            });
-            log_line(&format!("rotor blur: {name}: {text}; mast from {:.2} m", p.mast_base));
-            Arc::new(PropInfo { disc, mast_base: p.mast_base, airscrew, blade_height: p.blade_height, heavy })
-        });
+        let info = load_prop_info(&name);
         let mut infos = PROP_INFOS.lock().unwrap_or_else(|p| p.into_inner());
         if infos.get(&def).is_some_and(|(g, _)| *g == gen) {
             infos.insert(def, (gen, info));
@@ -507,7 +558,7 @@ thread_local! {
     static CHECKED_VIEW: Cell<usize> = const { Cell::new(0) };
     /// While a part draws for its disc: its definition and its first blade's matrix translation
     /// (this frame's, the previous frame's) and scale, taken in `mesh1_detour`.
-    static CAPTURE: Cell<(usize, Option<BladePair>)> = const { Cell::new((0, None)) };
+    static CAPTURE: RefCell<(usize, Vec<BladePair>)> = const { RefCell::new((0, Vec::new())) };
     static FLAT: Cell<(usize, f64, [f64; 3], [f64; 3])> = const { Cell::new((0, 0.0, [0.0; 3], [0.0; 3])) };
     /// While a rotor with a tilted mast draws: its definition and the lean for each matrix (this
     /// frame's, the last), for the hub (`mesh0_detour`) and the blades (`mesh1_detour`).
@@ -540,6 +591,17 @@ fn new_slot(s: Slot) -> u32 {
     i as u32
 }
 
+/// Paint colour 3 for a piece drawn with colour 3 `c3`: a blur tag becomes a tag whose colours
+/// have `colour` third (the push puts a tag's colours back), anything else becomes `colour`.
+pub(crate) fn with_colour3(c3: u32, colour: u32) -> u32 {
+    if c3 & 0xFF00_0000 != MAGIC {
+        return colour;
+    }
+    let mut s = slot((c3 >> 8) & 0x7FFF);
+    s.colours[2] = colour;
+    (c3 & !(0x7FFF << 8)) | new_slot(s) << 8
+}
+
 fn slot(i: u32) -> Slot {
     SLOTS_T.with(|t| t.borrow().get(i as usize).copied().unwrap_or_default())
 }
@@ -568,9 +630,12 @@ unsafe fn blur_of(comp: usize) -> Option<(usize, [f64; 3], f64, usize, f32)> {
     let f = |o: usize| f32::from_bits(read_u32_at(comp + o)) as f64;
     let tau = std::f64::consts::TAU;
     let d = (f(OFF_PROP_ANGLE) - f(OFF_PROP_ANGLE + 4) + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
-    let blades = read_u32_at(comp + OFF_PROP_BLADES).clamp(1, 8) as f64;
+    let (total, mask) = blade_mask(comp);
+    if mask.count_ones() == 0 {
+        return None;
+    }
     // d is one 60 Hz tick of travel.
-    let sweep = (d.abs() * 60.0 * EXPOSURE).min(tau / blades);
+    let sweep = (d.abs() * 60.0 * EXPOSURE).min(max_blade_gap(total, mask));
     if !(sweep > MIN_SWEEP) {
         return None;
     }
@@ -772,7 +837,9 @@ pub(crate) unsafe extern "system" fn editor_draw_detour(c: usize, a2: usize, a3:
     let Some(orig) = ORIGINAL_EDITOR_DRAW.get() else { return 0 };
     std::panic::catch_unwind(|| {
         sync_tls_world();
-        crate::rotor::hubdraw::headed(c, a4, a4, flown(c), true, || tilted(c, a4, a4, || widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8))))
+        crate::rotor::coaxport::with_editor_comp(c, || {
+            crate::rotor::hubdraw::headed(c, a4, a4, flown(c), true, || tilted(c, a4, a4, || widened(c, || orig(c, a2, a3, a4, a5, a6, a7, a8))))
+        })
     })
     .unwrap_or_else(|_| orig(c, a2, a3, a4, a5, a6, a7, a8))
 }
@@ -806,10 +873,9 @@ unsafe fn mesh1_inner(orig: &Mesh1Draw, def: usize, q: usize, ma: usize, mb: usi
     let lean = lean_of(def).filter(|_| readable(ma, 128) && readable(mb, 128));
     let tilt = lean.map(|(la, lb)| (la.matrix(&read(ma)), lb.matrix(&read(mb))));
     CAPTURE.with(|x| {
-        if let (cd, None) = x.get() {
-            if cd == def && readable(ma, 128) && readable(mb, 128) {
-                x.set((cd, Some(tilt.unwrap_or_else(|| (read(ma), read(mb))))));
-            }
+        let mut x = x.borrow_mut();
+        if x.0 == def && x.1.len() < 8 && readable(ma, 128) && readable(mb, 128) {
+            x.1.push(tilt.unwrap_or_else(|| (read(ma), read(mb))));
         }
     });
     let (d, w) = WIDEN.with(|x| x.get());
@@ -926,6 +992,10 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     let blur = std::panic::catch_unwind(|| blur_of(c)).ok().flatten();
     let phi = hinge_extra(c);
     if (blur.is_none() && phi == 0.0) || !readable(ma, 128) || !readable(mb, 128) {
+        // No blades left: no disc for them.
+        if blur.is_none() && readable(c, OFF_PROP_ACTIVE + 4) && blade_mask(c).1 == 0 {
+            DISCS.lock().unwrap_or_else(|p| p.into_inner()).remove(&c);
+        }
         // The blades go at the game's own azimuth: their read-back cyclic may feed the fit.
         CYCLIC.with(|x| {
             if x.get().0 == c {
@@ -947,10 +1017,11 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     let base = read_usize_at(def);
     if let Some(shape) = crate::fx::draw::INSTALLED.load(Ordering::Relaxed).then(|| disc_shape(def)).flatten() {
         // A see-through disc (`fx::draw`), fading in over the sharp blades, then alone.
-        let blades = read_u32_at(c + OFF_PROP_BLADES).clamp(1, 8) as f64;
-        let full = (0.9 * std::f64::consts::TAU / blades).min(DISC_FULL_SWEEP);
+        let (total, mask) = blade_mask(c);
+        let active = mask.count_ones();
+        let full = (0.9 * max_blade_gap(total, mask)).min(DISC_FULL_SWEEP);
         let t = ((sweep - MIN_SWEEP) / (full - MIN_SWEEP)).clamp(0.0, 1.0);
-        CAPTURE.with(|x| x.set((def, None)));
+        CAPTURE.with(|x| *x.borrow_mut() = (def, Vec::new()));
         let (ra, rb) = ka_kb(&m_a, &m_b, axis, phi);
         let r = if t >= 1.0 {
             let keep = MAGIC | new_slot(Slot { blade, base, colours }) << 8;
@@ -958,7 +1029,10 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
         } else {
             orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, a8, a9, a10)
         };
-        if let (_, Some((ba, bb))) = CAPTURE.with(|x| x.replace((0, None))) {
+        let captured = CAPTURE.with(|x| std::mem::take(&mut *x.borrow_mut()).1);
+        if active == 0 {
+            DISCS.lock().unwrap_or_else(|p| p.into_inner()).remove(&c);
+        } else if !captured.is_empty() {
             // The disc lies where the blades ride: on the leaned shaft, or on the tip-path plane and coned.
             let mut up: [f64; 3] = std::array::from_fn(|j| m_a[4 + j]);
             if let Some((la, _)) = lean_of(def) {
@@ -969,7 +1043,7 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
                 Some(f) => (f.a.disc, f.a.cone),
                 None => (up, 0.0),
             };
-            note_disc(c, &ba, &bb, v3(up[0], up[1], up[2]).norm(), cone, &shape, blades as u32, colours, a8 & 0xFF != 0, t as f32, sweep);
+            note_disc(c, &captured, v3(up[0], up[1], up[2]).norm(), cone, &shape, active, total, colours, a8 & 0xFF != 0, t as f32, sweep);
         }
         return r;
     }
@@ -1095,3 +1169,19 @@ pub(crate) unsafe extern "system" fn shadow_b_detour(a1: usize, a2: usize, a3: u
     shadow(ORIGINAL_SHADOW_B.get(), a1, a2, a3, a4, ma, a6, a7, a8, a9)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::max_blade_gap;
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn blade_gap_is_the_widest_between_blades_still_on() {
+        assert_eq!(max_blade_gap(4, 0b1111), TAU / 4.0);
+        assert_eq!(max_blade_gap(4, 0b0101), TAU / 2.0);
+        assert_eq!(max_blade_gap(4, 0b0111), TAU / 2.0);
+        assert_eq!(max_blade_gap(5, 0b10001), 4.0 * TAU / 5.0);
+        assert_eq!(max_blade_gap(2, 0b01), TAU);
+        assert_eq!(max_blade_gap(3, 0), TAU);
+    }
+}

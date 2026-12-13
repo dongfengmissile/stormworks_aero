@@ -61,8 +61,8 @@ mod file {
             ("Condensation in any weather", "Show condensation effects regardless of humidity."),
             ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
             ("G-force effects", "Seated players grey out, black out and pass out under high g, with red-out under negative g, and take damage at extreme g."),
-            ("Wing flexibility & flutter", "Visually bend and twist wings under lift, G-loads, and aeroelastic flutter. Visual only; does not change physics."),
-            ("Aeroelastic force feedback", "Feed wing elastic twist, sweep washout, aileron reversal, flutter, and dynamic wheel flex into flight physics."),
+            ("Wing flexibility & flutter", "Bend and twist wings under lift, G-loads, touchdown bounce, and flutter."),
+            ("Wing flex affects flight", "Wing bending, twisting, and flutter affect lift, roll control, and handling."),
         ];
         let f = flags();
         let flag = |i: usize| Setting { id: f[i].0, label: labels[i].0, tip: labels[i].1, value: Value::Flag(f[i].1) };
@@ -74,12 +74,12 @@ mod file {
             flag(3),
             flag(6),
             flag(10),
+            flag(11),
+            flag(12),
             flag(4),
             flag(5),
             flag(7),
             flag(8),
-            flag(11),
-            flag(12),
             Setting {
                 id: "analysis_window",
                 label: "Analysis window",
@@ -170,9 +170,8 @@ mod file {
         ]
     }
 
-    fn floats() -> [(&'static str, &'static std::sync::atomic::AtomicU32, f32, f32); 2] {
+    fn floats() -> [(&'static str, &'static std::sync::atomic::AtomicU32, f32, f32); 1] {
         [
-            ("wing_flex_stiffness", &crate::game::flight::WING_FLEX_STIFFNESS, 0.1, 10.0),
             ("g_force_intensity", &crate::game::flight::G_FORCE_INTENSITY, 0.25, 3.0),
         ]
     }
@@ -233,8 +232,7 @@ mod tests {
         assert_eq!(decode("<aero flight_model=\"maybe\"/>", "flight_model"), None);
         assert_eq!(decode("", "flight_model"), None);
         assert_eq!(decode("<aero flight_model=\"fal", "flight_model"), None);
-        let with_f = encode_all(&[("flight_model", true)], &[("wing_flex_stiffness", 0.36), ("g_force_intensity", 1.5)]);
-        assert_eq!(decode_f32(&with_f, "wing_flex_stiffness"), Some(0.36));
+        let with_f = encode_all(&[("flight_model", true)], &[("g_force_intensity", 1.5)]);
         assert_eq!(decode_f32(&with_f, "g_force_intensity"), Some(1.5));
         assert_eq!(decode_f32(&with_f, "missing"), None);
     }

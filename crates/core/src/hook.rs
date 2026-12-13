@@ -105,3 +105,20 @@ pub unsafe fn install<T>(name: &str, at: usize, prologue: &[u8], detour: *mut st
     let _ = slot.set(std::mem::transmute_copy::<*mut std::ffi::c_void, T>(&o));
     minhook::MinHook::enable_hook(at as *mut std::ffi::c_void).map_err(|e| format!("enable {name} hook: {e:?}"))
 }
+
+/// Hooks `base + rva` (from `crate::addrs::get()`), storing the original in `slot`. Returns the
+/// hooked virtual address on success.
+pub unsafe fn install_rva<T>(
+    name: &str,
+    base: usize,
+    rva: Option<usize>,
+    detour: *mut std::ffi::c_void,
+    slot: &std::sync::OnceLock<T>,
+) -> Result<usize, String> {
+    let Some(rva) = rva else {
+        return Err(format!("{name}: address not resolved"));
+    };
+    let at = base + rva;
+    install(name, at, &[], detour, slot)?;
+    Ok(at)
+}
