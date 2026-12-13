@@ -1,3 +1,5 @@
+<a href="https://discord.gg/5GT9C5Z9QB"><img alt="Join us on Discord" src="https://img.shields.io/badge/Join%20us%20on%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="40"></a>
+
 ## Aero
 
 Replaces Stormworks air physics with a voxel aerodynamics model ported from [Ferram Aerospace Research Continued](https://github.com/KSPModStewards/Ferram-Aerospace-Research) (FAR) with major improvements and tweaks to fit Stormworks' blocky nature, along with workbench analysis and in-flight tools.
