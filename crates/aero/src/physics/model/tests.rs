@@ -433,3 +433,45 @@ fn atmosphere_curve() {
     assert_eq!(atmosphere(41_000.0).rho, 0.0);
     assert!((atmosphere(0.0).a - 340.3).abs() < 0.5);
 }
+
+/// A bare 4 m rotor on an empty 2 t airframe at 5 rev/s with fixed inflow, and its world shaft axis.
+fn lone_rotor(s: PropLive) -> (PropOut, V3) {
+    let (mut lib, _) = crate::defs::test_library();
+    let mut m = Model::build(Vec::new(), &mut lib, &Designations::default());
+    m.mass = 2000.0;
+    let def = crate::defs::PropDef { rotation_speed: 1.0, max_force: 8000.0, radius: 4.0, root: 0.3, chord: 0.25, ..Default::default() };
+    let axis = v3(0.0, 1.0, 0.0);
+    m.props.push(PropUnit { comp: 0, body: 0, hub: V3::ZERO, axis, ex: v3(1.0, 0.0, 0.0), ez: v3(0.0, 0.0, 1.0), spin: 1.0, def, width: 1.0, airscrew: false, hub_type: None, stiffness: 1.0, lag_damping: 1.0 });
+    let lb = LiveBody { origin: V3::ZERO, rot: [v3(1.0, 0.0, 0.0), axis, v3(0.0, 0.0, 1.0)], trans: v3(0.0, 100.0, 0.0), com: V3::ZERO, vel: V3::ZERO, omega: V3::ZERO, wind: V3::ZERO };
+    (m.prop_live(0, &lb, &s, 5.0, false), lb.dir_to_world(axis))
+}
+
+fn rotor_state(blades: u32, total_blades: u32, active_mask: u32, angle: f64) -> PropLive {
+    PropLive { w: 5.0, pitch: 0.5, blades, total_blades, active_mask, angle, length: 0.5, ..Default::default() }
+}
+
+#[test]
+fn a_lost_blade_halves_thrust_and_whirls_the_hub() {
+    let (two, axis) = lone_rotor(rotor_state(2, 2, 0b11, 0.0));
+    let (one, _) = lone_rotor(rotor_state(1, 2, 0b01, 0.0));
+    let ratio = one.thrust / two.thrust;
+    assert!(two.thrust > 0.0 && (0.4..0.6).contains(&ratio), "{} {}", one.thrust, two.thrust);
+    // The remaining blade pulls the hub its way and lifts on its side; half a turn on, the other way.
+    let (half, _) = lone_rotor(rotor_state(1, 2, 0b01, std::f64::consts::PI));
+    let (f0, fpi) = (one.force.reject(axis), half.force.reject(axis));
+    let (m0, mpi) = (one.moment.reject(axis), half.moment.reject(axis));
+    assert!(f0.len() > 1000.0 && f0.dot(fpi) < -0.9 * f0.len() * fpi.len(), "{f0:?} {fpi:?}");
+    assert!(m0.len() > 100.0 && m0.dot(mpi) < -0.9 * m0.len() * mpi.len(), "{m0:?} {mpi:?}");
+    // The lifting side's moment is not about the shaft.
+    assert!((one.axial - axis * one.axial.dot(axis)).len() < 1e-9);
+}
+
+#[test]
+fn balanced_rotors_have_no_imbalance() {
+    // Intact, and a 4-blade rotor missing two opposite blades: the same as with no imbalance term.
+    for (s, plain) in [(rotor_state(2, 2, 0b11, 0.3), rotor_state(2, 0, 0, 0.3)), (rotor_state(2, 4, 0b0101, 0.3), rotor_state(2, 0, 0, 0.3))] {
+        let (a, _) = lone_rotor(s);
+        let (b, _) = lone_rotor(plain);
+        assert!((a.force - b.force).len() < 1e-9 && (a.moment - b.moment).len() < 1e-9, "{:?} {:?}", a.force, a.moment);
+    }
+}

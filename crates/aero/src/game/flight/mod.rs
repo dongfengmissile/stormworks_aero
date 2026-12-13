@@ -206,18 +206,30 @@ unsafe fn live_angle(comp: usize, src: LiveSrc) -> Option<f64> {
 
 /// Write the vanilla air constants: zeros while enabled, the saved values when switched off.
 unsafe fn air_constants(st: &mut State, enabled: bool) {
-    let base = MODULE_BASE.load(Ordering::Relaxed) + RVA_GAME_SETTINGS;
+    let Some(rva_settings) = stormworks_core::addrs::get().game_settings else {
+        return;
+    };
+    let base = MODULE_BASE.load(Ordering::Relaxed) + rva_settings;
     if !ptr_ok(base, 0xF0) {
         return;
     }
     let rho0 = ((base + OFF_SETTINGS_AIR_DENSITY) as *const f32).read() as f64;
-    if rho0.is_finite() && rho0 > 0.0 {
+    if rho0.is_finite() && (0.1..10.0).contains(&rho0) {
         crate::physics::model::SEA_LEVEL_RHO.store(rho0.to_bits(), Ordering::Relaxed);
     }
     let at = |i: usize| (base + AIR_CONSTANTS[i]) as *mut f32;
     match (enabled, st.saved) {
         (true, None) => {
             let v: [f32; 6] = std::array::from_fn(|i| at(i).read());
+            let rho_ok = rho0.is_finite() && (0.1..10.0).contains(&rho0);
+            let vals_ok = v.iter().all(|&x| x.is_finite() && (0.0..100.0).contains(&x)) && v.iter().any(|&x| x > 0.0);
+            if !rho_ok || !vals_ok {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    log_line(&format!("flight: game_settings air constants failed sanity check (rho={rho0:.3}, vals={v:?}); skipping patch"));
+                }
+                return;
+            }
             log_line(&format!("flight: vanilla air constants {v:?} replaced"));
             st.saved = Some(v);
         }
@@ -229,7 +241,7 @@ unsafe fn air_constants(st: &mut State, enabled: bool) {
         }
         _ => {}
     }
-    if enabled {
+    if enabled && st.saved.is_some() {
         (0..6).for_each(|i| at(i).write(0.0));
     }
 }

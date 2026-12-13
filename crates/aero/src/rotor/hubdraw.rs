@@ -244,18 +244,17 @@ static STRIPPED: LazyLock<Mutex<HashMap<usize, Arc<Stripped>>>> = LazyLock::new(
 static PARTS: LazyLock<Mutex<HashMap<usize, Option<Arc<Part>>>>> = LazyLock::new(Default::default);
 
 /// Cap on distinct head variants built per world (`evq`), preventing unbounded GPU/C++ mesh leaks.
-const MAX_HEADS_PER_WORLD: usize = 64;
+const MAX_HEADS_PER_WORLD: usize = 256;
 /// Debounce for slider-driven workbench head rebuilds (ms) so dragging a slider builds one head.
 const WORKBENCH_DEBOUNCE_MS: u64 = 250;
 
 static WORLD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// World reload / scene swap: drop lazily-built per-world heads, parts, and thread-local state.
-/// (`STRIPPED` is managed per `def` in `strip_base`, which runs before the first scene tick.)
+/// World reload / scene swap: drop lazily-built per-world heads and thread-local state.
+/// (`STRIPPED` and `PARTS` are managed per `def` in `strip_base`, which runs before the first scene tick.)
 pub(crate) fn on_world_reset() {
     WORLD_GEN.fetch_add(1, Ordering::Relaxed);
     heads().clear();
-    PARTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
@@ -268,6 +267,7 @@ fn sync_tls_world() {
             WHY.with(|m| m.borrow_mut().clear());
             AZIMUTHS.with(|m| m.borrow_mut().clear());
             PENDING.with(|m| m.borrow_mut().clear());
+            LAST_HEAD.with(|m| m.borrow_mut().clear());
         }
     });
 }
@@ -321,6 +321,98 @@ pub(crate) unsafe fn strip_base(def: usize, evq: usize) {
     crate::rotor::bentblades::reload(obj, &file, evq);
     log_line(&format!("rotor head: {name}: dummy swashplate cut from the base ({} of {} triangles left)", kept.indices.len() / 3, base.indices.len() / 3));
     STRIPPED.lock().unwrap_or_else(|p| p.into_inner()).insert(def, Arc::new(Stripped { base, name, rest }));
+}
+
+/// Replace `def + OFF_DEF_MESH0` (hub) and `def + OFF_DEF_MESH1` (blade) at definition load time
+/// so the placement ghost, editor thumbnails, and pre-world previews show the modelled head.
+pub(crate) unsafe fn replace_default_meshes(def: usize, evq: usize) {
+    if !readable(def, OFF_DEF_MESH1 + 0xA0)
+        || read_usize_at(def + 0x40) != 0
+        || read_u32_at(def + OFF_DEF_CLASS) != 2
+        || evq < PTR_MIN
+        || !loader_ok()
+    {
+        return;
+    }
+    let m0 = def + OFF_DEF_MESH0;
+    let m1 = def + OFF_DEF_MESH1;
+    if *(m0 as *const u8) != 1
+        || read_usize_at(m0 + OBJ_EVQ) != evq
+        || *(m1 as *const u8) != 1
+        || read_usize_at(m1 + OBJ_EVQ) != evq
+    {
+        return;
+    }
+    let name = crate::game::editor::def_name(def).unwrap_or_default();
+    let prop = crate::marks::aircraft_propeller(&name);
+    let flags = read_u32_at(def + OFF_DEF_PROP_FLAGS);
+    if flags & 6 != 0 && !prop {
+        return;
+    }
+    let Some(info) = crate::rotor::blur::prop_info_sync(def) else { return };
+    if info.heavy || (info.airscrew && !prop) {
+        return;
+    }
+    // Cache the original game meshes in `PARTS` before reloading `mesh_0`/`mesh_1` in place.
+    let Some(part) = part_of(def, &info) else { return };
+    let blades = 3usize;
+    let look = if prop {
+        Look::Propeller(crate::marks::PropStyle::default().look())
+    } else {
+        Look::of(None, blades as u32)
+    };
+    let fit = if prop {
+        part.prop_fit(blades, 0.5, 1.0)
+    } else {
+        part.fit(blades, 0.5, 1.0, 0.0, part.stripped.is_some(), false)
+    };
+    let Some(fit) = fit else { return };
+    let kit = hubmodel::build(look, fit.clone());
+    let Some(mut blade) = hubmodel::blade::build(&kit, &part.blade) else { return };
+    let Some(sub0) = part.blade.subs.first().cloned() else { return };
+    let (placed, _) = hubmodel::pose(&kit, &Input::default());
+
+    let mut merged = shape::Mesh::default();
+    for p in &placed {
+        let Piece::Mesh(i) = p.piece else { continue };
+        let m = &kit.meshes[i].1;
+        for j in 0..m.pos.len() {
+            let pos = p.xf.p(m.pos[j].map(|x| x as f64)).map(|x| x as f32);
+            let nrm = unit_or(p.xf.d(m.nrm[j].map(|x| x as f64)), Y).map(|x| x as f32);
+            merged.pos.push(pos);
+            merged.nrm.push(nrm);
+            merged.col.push(m.col[j]);
+        }
+    }
+    let Some(mut hub_mesh) = to_mesh(&merged, &sub0) else { return };
+    game_winding(&mut hub_mesh);
+    let Some(hub_file) = bladebend::write(&hub_mesh) else { return };
+
+    let posed_y = placed
+        .iter()
+        .find(|p| matches!(p.piece, Piece::Blade(_)))
+        .map(|p| p.xf.t[1])
+        .unwrap_or(fit.height);
+    let dy = (posed_y - fit.height) as f32;
+    if dy.abs() > 1e-6 {
+        for v in &mut blade.verts {
+            v.pos[1] += dy;
+        }
+        for s in &mut blade.subs {
+            s.aabb[1] += dy;
+            s.aabb[4] += dy;
+        }
+    }
+    game_winding(&mut blade);
+    let Some(blade_file) = bladebend::write(&blade) else { return };
+
+    crate::rotor::bentblades::reload(m0, &hub_file, evq);
+    crate::rotor::bentblades::reload(m1, &blade_file, evq);
+    log_line(&format!(
+        "rotor head: replaced default meshes for {name} (hub {} tris, blade {} tris)",
+        hub_mesh.indices.len() / 3,
+        blade.indices.len() / 3
+    ));
 }
 
 /// The part's room from its loaded definition's meshes (`hubmodel::part`).
@@ -450,6 +542,8 @@ thread_local! {
     static TLS_WORLD_GEN: Cell<u64> = const { Cell::new(0) };
     /// Workbench slider debounce: (pending key, when it was last changed) per component.
     static PENDING: RefCell<HashMap<usize, (Key, Instant)>> = RefCell::new(HashMap::new());
+    /// Last ready head drawn per component, kept on screen while a new variant debounces or uploads.
+    static LAST_HEAD: RefCell<HashMap<usize, Arc<Head>>> = RefCell::new(HashMap::new());
 }
 
 struct ClearDrawing;
@@ -652,15 +746,27 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
     let port = if prop { style.pass() && crate::rotor::propport::hooks::live() } else { crate::rotor::coaxport::keeps_top(marks.as_ref().and_then(|m| m.hub)) };
     let key = Key { def: base, look, blades: n, length: q(length), width: q(width), tilt: q(tilt), port };
     let evq = read_usize_at(base + OFF_DEF_MESH1 + OBJ_EVQ);
+    let last_ready = || -> Option<Arc<Head>> {
+        LAST_HEAD.with(|m| {
+            m.borrow()
+                .get(&c)
+                .filter(|h| h.base == base && h.evq == evq && h.ready())
+                .cloned()
+        })
+    };
     let found = heads().get(&key).cloned();
     let head = match found {
-        Some(Some(h)) if h.evq == evq => h,
+        Some(Some(h)) if h.evq == evq => {
+            if h.ready() {
+                h
+            } else {
+                last_ready().ok_or(Log("waiting for its head's meshes to reach the GPU"))?
+            }
+        }
         Some(None) => return Err(Log("its head could not be built")),
         _ => {
-            // In the workbench, debounce new head keys so dragging a slider does not leak 35-40
-            // C++/GPU meshes per intermediate notch.
-            if crate::game::editor::editor_active() {
-                let settled = PENDING.with(|p| {
+            let settled = !crate::game::editor::editor_active()
+                || PENDING.with(|p| {
                     let mut p = p.borrow_mut();
                     if p.len() > 256 {
                         p.clear();
@@ -673,44 +779,53 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
                         entry.1.elapsed().as_millis() as u64 >= WORKBENCH_DEBOUNCE_MS
                     }
                 });
-                if !settled {
-                    return Err(Quiet);
+            if !settled {
+                last_ready().ok_or(Quiet)?
+            } else {
+                let built_now = heads().values().filter(|h| h.as_ref().is_some_and(|h| h.evq == evq)).count();
+                if built_now >= MAX_HEADS_PER_WORLD {
+                    static CAPPED: AtomicBool = AtomicBool::new(false);
+                    if !CAPPED.swap(true, Ordering::Relaxed) {
+                        log_line(&format!("rotor head: built {MAX_HEADS_PER_WORLD} head variants in this world; new variants drawn as the game's"));
+                    }
+                    last_ready().ok_or(Quiet)?
+                } else {
+                    // Built here, on the thread that pushes the world's resource events.
+                    if evq < PTR_MIN {
+                        return Err(Log("no resource queue"));
+                    }
+                    if BUILDING.with(|b| b.replace(true)) {
+                        return Err(Log("another head is being built"));
+                    }
+                    let _building = Building;
+                    // A new world: the last one's meshes went with it.
+                    if matches!(&found, Some(Some(h)) if h.evq != evq) {
+                        BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
+                        PARTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
+                    }
+                    let part = part_of(base, &info);
+                    let head = part.and_then(|p| build(key, &p, length, width, tilt, evq));
+                    if head.is_none() {
+                        log_line(&format!("rotor head: def {base:#x} {look:?} {n} blades: not built, drawn as the game's"));
+                    }
+                    heads().insert(key, head.clone());
+                    let h = head.ok_or(Log("its head could not be built"))?;
+                    if h.ready() {
+                        h
+                    } else {
+                        last_ready().ok_or(Log("waiting for its head's meshes to reach the GPU"))?
+                    }
                 }
             }
-            // Cap distinct built heads per world so VRAM/C++ mesh_obj allocations stay bounded.
-            let built_now = heads().values().filter(|h| h.as_ref().is_some_and(|h| h.evq == evq)).count();
-            if built_now >= MAX_HEADS_PER_WORLD {
-                static CAPPED: AtomicBool = AtomicBool::new(false);
-                if !CAPPED.swap(true, Ordering::Relaxed) {
-                    log_line(&format!("rotor head: built {MAX_HEADS_PER_WORLD} head variants in this world; new variants drawn as the game's"));
-                }
-                return Err(Quiet);
-            }
-            // Built here, on the thread that pushes the world's resource events.
-            if evq < PTR_MIN {
-                return Err(Log("no resource queue"));
-            }
-            if BUILDING.with(|b| b.replace(true)) {
-                return Err(Log("another head is being built"));
-            }
-            let _building = Building;
-            // A new world: the last one's meshes went with it.
-            if matches!(&found, Some(Some(h)) if h.evq != evq) {
-                BLADE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
-                PARTS.lock().unwrap_or_else(|p| p.into_inner()).remove(&base);
-            }
-            let part = part_of(base, &info);
-            let head = part.and_then(|p| build(key, &p, length, width, tilt, evq));
-            if head.is_none() {
-                log_line(&format!("rotor head: def {base:#x} {look:?} {n} blades: not built, drawn as the game's"));
-            }
-            heads().insert(key, head.clone());
-            head.ok_or(Log("its head could not be built"))?
         }
     };
-    if !head.ready() {
-        return Err(Log("waiting for its head's meshes to reach the GPU"));
-    }
+    LAST_HEAD.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 4096 {
+            m.clear();
+        }
+        m.insert(c, head.clone());
+    });
     let read = |p: usize| (p as *const [f64; 16]).read_unaligned();
     let (pa, pb) = (read(ma), read(mb));
     let inp = if prop { prop_inputs(c) } else { inputs(c, &head.kit, &pa, tilt, s) };

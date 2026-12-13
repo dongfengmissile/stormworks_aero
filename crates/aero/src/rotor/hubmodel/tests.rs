@@ -278,17 +278,24 @@ fn spinner_fits_a_chamfered_fuselage() {
 fn compact_moves_the_head_back_a_block() {
     use crate::marks::{PropStyle, SpinnerMount};
     let fit = prop_fit(3);
-    let lowest = |mount| {
-        let kit = build(Look::Propeller(PropStyle { mount, ..Default::default() }), fit.clone());
+    let info = |mount, spinner_size| {
+        let kit = build(Look::Propeller(PropStyle { mount, spinner_size, ..Default::default() }), fit.clone());
         let (pose, _) = pose(&kit, &Input::default());
         let spinner = kit.meshes.iter().position(|m| m.0 == "prop_spinner").unwrap();
         let p = pose.iter().find(|p| matches!(p.piece, Piece::Mesh(i) if i == spinner)).unwrap();
         let blade = pose.iter().find(|p| matches!(p.piece, Piece::Blade(0))).unwrap();
-        (kit.meshes[spinner].1.bounds().0[1] + p.xf.t[1], blade.xf.t[1])
+        let (lo, hi) = kit.meshes[spinner].1.bounds();
+        (lo[1] as f64 + p.xf.t[1], hi[1] as f64 + p.xf.t[1], blade.xf.t[1])
     };
-    let ((full, full_blade), (compact, compact_blade)) = (lowest(SpinnerMount::Full), lowest(SpinnerMount::Compact));
-    assert!((full + 0.125).abs() < 1e-6 && (compact + 0.125).abs() < 1e-6, "both from the back face: {full} {compact}");
-    assert!((full_blade - fit.height).abs() < 1e-9 && (compact_blade - (fit.height - 0.257)).abs() < 1e-6, "{full_blade} {compact_blade}");
+    let ((full_lo, _, full_blade), (compact_lo, compact_hi, compact_blade)) =
+        (info(SpinnerMount::Full, 1), info(SpinnerMount::Compact, 1));
+    assert!((full_lo + 0.125).abs() < 1e-6 && (compact_lo + 0.125).abs() < 1e-6, "both from the back face: {full_lo} {compact_lo}");
+    assert!((full_blade - fit.height).abs() < 1e-9, "{full_blade}");
+    assert!(compact_blade > fit.height - 0.257 && compact_blade > compact_lo && compact_blade < compact_hi,
+        "compact blade centered inside spinner: lo={compact_lo} blade={compact_blade} hi={compact_hi}");
+    let (_, _, c2) = info(SpinnerMount::Compact, 2);
+    let (_, _, c3) = info(SpinnerMount::Compact, 3);
+    assert!(c3 > c2 && c2 > compact_blade, "larger spinner moves blades outward: {compact_blade} {c2} {c3}");
 }
 
 #[test]

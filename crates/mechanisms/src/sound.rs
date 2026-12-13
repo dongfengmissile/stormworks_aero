@@ -4,13 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::editor::ptr_ok;
 use crate::logging::log_line;
-use crate::memory::{bytes_match, read_u32_at, read_usize_at, PTR_MIN};
+use crate::memory::{read_u32_at, read_usize_at, PTR_MIN};
 
-/// `sfx_bank_play(bank, &handle, index, volume, loop, pitch)` and `sound_handle_release(&handle)`.
-const RVA_SFX_BANK_PLAY: usize = 0x2ec580;
-const SFX_BANK_PLAY_PROLOGUE: [u8; 32] = [0x48, 0x89, 0x54, 0x24, 0x10, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0xDA, 0x33, 0xD2, 0x89, 0x54, 0x24, 0x40, 0x49, 0x63, 0xC0, 0x48, 0x83, 0xC0, 0x03, 0x48, 0x8D, 0x04, 0x40, 0x4C, 0x8D];
-const RVA_SOUND_HANDLE_RELEASE: usize = 0x2eca20;
-const SOUND_HANDLE_RELEASE_PROLOGUE: [u8; 32] = [0x48, 0x89, 0x4C, 0x24, 0x08, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x89, 0x4C, 0x24, 0x38, 0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x27, 0xF0, 0xFF, 0x48, 0x08, 0x48, 0x8B];
 /// The editor's UI sound bank (pointer) and the volume it plays them at (f32).
 const OFF_EDITOR_SFX_BANK: usize = 0x2158;
 const OFF_EDITOR_SFX_VOLUME: usize = 0x2160;
@@ -32,13 +27,17 @@ pub(crate) unsafe fn on_editor_tick(editor: usize) {
         return;
     }
     let base = crate::state::MODULE_BASE.load(Ordering::SeqCst);
-    let (play, release) = (base + RVA_SFX_BANK_PLAY, base + RVA_SOUND_HANDLE_RELEASE);
-    if base == 0 || !bytes_match(play, &SFX_BANK_PLAY_PROLOGUE) || !bytes_match(release, &SOUND_HANDLE_RELEASE_PROLOGUE) {
+    let a = stormworks_core::addrs::get();
+    let (Some(rva_play), Some(rva_release)) = (a.sfx_bank_play, a.sound_handle_release) else {
         if !WARNED.swap(true, Ordering::Relaxed) {
-            log_line("sound: sfx_bank_play not found (game update?): no error sound");
+            log_line("sound: sfx_bank_play not resolved: no error sound");
         }
         return;
+    };
+    if base == 0 {
+        return;
     }
+    let (play, release) = (base + rva_play, base + rva_release);
     if !ptr_ok(editor + OFF_EDITOR_SFX_BANK, 0x10) {
         return;
     }

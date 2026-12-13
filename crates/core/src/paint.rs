@@ -52,11 +52,11 @@ fn flight_shown() -> bool {
 
 /// The block paint in the game render (workbench and flight). Failure only loses the paint.
 pub unsafe fn install() {
-    let at = crate::state::MODULE_BASE.load(Ordering::SeqCst) + crate::offsets::RVA_CHUNK_DRAW;
-    if !crate::hook::verify(at, &crate::offsets::CHUNK_DRAW_PROLOGUE) {
-        log_line(&format!("opaque_chunk_draw_item prologue mismatch at {at:#x}; blocks not painted"));
+    let Some(rva) = crate::addrs::get().chunk_draw else {
+        log_line("opaque_chunk_draw_item not resolved; blocks not painted");
         return;
-    }
+    };
+    let at = crate::state::MODULE_BASE.load(Ordering::SeqCst) + rva;
     // Batches the paint's draws (`draw_elements_detour`); without it each run is its own draw.
     let gl32 = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(c"opengl32.dll".as_ptr().cast());
     let de = if gl32.is_null() { None } else { windows_sys::Win32::System::LibraryLoader::GetProcAddress(gl32, c"glDrawElements".as_ptr().cast()) };

@@ -44,9 +44,10 @@ pub(crate) fn main_viewproj() -> Option<[f64; 16]> {
     }
     let g = SIM_STATE.load(Ordering::Relaxed);
     let base = crate::state::MODULE_BASE.load(Ordering::Relaxed);
+    let sim_vt = base + stormworks_core::addrs::get().sim_state_vtable?;
     let m = g + OFF_SIM_MAIN_CAMERA + OFF_CAM_VIEWPROJ_F64;
     unsafe {
-        if !crate::game::editor::ptr_ok(g, 8) || read_usize_at(g) != base + RVA_SIM_STATE_VTABLE || !crate::game::editor::ptr_ok(m, 128) {
+        if !crate::game::editor::ptr_ok(g, 8) || read_usize_at(g) != sim_vt || !crate::game::editor::ptr_ok(m, 128) {
             return None;
         }
         let vp: [f64; 16] = std::array::from_fn(|k| f64::from_bits(read_usize_at(m + 8 * k) as u64));

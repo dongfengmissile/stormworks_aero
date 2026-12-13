@@ -373,10 +373,14 @@ pub(super) fn from_body(v: &[f32], rot: &[V3; 3]) -> V3 {
 /// This game is a multiplayer client: the host flies the vehicles, bodies here only follow its poses.
 pub(crate) fn net_client() -> bool {
     let base = MODULE_BASE.load(Ordering::Relaxed);
-    if base == 0 || !ptr_ok(base + RVA_NET_IS_MULTIPLAYER, 2) {
+    let a = stormworks_core::addrs::get();
+    let (Some(rva_m), Some(rva_a)) = (a.net_is_multiplayer, a.net_is_authoritative) else {
+        return false;
+    };
+    if base == 0 || !ptr_ok(base + rva_m, 1) || !ptr_ok(base + rva_a, 1) {
         return false;
     }
-    unsafe { *((base + RVA_NET_IS_MULTIPLAYER) as *const u8) != 0 && *((base + RVA_NET_IS_AUTHORITATIVE) as *const u8) == 0 }
+    unsafe { *((base + rva_m) as *const u8) != 0 && *((base + rva_a) as *const u8) == 0 }
 }
 
 #[cfg(test)]

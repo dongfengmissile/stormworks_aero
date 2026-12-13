@@ -19,27 +19,11 @@ use crate::game::midhook::{Asm, Site};
 use crate::offsets::*;
 use crate::physics::prop::Hub;
 
-/// Chunk mesh builder pass A (0x4A6D70) at its shape-0 test, pass B (0x4A5A10) where it loads the
-/// surface; both keep the component in r15 and the surface in rsi (build `22e792753489`).
-const RVA_PASS_A: usize = 0x507c7b;
-const PASS_A_BYTES: [u8; 10] = [0x83, 0x7E, 0x38, 0x00, 0x0F, 0x84, 0xB2, 0x0A, 0x00, 0x00];
-const RVA_PASS_A_NEXT: usize = 0x508737;
-const RVA_PASS_A_BACK: usize = 0x507c85;
-const RVA_PASS_B: usize = 0x50691f;
+/// Chunk mesh builder pass A at its shape-0 test (`cmp dword [rsi+0x38], 0; jz next`), pass B
+/// where it loads the surface (`mov rsi, [rax+rdx*8]; mov r8d, [rsi+8]`); both keep the component
+/// in r15 and the surface in rsi.
+const PASS_A_HEAD: [u8; 6] = [0x83, 0x7E, 0x38, 0x00, 0x0F, 0x84];
 const PASS_B_BYTES: [u8; 8] = [0x48, 0x8B, 0x34, 0xD0, 0x44, 0x8B, 0x46, 0x08];
-const RVA_PASS_B_NEXT: usize = 0x5073ff;
-const RVA_PASS_B_BACK: usize = 0x506927;
-/// `body_rebuild_dirty_chunks(body, ctx, grid)` (the workbench's grid toggle, editor event 68).
-const RVA_REBUILD: usize = 0x506290;
-const REBUILD_PROLOGUE: [u8; 24] = [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC];
-/// `component_surface_at(comp, int3* local cell, body direction) -> surface*` (vtable slot 77,
-/// shared by every class but the microprocessor; editor callers only), installed build
-/// `ef7b6b1e688d`. Its prologue is checked around a rip displacement (bytes 39..43).
-const RVA_SURFACE_AT: usize = 0x38d3c0;
-const SURFACE_AT_HEAD: [u8; 39] = [
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8B, 0xDA, 0x48, 0x8B, 0xF9, 0x41, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x41, 0x83, 0xF8, 0x05, 0x77, 0x53, 0x49, 0x63, 0xC0, 0x48, 0x8D, 0x0D,
-];
-const SURFACE_AT_TAIL: [u8; 8] = [0x44, 0x8B, 0x84, 0x81, 0x38, 0xD5, 0x38, 0x00];
 type SurfaceAt = unsafe extern "system" fn(usize, usize, u32) -> usize;
 static ORIGINAL_SURFACE_AT: std::sync::OnceLock<SurfaceAt> = std::sync::OnceLock::new();
 
@@ -54,19 +38,9 @@ unsafe extern "system" fn surface_at_detour(comp: usize, cell: usize, dir: u32) 
 }
 
 unsafe fn install_surface_hook(base: usize) {
-    use minhook::MinHook;
-    let at = base + RVA_SURFACE_AT;
-    if !crate::memory::bytes_match(at, &SURFACE_AT_HEAD) || !crate::memory::bytes_match(at + 43, &SURFACE_AT_TAIL) {
-        log_line("coaxial top connection: surface lookup not the known one; hidden faces keep their node in the workbench");
-        return;
-    }
-    let hooked = MinHook::create_hook(at as *mut std::ffi::c_void, surface_at_detour as *mut std::ffi::c_void).and_then(|orig| {
-        let _ = ORIGINAL_SURFACE_AT.set(std::mem::transmute::<*mut std::ffi::c_void, SurfaceAt>(orig));
-        MinHook::enable_hook(at as *mut std::ffi::c_void)
-    });
-    match hooked {
-        Ok(()) => log_line("coaxial top connection: surface lookup hooked (hidden faces have no node)"),
-        Err(e) => log_line(&format!("coaxial top connection: surface lookup hook: {e:?}; hidden faces keep their node in the workbench")),
+    match crate::hook::install_rva("surface lookup", base, stormworks_core::addrs::get().surface_at, surface_at_detour as *mut std::ffi::c_void, &ORIGINAL_SURFACE_AT) {
+        Ok(_) => log_line("coaxial top connection: surface lookup hooked (hidden faces have no node)"),
+        Err(e) => log_line(&format!("coaxial top connection: {e}; hidden faces keep their node in the workbench")),
     }
 }
 
@@ -110,28 +84,125 @@ unsafe extern "system" fn hide_face(comp: usize, surf: usize) -> bool {
     std::panic::catch_unwind(|| hidden(comp, surf)).unwrap_or(false)
 }
 
-unsafe fn hidden(comp: usize, surf: usize) -> bool {
-    if surf < PTR_MIN || comp < PTR_MIN || read_u32_at(surf + OFF_SURF_SHAPE) != 3 || !readable(comp + 0x58, 8) {
+unsafe fn hidden_on_variant(v: usize, surf: usize) -> bool {
+    if surf < PTR_MIN || v < PTR_MIN || read_u32_at(surf + OFF_SURF_SHAPE) != 3 {
         return false;
     }
     // The +y face; a variant mirrored in y has it facing -y (the back connection then faces +y).
-    let v = read_usize_at(comp + 0x58);
-    let mirrored_y = v >= PTR_MIN && readable(v + OFF_DEF_MIRROR, 1) && *((v + OFF_DEF_MIRROR) as *const u8) & 2 != 0;
+    let mirrored_y = readable(v + OFF_DEF_MIRROR, 1) && *((v + OFF_DEF_MIRROR) as *const u8) & 2 != 0;
     let front = if mirrored_y && crate::game::editor::def_name(v).is_some_and(|n| crate::marks::aircraft_propeller(&n)) { 3 } else { 2 };
-    read_u32_at(surf + OFF_SURF_ORIENT) == front && keeps(comp, crate::marks::get(comp).as_ref()) == Some(false)
+    read_u32_at(surf + OFF_SURF_ORIENT) == front
+}
+
+unsafe fn hidden(comp: usize, surf: usize) -> bool {
+    if comp < PTR_MIN || !readable(comp + 0x58, 8) {
+        return false;
+    }
+    let v = read_usize_at(comp + 0x58);
+    hidden_on_variant(v, surf) && keeps(comp, crate::marks::get(comp).as_ref()) == Some(false)
+}
+
+/// Whether a definition variant hides its top/front port by default (used for placement ghosts
+/// where no component instance exists yet).
+unsafe fn default_hides_variant(v: usize) -> bool {
+    if v < PTR_MIN || !readable(v + OFF_DEF_PROP_FLAGS, 4) {
+        return false;
+    }
+    if crate::rotor::propport::hooks::live() && crate::game::editor::def_name(v).is_some_and(|n| crate::marks::aircraft_propeller(&n)) {
+        return true;
+    }
+    let flags = read_u32_at(v + OFF_DEF_PROP_FLAGS);
+    flags & DEF_FLAG_COAXIAL != 0 && flags & 4 == 0
+}
+
+thread_local! {
+    static EDITOR_COMP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets the component currently being drawn by `force_emitter_editor_draw` so `draw_def_surfaces`
+/// can filter its hidden port surface.
+pub(crate) fn with_editor_comp<R>(comp: usize, f: impl FnOnce() -> R) -> R {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EDITOR_COMP.with(|c| c.set(self.0));
+        }
+    }
+    let prev = EDITOR_COMP.with(|c| c.replace(comp));
+    let _reset = Reset(prev);
+    f()
+}
+
+type DrawDefSurfaces = unsafe extern "system" fn(usize, usize, usize, usize, u8, u32, u32, u32, u8) -> usize;
+static ORIGINAL_DRAW_SURFACES: std::sync::OnceLock<DrawDefSurfaces> = std::sync::OnceLock::new();
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn draw_def_surfaces_detour(variant: usize, a2: usize, a3: usize, a4: usize, a5: u8, c1: u32, c2: u32, c3: u32, a9: u8) -> usize {
+    let Some(orig) = ORIGINAL_DRAW_SURFACES.get() else { return 0 };
+    let handled = std::panic::catch_unwind(|| {
+        if a9 != 0 || variant < PTR_MIN || !readable(variant, 8) {
+            return None;
+        }
+        let comp = EDITOR_COMP.with(|c| c.get());
+        let should_hide = if comp != 0 {
+            readable(comp + 0x58, 8) && read_usize_at(comp + 0x58) == variant && keeps(comp, crate::marks::get(comp).as_ref()) == Some(false)
+        } else {
+            default_hides_variant(variant)
+        };
+        if !should_hide {
+            return None;
+        }
+        let base_def = read_usize_at(variant);
+        if base_def < PTR_MIN {
+            return None;
+        }
+        let surfs = stormworks_core::editor::ring(base_def + 0x48, 4096)?;
+        let filtered: Vec<usize> = surfs.iter().copied().filter(|&s| !hidden_on_variant(variant, s)).collect();
+        if filtered.len() == surfs.len() {
+            return None;
+        }
+        if filtered.is_empty() {
+            return Some(0);
+        }
+        let mut fake_base = [0u64; 12];
+        fake_base[9] = filtered.as_ptr() as u64; // +0x48: ring ptr
+        fake_base[10] = filtered.len() as u64; // +0x50: cap (low u32), head = 0 (high u32)
+        fake_base[11] = filtered.len() as u64; // +0x58: count (low u32)
+        crate::rotor::bentblades::with_variant(variant, fake_base.as_ptr() as usize, |v| orig(v, a2, a3, a4, a5, c1, c2, c3, a9))
+    })
+    .ok()
+    .flatten();
+    handled.unwrap_or_else(|| orig(variant, a2, a3, a4, a5, c1, c2, c3, a9))
+}
+
+unsafe fn install_draw_surfaces_hook(base: usize) {
+    match crate::hook::install_rva("draw def surfaces", base, stormworks_core::addrs::get().draw_def_surfaces, draw_def_surfaces_detour as *mut std::ffi::c_void, &ORIGINAL_DRAW_SURFACES) {
+        Ok(_) => log_line("coaxial top connection: draw_def_surfaces hooked (hidden faces omitted in editor highlights and ghosts)"),
+        Err(e) => log_line(&format!("coaxial top connection: {e}; hidden faces still show in editor highlights")),
+    }
 }
 
 /// Install both builder hooks (under `hook::Exclusive`, at startup).
 pub(crate) unsafe fn install(base: usize) {
+    let addrs = stormworks_core::addrs::get();
+    let (Some((pa_site, pa_next, pa_back)), Some((pb_site, pb_next, pb_back))) = (addrs.pass_a, addrs.pass_b) else {
+        log_line("coaxial top connection: chunk pass sites not resolved; the octagon shows on every coaxial part");
+        return;
+    };
+    static PASS_A_EXPECT: std::sync::OnceLock<[u8; 10]> = std::sync::OnceLock::new();
+    let pass_a_expect = PASS_A_EXPECT.get_or_init(|| {
+        let rel = (pa_next.wrapping_sub(pa_back) as i32).to_le_bytes();
+        [PASS_A_HEAD[0], PASS_A_HEAD[1], PASS_A_HEAD[2], PASS_A_HEAD[3], PASS_A_HEAD[4], PASS_A_HEAD[5], rel[0], rel[1], rel[2], rel[3]]
+    });
     let mut a = Asm::default();
-    a.b(&PASS_A_BYTES[..4]).jcc_abs(4, base + RVA_PASS_A_NEXT).jmp_abs(base + RVA_PASS_A_BACK);
+    a.b(&PASS_A_HEAD[..4]).jcc_abs(4, base + pa_next).jmp_abs(base + pa_back);
     let mut b = Asm::default();
-    b.b(&PASS_B_BYTES[4..]).jmp_abs(base + RVA_PASS_B_BACK);
+    b.b(&PASS_B_BYTES[4..]).jmp_abs(base + pb_back);
     // rcx = r15 (component), rdx = rsi (surface).
     const ARGS: [u8; 6] = [0x4C, 0x89, 0xF9, 0x48, 0x89, 0xF2];
     let sites = [
-        Site { name: "chunk pass A", at: base + RVA_PASS_A, expect: &PASS_A_BYTES, pre: &[], args: &ARGS, orig: a, skip: base + RVA_PASS_A_NEXT, pred: hide_face },
-        Site { name: "chunk pass B", at: base + RVA_PASS_B, expect: &PASS_B_BYTES, pre: &PASS_B_BYTES[..4], args: &ARGS, orig: b, skip: base + RVA_PASS_B_NEXT, pred: hide_face },
+        Site { name: "chunk pass A", at: base + pa_site, expect: pass_a_expect, pre: &[], args: &ARGS, orig: a, skip: base + pa_next, pred: hide_face },
+        Site { name: "chunk pass B", at: base + pb_site, expect: &PASS_B_BYTES, pre: &PASS_B_BYTES[..4], args: &ARGS, orig: b, skip: base + pb_next, pred: hide_face },
     ];
     for s in &sites {
         if !crate::memory::bytes_match(s.at, s.expect) {
@@ -158,6 +229,7 @@ pub(crate) unsafe fn install(base: usize) {
     }
     // Only with the faces hidden: a node without its face would be worse than both showing.
     install_surface_hook(base);
+    install_draw_surfaces_hook(base);
 }
 
 /// Each part's top-connection state as last baked, by component, for the workbench vehicle
@@ -207,10 +279,10 @@ pub(crate) unsafe fn editor_tick(editor: usize) {
         return;
     }
     let base = stormworks_core::state::MODULE_BASE.load(Ordering::Relaxed);
-    if !crate::memory::bytes_match(base + RVA_REBUILD, &REBUILD_PROLOGUE) {
+    let Some(rva_rebuild) = stormworks_core::addrs::get().rebuild else {
         return;
-    }
-    let rebuild: unsafe extern "system" fn(usize, usize, u8) = std::mem::transmute(base + RVA_REBUILD);
+    };
+    let rebuild: unsafe extern "system" fn(usize, usize, u8) = std::mem::transmute(base + rva_rebuild);
     let ctx = read_usize_at(editor + OFF_EDITOR_CTX);
     let grid = read_usize_at(editor + OFF_EDITOR_GRID);
     if ctx < PTR_MIN || grid < PTR_MIN || !readable(grid, 1) {

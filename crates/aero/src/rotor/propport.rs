@@ -62,25 +62,8 @@ pub(crate) mod hooks {
     use crate::logging::log_line;
     use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
 
-    /// `file_read_text(fs, u8 mode, gstring* path, gstring* out) -> u8` (0 on success): reads a
-    /// whole file into `out`; the definition loader parses `out` in place afterwards, once per
-    /// mirror variant. Frees `path` inside. Called from 28 sites on worker threads (installed build
-    /// `ef7b6b1e688d`).
-    const RVA_READ_TEXT: usize = 0x18bf00;
-    const READ_TEXT_PROLOGUE: [u8; 36] = [0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08, 0x49, 0x89, 0x6B, 0x10, 0x4D, 0x89, 0x43, 0x18, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x50, 0x4D, 0x8B, 0xF1, 0x49, 0x8B, 0xF0, 0x0F, 0xB6, 0xDA, 0x48, 0x8B, 0xF9, 0x33];
     const FILE_NAME: &[u8] = b"aircraft_propeller.xml";
-    /// `vehicle_build_fluid_shaft_networks(x, ?)`: links the power slots of the components in the
-    /// ring at `x+0x3B0`.
-    const RVA_NETWORKS: usize = 0x504480;
-    const NETWORKS_PROLOGUE: [u8; 34] = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x40, 0xFF, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xC0, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x05];
     const OFF_NET_COMPONENTS: usize = 0x3B0;
-    /// `gstring_reserve(gstring*, u32 size)`: grows the buffer (game allocator), keeping its text.
-    const RVA_GSTRING_RESERVE: usize = 0x184cc0;
-    const GSTRING_RESERVE_PROLOGUE: [u8; 15] = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20, 0xBB, 0x20, 0x00, 0x00, 0x00];
-    /// `component_find_logic_port_record(def, index, mode, type, u8, u32)`: the force emitter's init
-    /// takes its second power slot's record from `(def, 1, 0, 2, 0, 0)`.
-    const RVA_FIND_PORT: usize = 0x387070;
-    const FIND_PORT_PROLOGUE: [u8; 24] = [0x44, 0x89, 0x44, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x41, 0x8D, 0x41, 0xFE, 0x41, 0x8B, 0xF9, 0x83, 0xF8, 0x02, 0x44, 0x8B];
 
     /// Force emitter power slots A (the back connection) and B, their node records, the bridge each
     /// holds to the other, and A's value the init sets to 1e6 when there is a B (1.0 from the
@@ -145,8 +128,9 @@ pub(crate) mod hooks {
             }
             return;
         };
+        let Some(r_res) = stormworks_core::addrs::get().gstr_reserve else { return };
         let base = stormworks_core::state::MODULE_BASE.load(Ordering::Relaxed);
-        let reserve: Reserve = std::mem::transmute(base + RVA_GSTRING_RESERVE);
+        let reserve: Reserve = std::mem::transmute(base + r_res);
         reserve(g, new.len() as u32 + 1);
         let data = read_usize_at(g);
         if data < PTR_MIN || (read_u32_at(g + 12) as usize) < new.len() + 1 {
@@ -170,8 +154,9 @@ pub(crate) mod hooks {
     /// one power node (off) or two (on).
     unsafe fn gate(x: usize) {
         let Some(comps) = stormworks_core::editor::ring(x + OFF_NET_COMPONENTS, 1 << 20) else { return };
+        let Some(r_find) = stormworks_core::addrs::get().find_port else { return };
         let base = stormworks_core::state::MODULE_BASE.load(Ordering::Relaxed);
-        let find: FindPort = std::mem::transmute(base + RVA_FIND_PORT);
+        let find: FindPort = std::mem::transmute(base + r_find);
         let (mut on, mut off) = (0, 0);
         for c in comps {
             if c < PTR_MIN || !readable(c + OFF_B_BRIDGE, 8) || !readable(c + 0x58, 8) {
@@ -211,12 +196,12 @@ pub(crate) mod hooks {
     /// Install both hooks or neither (under `hook::Exclusive`, at startup, before a world loads its
     /// definitions).
     pub(crate) unsafe fn install(base: usize) {
-        let checks = [(RVA_READ_TEXT, &READ_TEXT_PROLOGUE[..]), (RVA_NETWORKS, &NETWORKS_PROLOGUE[..]), (RVA_GSTRING_RESERVE, &GSTRING_RESERVE_PROLOGUE[..]), (RVA_FIND_PORT, &FIND_PORT_PROLOGUE[..])];
-        if !checks.iter().all(|(rva, bytes)| crate::hook::verify(base + rva, bytes)) {
-            log_line("propeller pass-through: game functions not the known ones; no Pass-through");
+        let addrs = stormworks_core::addrs::get();
+        let (Some(r_read), Some(r_net), Some(_), Some(_)) = (addrs.read_text, addrs.networks, addrs.gstr_reserve, addrs.find_port) else {
+            log_line("propeller pass-through: game functions not resolved; no Pass-through");
             return;
-        }
-        let (a, b) = ((base + RVA_READ_TEXT) as *mut c_void, (base + RVA_NETWORKS) as *mut c_void);
+        };
+        let (a, b) = ((base + r_read) as *mut c_void, (base + r_net) as *mut c_void);
         let created = MinHook::create_hook(a, read_text_detour as *mut c_void).and_then(|oa| match MinHook::create_hook(b, networks_detour as *mut c_void) {
             Ok(ob) => Ok((oa, ob)),
             Err(e) => {

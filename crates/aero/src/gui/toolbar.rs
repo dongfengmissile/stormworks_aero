@@ -464,9 +464,6 @@ pub(crate) unsafe fn install() {
 // --- Blade width row in the part's configuration panel (knowledge/editor-ui.md "Component
 // configuration panel").
 
-pub(crate) const RVA_PROP_PANEL: usize = 0x3a7430;
-pub(crate) const PROP_PANEL_PROLOGUE: [u8; 24] =
-    [0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xC9, 0x48];
 pub(crate) static ORIGINAL_PROP_PANEL: std::sync::OnceLock<PartPanel> = std::sync::OnceLock::new();
 
 /// Blade width, % of the part's own.
@@ -477,10 +474,6 @@ static TILT: SliderRow = SliderRow::new();
 static HUB: DropdownRow = DropdownRow::new();
 /// Blade count of a teetering rotor: only 2 (replaces the game's 2..8 row).
 static BLADES: DropdownRow = DropdownRow::new();
-/// The game's Blade Count row is added when this byte of the def's mesh object is set
-/// (`cmp byte [*def+0x580], 0` at `0x3450A6` on `22e792753489`, these bytes) [high].
-const BLADE_ROW_TEST: usize = 0x3a7466;
-const BLADE_ROW_TEST_BYTES: [u8; 7] = [0x44, 0x38, 0xA0, 0x80, 0x05, 0x00, 0x00];
 /// Rotor blade stiffness, % of a typical blade's.
 static STIFF: SliderRow = SliderRow::new();
 /// Rotor lag damping, % of the hub's own (not on teetering heads).
@@ -499,10 +492,6 @@ static SIDE_THRUST: SliderRow = SliderRow::new();
 static DOWN_THRUST: SliderRow = SliderRow::new();
 /// Definition flag of the parts the game gives its own Blade Length row (the coaxial rotors).
 const DEF_FLAG_LENGTH_ROW: u32 = 0x4000_0000;
-/// The game's Blade Pitch row is skipped when the def's water bit is set (`test byte
-/// [def+0x2B8], 2; ja` at `0x3A6647` on the installed build, these bytes) [high].
-const PITCH_ROW_TEST: usize = 0x3a7607;
-const PITCH_ROW_TEST_BYTES: [u8; 9] = [0xF6, 0x80, 0xB8, 0x02, 0x00, 0x00, 0x02, 0x0F, 0x87];
 const DEF_FLAG_WATER: u32 = 2;
 
 pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, panel: usize) {
@@ -517,8 +506,8 @@ pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, 
     }
     // A teetering rotor has two blades: the game's 2..8 row is left out the same way (its test
     // byte cleared) and `add_prop_rows` adds one with only 2.
-    let base = stormworks_core::state::MODULE_BASE.load(std::sync::atomic::Ordering::Relaxed);
-    let teeter = teetering(comp) && crate::hook::verify(base + BLADE_ROW_TEST, &BLADE_ROW_TEST_BYTES);
+    let addrs = stormworks_core::addrs::get();
+    let teeter = teetering(comp) && addrs.blade_row_test.is_some();
     let test = if teeter { read_usize_at(comp + 0x58) } else { 0 };
     let test = if test >= PTR_MIN && readable(test, 8) { read_usize_at(test) + crate::offsets::OFF_DEF_MESH1 } else { 0 };
     let shown = test >= PTR_MIN && readable(test, 1) && *(test as *const u8) != 0;
@@ -534,7 +523,7 @@ pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, 
     let def_flags = if flags >= PTR_MIN && readable(flags, 4) { read_u32_at(flags) } else { 0 };
     let prop = def_flags & (DEF_FLAG_WATER | 4) == 4
         && crate::game::editor::def_name(read_usize_at(comp + 0x58)).is_some_and(|n| crate::marks::aircraft_propeller(&n))
-        && crate::hook::verify(base + PITCH_ROW_TEST, &PITCH_ROW_TEST_BYTES)
+        && addrs.pitch_row_test.is_some()
         && readable(comp + crate::offsets::OFF_PROP_PITCH, 4);
     if prop {
         *((comp + crate::offsets::OFF_PROP_PITCH) as *mut i32) = 0;

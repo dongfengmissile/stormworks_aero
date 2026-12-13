@@ -93,7 +93,10 @@ pub(crate) unsafe fn prop_shaft_speed(comp: usize) -> f64 {
 
 /// Live state of a propeller part.
 pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::physics::model::PropLive, bool, bool)> {
-    if !ptr_ok(comp, OFF_PROP_FORCE_ACC) {
+    let a = stormworks_core::addrs::get();
+    let off_force_acc = a.off_prop_force_acc.unwrap_or(OFF_PROP_FORCE_ACC);
+    let off_reverse = a.off_prop_reverse.unwrap_or(OFF_PROP_REVERSE);
+    if !ptr_ok(comp, off_force_acc) {
         return None;
     }
     let f = |o: usize| f32::from_bits(read_u32_at(comp + o)) as f64;
@@ -101,7 +104,9 @@ pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate:
         return None;
     }
     let count = read_u32_at(comp + OFF_PROP_BLADES).clamp(2, 8);
-    let active = (read_u32_at(comp + OFF_PROP_ACTIVE) & ((1u32 << count) - 1)).count_ones();
+    let mask = read_u32_at(comp + OFF_PROP_ACTIVE) & ((1u32 << count) - 1);
+    let active = mask.count_ones();
+    let angle = f(OFF_PROP_ANGLE);
     let pitch = (read_u32_at(comp + OFF_PROP_PITCH) as i32 as f64 + f(OFF_PROP_COLLECTIVE)).clamp(-1.0, 1.0);
     let linked = read_usize_at(comp + OFF_PROP_LINK) != 0;
     let live = crate::physics::model::PropLive {
@@ -109,8 +114,11 @@ pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate:
         pitch,
         cyclic: if rotor { [f(OFF_PROP_CYCLIC), f(OFF_PROP_CYCLIC + 4)] } else { [0.0; 2] },
         blades: active,
+        total_blades: count,
+        active_mask: mask,
+        angle: if angle.is_finite() { angle } else { 0.0 },
         length: f(OFF_PROP_LENGTH),
-        reversed: *((comp + OFF_PROP_REVERSE) as *const u8) != 0,
+        reversed: *((comp + off_reverse) as *const u8) != 0,
         flip: crate::rotor::blur::hinge_against(comp),
     };
     let ok = [live.w, live.pitch, live.cyclic[0], live.cyclic[1], live.length].iter().all(|v| v.is_finite()) && active > 0;

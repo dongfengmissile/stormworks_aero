@@ -14,6 +14,8 @@ pub struct Geo {
     accent: usize,
     /// How far the whole head sits back along the shaft (Compact), metres.
     back: f64,
+    /// Blade height in the unshifted kit frame (before `back`), metres.
+    blade_y: f64,
 }
 
 /// The part's back face (its block is centred on the mesh frame's origin).
@@ -142,8 +144,22 @@ pub(super) fn build_with(fit: &Fit, style: PropStyle, live: bool, meshes: &mut V
     let y0 = if full { BACK } else { fit.floor };
     let skirt = fit.floor - y0;
     // A pass-through spinner's flat top stops just short of its front connection, under the
-    // propeller stacked on it.
-    let l = if style.pass() { (fit.port.unwrap_or(crate::rotor::propport::PORT_Y) - 0.004 - y0).max(0.01) } else { skirt + ratio * r };
+    // propeller stacked on it. On Compact, enforce a minimum length so a 1-block Blunt spinner
+    // still houses the blade shank without poking out the tip.
+    let l = if style.pass() {
+        (fit.port.unwrap_or(crate::rotor::propport::PORT_Y) - 0.004 - y0).max(0.01)
+    } else if full {
+        skirt + ratio * r
+    } else {
+        (ratio * r).max(0.18)
+    };
+    let blade_frac = match style.spinner {
+        SpinnerShape::Bullet => 0.55,
+        SpinnerShape::Cone => 0.45,
+        SpinnerShape::Blunt => 0.55,
+        SpinnerShape::PassThrough => 0.5,
+    };
+    let blade_y = if full { fit.height } else { y0 + blade_frac * l };
     let shape: Vec<(f64, f64)> = if style.pass() || !full {
         nose.to_vec()
     } else {
@@ -168,7 +184,7 @@ pub(super) fn build_with(fit: &Fit, style: PropStyle, live: bool, meshes: &mut V
     if layered {
         let spinner = new_mesh(meshes, "prop_spinner", |b| layer(b, main, false));
         let accent = new_mesh(meshes, "prop_spinner_accent", |b| layer(b, accent, true));
-        return Geo { spinner, accent, back };
+        return Geo { spinner, accent, back, blade_y };
     }
     let spinner = new_mesh(meshes, "prop_spinner", |b| {
         // Without the patched shader the spiral is painted triangle by triangle, on finer rings.
@@ -195,7 +211,7 @@ pub(super) fn build_with(fit: &Fit, style: PropStyle, live: bool, meshes: &mut V
         disc(b.m, y0, r, &outline, main);
     });
     let accent = new_mesh(meshes, "prop_spinner_accent", |_| {});
-    Geo { spinner, accent, back }
+    Geo { spinner, accent, back, blade_y }
 }
 
 /// Where the hub holds the blade: a round shank from inside the barrel out past the spinner.
@@ -213,7 +229,7 @@ pub fn pose(g: &Geo, fit: &Fit, inp: &Input, out: &mut Vec<Placed>) -> Check {
     // Rigid blades: all of the pitch at the hub, nose up about the span (`Input::collective`).
     let n = fit.blades;
     for i in 0..n {
-        let xf = back * Xf::tr([0.0, fit.height, 0.0]) * Xf::rot(Y, inp.psi(i, n)) * Xf::rot(X, -inp.collective);
+        let xf = back * Xf::tr([0.0, g.blade_y, 0.0]) * Xf::rot(Y, inp.psi(i, n)) * Xf::rot(X, -inp.collective);
         out.push(Placed { piece: Piece::Blade(i), xf: xf * fit.blade_scale(), turns: true, blade: Some(i), bend: 0.0 });
     }
     Check::default()
