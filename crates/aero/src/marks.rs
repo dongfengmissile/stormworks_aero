@@ -32,6 +32,8 @@ pub struct Mark {
     pub blade_stiffness: Option<f32>,
     /// Rotor lag damping, x the hub's own (`LAG_DAMPING_RANGE`).
     pub lag_damping: Option<f32>,
+    /// Vehicle wing stiffness, x the default (`FLEX_STIFFNESS_RANGE`).
+    pub flex_stiffness: Option<f32>,
     /// Aircraft Propeller look and mounting (None: all defaults).
     pub prop: Option<PropStyle>,
     /// A player spawned the vehicle (set by the host on each body's first part as it spawns).
@@ -171,6 +173,8 @@ pub const MAST_TILT_RANGE: (f32, f32) = (-20.0, 20.0);
 pub const BLADE_STIFFNESS_RANGE: (f32, f32) = (0.5, 2.0);
 /// Rotor lag damping multiplier range.
 pub const LAG_DAMPING_RANGE: (f32, f32) = (0.0, 2.0);
+/// Wing stiffness multiplier range.
+pub const FLEX_STIFFNESS_RANGE: (f32, f32) = (0.1, 3.0);
 
 fn foil_id(i: usize) -> &'static str {
     AEROFOILS[i.min(AEROFOILS.len() - 1)].id
@@ -183,7 +187,7 @@ impl Mark {
 
     /// Attribute value: space-separated `w`, `s` / `s:<n>`, `r:<role>`, `f:<foil>`, `fd:<foil>`, `ff:<foil>`,
     /// `fm:on|off`, `vrs:on|off`, `pm:on|off`, `ge:on|off`, `js:on|off`, `bw:<width>`, `sh:prop|rotor`, `mt:<deg>`,
-    /// `hub:teeter|hinged|hingeless|coax_lower|coax_upper`, `bs:<stiffness>`, `ld:<lag damping>`, `pl`.
+    /// `hub:teeter|hinged|hingeless|coax_lower|coax_upper`, `bs:<stiffness>`, `ld:<lag damping>`, `fs:<wing stiffness>`, `pl`.
     pub fn encode(&self) -> String {
         let mut t: Vec<String> = Vec::new();
         if self.wing {
@@ -205,6 +209,7 @@ impl Mark {
         t.extend(self.hub.map(|h| format!("hub:{}", h.token())));
         t.extend(self.blade_stiffness.map(|b| format!("bs:{b:.2}")));
         t.extend(self.lag_damping.map(|d| format!("ld:{d:.2}")));
+        t.extend(self.flex_stiffness.filter(|k| (k - 1.0).abs() >= 0.005).map(|k| format!("fs:{k:.2}")));
         if let Some(p) = &self.prop {
             p.tokens(&mut t);
         }
@@ -240,6 +245,7 @@ impl Mark {
                 Some(("bs", v)) => m.blade_stiffness = v.parse::<f32>().ok().filter(|b| b.is_finite()).map(|b| b.clamp(BLADE_STIFFNESS_RANGE.0, BLADE_STIFFNESS_RANGE.1)),
                 Some(("ld", v)) => m.lag_damping = v.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(LAG_DAMPING_RANGE.0, LAG_DAMPING_RANGE.1)),
                 Some(("bw", v)) => m.blade_width = v.parse::<f32>().ok().filter(|w| w.is_finite()).map(|w| w.clamp(BLADE_WIDTH_RANGE.0, BLADE_WIDTH_RANGE.1)),
+                Some(("fs", v)) => m.flex_stiffness = v.parse::<f32>().ok().filter(|k| k.is_finite()).map(|k| k.clamp(FLEX_STIFFNESS_RANGE.0, FLEX_STIFFNESS_RANGE.1)).filter(|k| (k - 1.0).abs() >= 0.005),
                 Some((k, v)) if m.sw.tokens().iter().any(|(t, _)| *t == k) => {
                     if let Some((_, slot)) = m.sw.tokens().into_iter().find(|(t, _)| *t == k) {
                         *slot = on_off(v);
@@ -286,6 +292,7 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
             hub: des.hubs.get(&c.pos).copied(),
             blade_stiffness: des.stiffness.get(&c.pos).map(|&b| b as f32),
             lag_damping: des.lag_damping.get(&c.pos).map(|&d| d as f32),
+            flex_stiffness: des.flex_stiffness.filter(|_| first).map(|k| (k as f32).clamp(FLEX_STIFFNESS_RANGE.0, FLEX_STIFFNESS_RANGE.1)).filter(|k| (k - 1.0).abs() >= 0.005),
             prop: des.prop_styles.get(&c.pos).copied(),
             player: false,
             other: Vec::new(),
@@ -335,6 +342,7 @@ pub fn to_designations(comps: &[Comp], marks: &[Mark]) -> Option<Designations> {
     d.default_foil = marks.iter().find_map(|m| m.default_foil).unwrap_or(0);
     d.default_fin = marks.iter().find_map(|m| m.default_fin);
     d.sw = marks.iter().fold(Switches::default(), |a, m| a.or(m.sw));
+    d.flex_stiffness = marks.iter().find_map(|m| m.flex_stiffness).map(f64::from);
     Some(d)
 }
 
@@ -361,6 +369,7 @@ pub fn spread_settings(parts: &[(usize, u32)]) {
         d.default_foil = d.default_foil.or(m.default_foil);
         d.default_fin = d.default_fin.or(m.default_fin);
         d.sw = d.sw.or(m.sw);
+        d.flex_stiffness = d.flex_stiffness.or(m.flex_stiffness);
     }
     if d.is_empty() {
         return;
@@ -368,7 +377,7 @@ pub fn spread_settings(parts: &[(usize, u32)]) {
     let mut seen = std::collections::HashSet::new();
     for (p, _) in parts.iter().filter(|(_, b)| seen.insert(*b)) {
         let mut m = t.get(p).map_or_else(Mark::default, |s| Mark::decode(s));
-        (m.default_foil, m.default_fin, m.sw) = (d.default_foil, d.default_fin, d.sw);
+        (m.default_foil, m.default_fin, m.sw, m.flex_stiffness) = (d.default_foil, d.default_fin, d.sw, d.flex_stiffness);
         t.insert(*p, m.encode());
     }
 }
@@ -460,6 +469,23 @@ mod tests {
         assert_eq!(Mark::decode("ld:7").lag_damping, Some(LAG_DAMPING_RANGE.1));
         // An unknown hub (a newer plugin's) is kept as it was.
         assert_eq!(Mark::decode("hub:coaxial").other, vec!["hub:coaxial".to_string()]);
+    }
+
+    #[test]
+    fn wing_stiffness_round_trips_and_clamps() {
+        let m = Mark { flex_stiffness: Some(2.5), ..Default::default() };
+        assert_eq!(m.encode(), "fs:2.50");
+        assert_eq!(Mark::decode(&m.encode()), m);
+        assert_eq!(Mark::decode("fs:50").flex_stiffness, Some(FLEX_STIFFNESS_RANGE.1));
+        assert_eq!(Mark::decode("fs:0.01").flex_stiffness, Some(FLEX_STIFFNESS_RANGE.0));
+        assert_eq!(Mark::decode("fs:1.002").flex_stiffness, None);
+        assert_eq!(Mark { flex_stiffness: Some(1.0), ..Default::default() }.encode(), "");
+        // The dropped pre-bend setting is kept as an unknown token.
+        assert_eq!(Mark::decode("fp:0.050").other, vec!["fp:0.050".to_string()]);
+        let comps = [comp([1, 2, 3]), comp([2, 2, 3])];
+        let des = to_designations(&comps, &[m.clone(), Mark::default()]).unwrap();
+        assert_eq!(des.flex_stiffness, Some(2.5));
+        assert_eq!(from_designations(&des, &comps), vec![m, Mark::default()]);
     }
 
     #[test]

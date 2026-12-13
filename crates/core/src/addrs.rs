@@ -34,6 +34,8 @@ pub struct Resolved {
     pub rocket_tick: Option<usize>,
     pub joint_panel: Option<usize>,
     pub rcs_tick: Option<usize>,
+    pub wheel_tick: Option<usize>,
+    pub connector_vtable: Option<usize>,
 
     // Core / flight / render / physics functions
     pub editor_render_scene: Option<usize>,
@@ -61,6 +63,9 @@ pub struct Resolved {
     pub chunk_draw: Option<usize>,
     pub solid_rocket_draw: Option<usize>,
     pub rudder_draw: Option<usize>,
+    pub body_draw_dynamic: Option<usize>,
+    pub body_draw_pipes: Option<usize>,
+    pub depth_chunk_draw_item: Option<usize>,
     pub net_client_connect: Option<usize>,
     pub queue_activate: Option<usize>,
 
@@ -155,6 +160,9 @@ pub struct Resolved {
     pub game_air_force_returns: Vec<usize>,
     pub threshold_thrust_returns: Vec<(usize, u8)>,
     pub clamped_thrust_returns: Vec<(usize, u8)>,
+    /// Advanced wheel tick's suspension / ground-contact force calls (threshold and clamped wrappers).
+    pub wheel_threshold_returns: Vec<usize>,
+    pub wheel_clamped_returns: Vec<usize>,
     pub fx_call_site: Option<usize>,
     pub pass_a: Option<(usize, usize, usize)>,
     pub pass_b: Option<(usize, usize, usize)>,
@@ -176,6 +184,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("apply_seat_input", "48 85 D2 0F 84 ?? ?? ?? ?? 4C 8B DC 49 89 5B 18 57 48 81 EC D0 00 00 00"),
     ("attr_find", "48 83 EC 08 4C 8B DA 48 85 D2 0F 84 ?? ?? ?? ?? 80 3A 00 4C 8B D2 74 ?? 0F 1F 84 00 00 00 00 00 49 FF C2 41 80 3A 00 75 ?? 48 8B 51 40"),
     ("basic_tooltip", "4C 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 53 55 56 57 41 56 48 83 EC 30 49 8B F0 4C 8B F2 48 8B F9 C7 44 24 78 00 00 00 00 48 8D 05 ?? ?? ?? ?? 48 89 01 33 ED 48 89 69 08 F3 0F 11 59 10"),
+    ("body_draw_dynamic", "48 8B C4 55 53 56 41 54 41 55 41 56 41 57 48 8D A8 48 FE FF FF 48 81 EC 80 02 00 00"),
     ("body_ser_bin", "4C 89 4C 24 20 48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8B EC"),
     ("body_ser_xml", "48 89 5C 24 20 4C 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00"),
     ("build_frame", "48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 18 FB FF FF 48 81 EC B0 05 00 00 0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98 44 0F 29 48 88 44 0F 29 90 78 FF FF FF 44 0F 29 98 68 FF FF FF 44 0F 29 A0 58 FF FF FF 44 0F 29 A8 48 FF FF FF 44 0F 29 B0 38 FF FF FF 44 0F 29 B8 28 FF FF FF 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 00 04 00 00 4C 89 4D A8"),
@@ -189,6 +198,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("clone_state", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 30 F2 0F 10 41 18"),
     ("create_by_class", "48 89 5C 24 10 48 89 4C 24 08 55 48 8B EC 48 83 EC 20"),
     ("def_ref_ser", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 49 8B E9 49 8B D8 48 8B F1 41 80 78 24 00"),
+    ("depth_chunk_draw_item", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30 48 8B 41 20 41 8B F9 4C 8B 4C 24 60 48 8B F2 41 8B E8 48 8B D9 45 33 C0 8B 48 08 41 8D 50 01 FF 15 ?? ?? ?? ?? 8B 56 60 B9 92 88 00 00 FF 15 ?? ?? ?? ?? 8B 56 64 B9 93 88 00 00 FF 15 ?? ?? ?? ??"),
     ("detach_from_seat", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 30 45 8B D9"),
     ("dialog_ctor", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 56 41 57 48 83 EC 20 41 0F B6 E9"),
     ("dither_draw", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30 48 8B 41 40 41 8B F9 4C 8B 4C 24 60 48 8B F2 41 8B E8 48 8B D9 45 33 C0 8B 48 08 41 8D 50 01 FF 15 ?? ?? ?? ??"),
@@ -313,6 +323,10 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     let vt_wat = pe.find_vtable(b".?AUc_scene_vehicle_component_water@@", 0);
     r.rcs_tick = record("rcs_tick", vt_wat.and_then(|v| pe.vtable_slot(v, 105)));
 
+    let vt_wheel = pe.find_vtable(b".?AUc_scene_vehicle_component_wheel_advanced@@", 0);
+    r.wheel_tick = record("wheel_tick", vt_wheel.and_then(|v| pe.vtable_slot(v, 105)));
+    r.connector_vtable = record("connector_vtable", pe.find_vtable(b".?AUc_scene_vehicle_component_connector@@", 0));
+
     // 2. Single-pass masked AOB batch scan across `.text`
     let parsed: Vec<Vec<Option<u8>>> = AOB_SPECS.iter().map(|(_, s)| parse_sig(s)).collect();
     let hits = pe.find_batch(&parsed);
@@ -340,6 +354,9 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.apply_seat_input = uniq("apply_seat_input", &mut record);
     r.attr_find = uniq("attr_find", &mut record);
     r.basic_tooltip = uniq("basic_tooltip", &mut record);
+    r.body_draw_dynamic = uniq("body_draw_dynamic", &mut record);
+    // The ropes/pipes/decals helper is the first call `body_draw_dynamic` makes.
+    r.body_draw_pipes = record("body_draw_pipes", r.body_draw_dynamic.and_then(|f| pe.find_calls(f, 0x80).into_iter().next().map(|(_, target)| target)));
     r.body_ser_bin = uniq("body_ser_bin", &mut record);
     r.body_ser_xml = uniq("body_ser_xml", &mut record);
     r.build_frame = uniq("build_frame", &mut record);
@@ -353,6 +370,7 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.clone_state = uniq("clone_state", &mut record);
     r.create_by_class = uniq("create_by_class", &mut record);
     r.def_ref_ser = uniq("def_ref_ser", &mut record);
+    r.depth_chunk_draw_item = uniq("depth_chunk_draw_item", &mut record);
     r.detach_from_seat = uniq("detach_from_seat", &mut record);
     r.dialog_ctor = uniq("dialog_ctor", &mut record);
 
@@ -543,6 +561,15 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
         r.clamped_thrust_returns.push((rc[0], 16));
     }
 
+    // Advanced wheel suspension / ground-contact forces (wing-flex local loads); the tick is 0x2B33 bytes.
+    for (name, wrapper, out) in [
+        ("wheel_threshold_returns", r.apply_force_threshold, &mut r.wheel_threshold_returns),
+        ("wheel_clamped_returns", r.apply_force_clamped, &mut r.wheel_clamped_returns),
+    ] {
+        *out = r.wheel_tick.zip(wrapper).map(|(wt, w)| pe.find_calls_to(wt, 0x2C00, w).into_iter().map(|c| c + 5).collect()).unwrap_or_default();
+        record(name, out.first().copied());
+    }
+
     // 6. Derived mid-function hook/patch sites
     let fx_site = fx_call_fn.zip(r.gl_set_depth_test_mask).and_then(|(f, gl)| {
         let p = parse_sig("45 33 C0 B2 01 49 8B CE E8");
@@ -686,5 +713,12 @@ mod tests {
         assert_eq!(r.ret_paint, Some(0x83919e));
         assert_eq!(r.blade_row_test, Some(0x3a7466));
         assert_eq!(r.pitch_row_test, Some(0x3a7607));
+        assert_eq!(r.wheel_tick, Some(0x40e240));
+        assert_eq!(r.body_draw_dynamic, Some(0x509f90));
+        assert_eq!(r.body_draw_pipes, Some(0x50a310));
+        assert_eq!(r.depth_chunk_draw_item, Some(0x98a570));
+        assert_eq!(r.connector_vtable, Some(0xc099b8));
+        assert_eq!(r.wheel_threshold_returns, vec![0x40f58e, 0x40f7c2, 0x410297]);
+        assert_eq!(r.wheel_clamped_returns, vec![0x40f655, 0x40f88c, 0x410335]);
     }
 }

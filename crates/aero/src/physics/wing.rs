@@ -840,16 +840,9 @@ pub fn panel_forces(panels: &[Panel], flow: &WingFlow, vel: &dyn Fn(usize, V3) -
             // Supersonic normal force: Ackeret linear theory with FAR's leading-edge factor.
             // shortcut: FAR uses shock-expansion on a 0.05 rad diamond aerofoil; upgrade if
             // supersonic Stormworks builds need it.
-            let sup = |m: f64| {
-                let bt = (m * m - 1.0).max(0.44).sqrt();
-                // Tip Mach cones of a finite wing (linear theory, rectangular: 1 − 1/(2βA) for βA ≥ 1),
-                // by how much tip there is. shortcut: below βA 1 a straight run to the slender wing's πA/2.
-                let ba = bt * p.ar;
-                let tips = if ba >= 1.0 { 1.0 - 0.5 / ba } else { ba * (PI / 2.0 + (2.0 - PI / 2.0) * ba) / 4.0 };
-                4.0 / bt * sin_a * le_factor(p.ar, bt, tan_sweep) * (1.0 - (1.0 - tips) * p.taper.clamp(0.0, 1.0))
-            };
+            let sup = |m: f64| sin_a * supersonic_slope(p, m, tan_sweep);
             if mach <= 1.4 {
-                let sc = -(125.0 / 27.0) * (((2.0 * mach - 6.6) * mach + 6.72) * mach - 2.176);
+                let sc = transonic_blend(mach);
                 cl = lift_slope * cos_a * sin_a * sgn;
                 if mach <= 1.0 {
                     cl += cl_inc;
@@ -891,6 +884,58 @@ pub fn panel_forces(panels: &[Panel], flow: &WingFlow, vel: &dyn Fn(usize, V3) -
         out.push(PanelForce { force, at, cl, cd });
     }
     out
+}
+
+/// Supersonic normal-force slope per rad (Ackeret with FAR's leading-edge factor), Mach floored at 1.2.
+fn supersonic_slope(p: &Panel, m: f64, tan_sweep: f64) -> f64 {
+    let bt = (m * m - 1.0).max(0.44).sqrt();
+    // Tip Mach cones of a finite wing (linear theory, rectangular: 1 − 1/(2βA) for βA ≥ 1),
+    // by how much tip there is. shortcut: below βA 1 a straight run to the slender wing's πA/2.
+    let ba = bt * p.ar;
+    let tips = if ba >= 1.0 { 1.0 - 0.5 / ba } else { ba * (PI / 2.0 + (2.0 - PI / 2.0) * ba) / 4.0 };
+    4.0 / bt * le_factor(p.ar, bt, tan_sweep) * (1.0 - (1.0 - tips) * p.taper.clamp(0.0, 1.0))
+}
+
+/// Share of the supersonic slope between Mach 0.8 (0) and 1.4 (1): FAR's cubic.
+fn transonic_blend(mach: f64) -> f64 {
+    -(125.0 / 27.0) * (((2.0 * mach - 6.6) * mach + 6.72) * mach - 2.176)
+}
+
+/// Small-angle lift slope per rad of a panel in chordwise flow, the same curve `panel_forces`
+/// follows: subsonic below Mach 0.8, blended to supersonic linear theory by 1.4.
+pub fn flex_lift_slope(p: &Panel, mach: f64) -> f64 {
+    let (ls, cos_sweep) = subsonic_lift_slope(p, mach, p.u);
+    if mach <= 0.8 {
+        return ls;
+    }
+    let tan_sweep = (1.0 - cos_sweep * cos_sweep).clamp(0.0, 1.0).sqrt() / cos_sweep.max(1e-6);
+    if mach <= 1.4 {
+        let sc = transonic_blend(mach);
+        ls * (1.0 - sc) + supersonic_slope(p, mach.max(1.2), tan_sweep) * sc
+    } else {
+        supersonic_slope(p, mach, tan_sweep)
+    }
+}
+
+/// Aerodynamic centre ahead of mid-chord (m) for the flex model, continuous across Mach 1:
+/// quarter chord subsonic, the `ac_offset` transonic rise, then back toward mid-chord as the
+/// shocks attach (Mach 1 to 1.4) and the leading edge turns supersonic (β ≥ tan Λ).
+pub fn flex_ac_from_mid_chord(mach: f64, mac: f64, tan_sweep: f64) -> f64 {
+    let cos2 = 1.0 / (1.0 + tan_sweep * tan_sweep);
+    if mach < 0.85 {
+        0.25 * mac
+    } else if mach < 0.90 {
+        mac * ((mach - 0.85) * 2.0 * cos2 + 0.25)
+    } else if mach < 1.0 {
+        mac * ((1.0 - mach) * cos2 + 0.25)
+    } else {
+        let smoothstep = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let beta = (mach * mach - 1.0).max(0.0).sqrt();
+        mac * (0.25 - 0.15 * smoothstep((mach - 1.0) / 0.40) - 0.10 * smoothstep(beta / tan_sweep.abs().max(0.25)))
+    }
 }
 
 /// FAR `CalculateSubsonicLiftSlope` + `SetSweepAngle`: (lift slope per rad, cos LE sweep).

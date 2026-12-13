@@ -33,6 +33,7 @@ pub(crate) static APPLY_FORCE: OnceLock<unsafe extern "system" fn(usize, *const 
 
 mod debug;
 mod env;
+mod flex;
 mod jets;
 mod net;
 mod props;
@@ -40,10 +41,11 @@ mod render_sync;
 
 pub(crate) use debug::{PropDebug, VehicleDebug, DEBUG, DEBUG_WANTED};
 pub(crate) use env::{Raycast, WaterHeight, WeatherSample, RAYCAST, WATER_HEIGHT, WEATHER_SAMPLE};
-pub(crate) use jets::{fan_scale, jet_sample, note_engine_force, turboshaft_air};
+pub(crate) use flex::{WING_FLEX, WING_FLEX_AERO};
+pub(crate) use jets::{fan_scale, jet_sample, note_engine_force, note_flex_force, turboshaft_air};
 pub(crate) use net::{
     g_force_intensity, net_client, poll_host_link, props_on_by_default, setting, ADDON_VEHICLES, GROUND, G_FORCE, G_FORCE_INTENSITY, JET_RAM, PROPS, S_ADDONS,
-    S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS,
+    S_FLEX_AERO, S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS,
 };
 pub(crate) use props::{any_prop_modeled, prop_after_tick, prop_modeled, prop_shaft_speed, rotor_pose, PROPS_HOOKED, VRS};
 pub(crate) use render_sync::{
@@ -55,7 +57,8 @@ use debug::{flight_data, DEBUG_HYSTERESIS, DEBUG_RADIUS};
 #[cfg(feature = "logging")]
 use debug::watch_log;
 use env::{ground_factors, weather_at};
-use jets::{fill_jets, ENGINE_FORCES, JETS};
+use flex::CraftFlex;
+use jets::{fill_jets, ENGINE_FORCES, FLEX_LOCAL_FORCES, JETS};
 use net::{
     drain_motion, from_body, on, sent_motion, stream_sample, to_body, NetBody, MOTION_CHANNEL, MOTION_MS, MOTION_REST_MS, MOTION_TO, NET_MOTION_USED, NET_STREAM,
 };
@@ -82,6 +85,7 @@ struct Craft {
     built: Built,
     designations: String,
     stall: Vec<f64>,
+    flex: CraftFlex,
     /// Thrust estimate: vehicle CoM velocity and our applied air force last tick, filtered thrust.
     prev_vel: Option<V3>,
     prev_aero: V3,
@@ -258,14 +262,16 @@ pub(crate) fn restore_air_constants() {
 /// 0x48D5B0: a downward force, not body mass), kg. Every liquid weighs as water; gas only past
 /// the tank's capacity. shortcut: the game settings' defaults (water density 1000, factors 1,
 /// buoyancy mass 10..20 over 2000..25000 kg); read them from settings if a mod changes them.
-unsafe fn fluid_mass(body: usize, body_mass: f64) -> f64 {
+/// Also each compartment over 10 g: its box centre (body grid metres, as `LiveBody::world_to_grid`) and mass.
+unsafe fn body_fluid_compartments(body: usize, body_mass: f64) -> (f64, Vec<(V3, f64)>) {
     const LIQUIDS: [usize; 7] = [0, 1, 2, 5, 6, 8, 9];
     const GASES: [usize; 6] = [3, 4, 7, 10, 11, 12];
     let Some(items) = crate::game::editor::ring(body + OFF_BODY_COMPARTMENTS, 1 << 16) else {
-        return 0.0;
+        return (0.0, Vec::new());
     };
     let v14 = 10.0 + ((body_mass - 2000.0) / 23000.0).clamp(0.0, 1.0) * 10.0;
     let mut sum = 0.0;
+    let mut at_mass = Vec::new();
     for item in items {
         if !ptr_ok(item, OFF_COMPARTMENT_AMOUNTS + 13 * 4) {
             continue;
@@ -277,10 +283,53 @@ unsafe fn fluid_mass(body: usize, body_mass: f64) -> f64 {
         if m.is_finite() && m > 0.0 {
             sum += m;
         }
+        let box_at = |o: usize| [0, 1, 2].map(|k| read_u32_at(item + o + 4 * k) as i32);
+        let (lo, hi) = (box_at(OFF_COMPARTMENT_MIN), box_at(OFF_COMPARTMENT_MAX));
+        let sane = (0..3).all(|k| lo[k].abs() < 4096 && hi[k].abs() < 4096 && hi[k] >= lo[k]);
+        if sane && m.is_finite() && m > 0.01 {
+            let c = |k: usize| 0.5 * (lo[k] + hi[k]) as f64 * 0.25;
+            at_mass.push((v3(c(0), c(1), c(2)), m));
+        }
     }
-    sum
+    (sum, at_mass)
 }
 
+/// Every loaded vehicle by body pointer: (vehicle id, weight mass with tank fluid, CoM), for
+/// vehicles docked on a flexing wing's hardpoint or connector.
+unsafe fn vehicles_by_body(records: &[usize]) -> HashMap<usize, (u32, f64, V3)> {
+    let mut out = HashMap::new();
+    for &rec in records {
+        if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
+            continue;
+        }
+        let id = read_u32_at(rec + 4);
+        let Some(bodies) = vehicle_bodies(read_usize_at(rec + 8)) else {
+            continue;
+        };
+        let (mut mass, mut moment) = (0.0, V3::ZERO);
+        for &b in &bodies {
+            let obj = if ptr_ok(b + OFF_BODY_PHYS_OBJ, 8) { read_usize_at(b + OFF_BODY_PHYS_OBJ) } else { 0 };
+            if !ptr_ok(obj, OFF_OBJ_RIGID_BODY + 8) {
+                continue;
+            }
+            let (m, rb) = (f32_at(obj + OFF_OBJ_MASS) as f64, read_usize_at(obj + OFF_OBJ_RIGID_BODY));
+            if !(m.is_finite() && m > 0.0) || !ptr_ok(rb + OFF_RB_COM, 24) {
+                continue;
+            }
+            let com = v3_f64(rb + OFF_RB_COM);
+            if com.len().is_finite() {
+                // shortcut: tank fluid at the body's CoM; place it per compartment if docked tanks matter.
+                let m = m + body_fluid_compartments(b, m).0;
+                (mass, moment) = (mass + m, moment + com * m);
+            }
+        }
+        if mass > 0.0 {
+            let com = moment * (1.0 / mass);
+            out.extend(bodies.iter().map(|&b| (b, (id, mass, com))));
+        }
+    }
+    out
+}
 
 /// Live pose and motion of one body; None if it is not a simulated, movable body.
 unsafe fn live_body(body: usize, client: bool) -> Option<(LiveBody, usize, f64)> {
@@ -336,6 +385,7 @@ fn spawn_build(lib: Arc<Mutex<Library>>, comps: Vec<Comp>, marked: Option<Design
                     m.mass,
                     if name.is_empty() { "none (vanilla wings only)".into() } else { name.clone() }
                 ));
+                flex::log_model_flex(id, &m);
                 MODELS.fetch_add(1, Ordering::Relaxed);
                 *out.lock().unwrap_or_else(|p| p.into_inner()) = Some((key, Arc::new(m), main, name));
             }
@@ -376,6 +426,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         st.scene = scene;
         JETS.lock().unwrap_or_else(|p| p.into_inner()).clear();
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
         prop_loads().clear();
         rotor_poses().clear();
@@ -383,6 +434,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         NET_STREAM.lock().unwrap_or_else(|p| p.into_inner()).clear();
         DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
         crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        flex::on_world_reset();
         FORCED_WATCH.store(0, Ordering::Relaxed);
         crate::rotor::blur::on_world_reset();
         crate::rotor::hubdraw::on_world_reset();
@@ -390,8 +442,10 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let Some(records) = ring(scene + OFF_SCENE_VEHICLES, 1 << 16) else {
         FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         DEBUG.lock().unwrap_or_else(|p| p.into_inner()).clear();
         crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        flex::clear_visual();
         return;
     };
     let lib = st
@@ -413,15 +467,18 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let mut net = std::mem::take(&mut st.net);
     if client {
         drain_motion(step);
+        flex::drain_flex(step);
     }
     let streams = NET_STREAM.lock().unwrap_or_else(|p| p.into_inner());
-    // Host: clients to stream vehicle motion to, those the game still has a session with.
+    let flex_streams = flex::NET_FLEX.lock().unwrap_or_else(|p| p.into_inner());
+    // Host: clients to stream vehicle motion and live wing flex to, those with an active session.
     let motion_to: Vec<u64> = if client {
         Vec::new()
     } else {
         let to = MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()).clone();
         to.into_iter().filter(|&c| stormworks_core::steamnet::connected(c)).collect()
     };
+    let flex_to = flex::connected_flex_clients(client);
     let now_ms = crate::game::editor::now_ms();
     let want_debug = DEBUG_WANTED.load(Ordering::Relaxed);
     // Effects only while the simulation draws, for vehicles near its camera.
@@ -437,12 +494,21 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     let focus = if want_debug { debug_focus() } else { None };
     // The game's forces of the last step (applied after our previous tick, before the step).
     let engine_forces = std::mem::take(&mut *ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()));
+    let flex_local_forces = std::mem::take(&mut *FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()));
+    // Vehicles docked on a wing's hardpoint or connector, by body: (vehicle id, weight mass, CoM).
+    let ext_vehicles = if st.crafts.values().any(|c| !c.flex.wing_connectors.is_empty()) { vehicles_by_body(&records) } else { HashMap::new() };
     let mut debug = Vec::new();
     let mut stalled: HashMap<usize, HashSet<[i32; 3]>> = HashMap::new();
     // Stalled moving meshes (missile fins, vanilla control surfaces): component pointer -> red.
     let mut stalled_parts: HashMap<usize, u32> = HashMap::new();
+    // Live wing-flex descriptors per body pointer (shadow VBO wings + child sub-grid ride matrices).
+    let mut flex_visual: HashMap<usize, crate::flex::FlexBody> = HashMap::new();
+    let flex_visual_on = WING_FLEX.load(Ordering::Relaxed);
+    let flex_aero_on = flex_visual_on && on(S_FLEX_AERO);
+    crate::flex::set_visual(flex_visual_on);
+    crate::flex::set_wheel_dynamic(flex_aero_on);
     let mut stepped = false;
-    for rec in records {
+    for &rec in &records {
         if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
             continue;
         }
@@ -468,6 +534,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             built: Arc::default(),
             designations: String::new(),
             stall: Vec::new(),
+            flex: CraftFlex::default(),
             prev_vel: None,
             prev_aero: V3::ZERO,
             thrust: 0.0,
@@ -547,6 +614,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.comp_ptrs = ptrs;
                 craft.built = Arc::default();
                 craft.stall.clear();
+                craft.flex.reset_for_rebuild();
                 craft.warned = false;
                 spawn_build(lib.clone(), comps, marked, key, craft.built.clone(), id);
             }
@@ -560,7 +628,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         }
         // Live state of every body; a body that is not simulated keeps its index but no forces.
         let mut live: Vec<Option<(LiveBody, usize, f64)>> = bodies.iter().map(|&b| live_body(b, client)).collect();
-        if client {
+        let client_delay = if client {
             // The drawn pose glides toward the last pose the host sent and Bullet's velocity is
             // zero: the host's own motion (its stream, from when the drawn pose shows), else the
             // motion between the last two poses it sent.
@@ -579,31 +647,35 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     (lb.vel, lb.omega) = (from_body(&m[..3], &lb.rot), from_body(&m[3..], &lb.rot));
                 }
             }
-        } else if !motion_to.is_empty() {
-            // Host: this vehicle's motion to the clients that take it (`stream_sample`).
-            let moving = live.iter().flatten().any(|(lb, _, _)| lb.vel.len() > 0.3 || lb.omega.len() > 0.05);
-            if now_ms.saturating_sub(craft.stream_ms) >= if moving { MOTION_MS } else { MOTION_REST_MS } {
-                craft.stream_ms = now_ms;
-                let per_body: Vec<[f32; 6]> = live
-                    .iter()
-                    .map(|l| match l {
-                        Some((lb, _, _)) => {
-                            let (v, w) = (to_body(lb.vel, &lb.rot), to_body(lb.omega, &lb.rot));
-                            [v[0], v[1], v[2], w[0], w[1], w[2]]
+            delay
+        } else {
+            if !motion_to.is_empty() {
+                // Host: this vehicle's motion to the clients that take it (`stream_sample`).
+                let moving = live.iter().flatten().any(|(lb, _, _)| lb.vel.len() > 0.3 || lb.omega.len() > 0.05);
+                if now_ms.saturating_sub(craft.stream_ms) >= if moving { MOTION_MS } else { MOTION_REST_MS } {
+                    craft.stream_ms = now_ms;
+                    let per_body: Vec<[f32; 6]> = live
+                        .iter()
+                        .map(|l| match l {
+                            Some((lb, _, _)) => {
+                                let (v, w) = (to_body(lb.vel, &lb.rot), to_body(lb.omega, &lb.rot));
+                                [v[0], v[1], v[2], w[0], w[1], w[2]]
+                            }
+                            None => [f32::NAN; 6],
+                        })
+                        .collect();
+                    let msg = stormworks_core::hostsync::motion_frame(id, &per_body);
+                    for &c in &motion_to {
+                        let r = stormworks_core::steamnet::Channel(MOTION_CHANNEL).send_unreliable(c, &msg);
+                        static FAILS: AtomicU64 = AtomicU64::new(0);
+                        if r != 1 && FAILS.fetch_add(1, Ordering::Relaxed) % 500 == 0 {
+                            log_line(&format!("host motion: send to {c} failed (EResult {r}; logged every 500th)"));
                         }
-                        None => [f32::NAN; 6],
-                    })
-                    .collect();
-                let msg = stormworks_core::hostsync::motion_frame(id, &per_body);
-                for &c in &motion_to {
-                    let r = stormworks_core::steamnet::Channel(MOTION_CHANNEL).send_unreliable(c, &msg);
-                    static FAILS: AtomicU64 = AtomicU64::new(0);
-                    if r != 1 && FAILS.fetch_add(1, Ordering::Relaxed) % 500 == 0 {
-                        log_line(&format!("host motion: send to {c} failed (EResult {r}; logged every 500th)"));
                     }
                 }
             }
-        }
+            0
+        };
         // A sleeping body (parked and left alone) steps no physics, but its rotors are still drawn
         // flown: their last pose kept, or a stopped rotor's, so the mast tilt and the blades' bend
         // stay when the player walks off. Before (2026-12) both ended 30 ticks after it fell asleep.
@@ -672,7 +744,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         let lbs: Vec<LiveBody> = live.iter().map(|l| l.map_or(filler, |x| x.0)).collect();
         let total_mass: f64 = live.iter().flatten().map(|l| l.2).sum();
         // Tank fluid adds weight but not inertia: the game applies it as a force.
-        let weight_mass = total_mass + bodies.iter().zip(&live).filter_map(|(&b, l)| l.map(|l| fluid_mass(b, l.2))).sum::<f64>();
+        let fluid: Vec<(f64, Vec<(V3, f64)>)> = bodies.iter().zip(&live).map(|(&b, l)| l.map_or_else(Default::default, |l| body_fluid_compartments(b, l.2))).collect();
+        let weight_mass = total_mass + fluid.iter().map(|f| f.0).sum::<f64>();
         // Safety net against a blow-up: no single force above 60 g of the whole vehicle.
         let fmax = 60.0 * 9.81 * total_mass.max(1.0);
         let rbs: HashSet<usize> = live.iter().flatten().map(|l| l.1).collect();
@@ -682,8 +755,35 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         } else {
             (Vec::new(), None)
         };
-        let deflect: Vec<f64> =
+        let mut deflect: Vec<f64> =
             model.fin_live.iter().map(|f| f.and_then(|f| Some(f.sign * live_angle(*craft.comp_ptrs.get(f.comp)?, f.src)?)).unwrap_or(0.0)).collect();
+        craft.flex.step(
+            id,
+            craft.key,
+            &model,
+            &bodies,
+            &lbs,
+            main,
+            &mb,
+            craft.dt,
+            &craft.stall,
+            &mut deflect,
+            &craft.comp_ptrs,
+            &live,
+            &fluid,
+            &flex_local_forces,
+            &ext_vehicles,
+            fmax,
+            client,
+            step,
+            client_delay,
+            now_ms,
+            flex_visual_on,
+            flex_aero_on,
+            &flex_to,
+            &flex_streams,
+            &mut flex_visual,
+        );
         // Propeller slipstreams, from each one's inflow as of the last tick.
         craft.prop_v.resize(model.props.len(), 0.0);
         craft.prop_ring.resize(model.props.len(), 0.0);
@@ -876,6 +976,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             forces.push(crate::physics::model::LiveForce { body: u.body as usize, force: out.force, at: out.at, torque });
             prop_out.push((k, out, s.w, craft.prop_peak[k].0));
         }
+        craft.flex.prev_prop_forces = prop_out.iter().map(|(k, o, _, _)| (model.props[*k].body as usize, o.force, o.at)).collect();
         // Thrust = what accelerates the vehicle besides our air forces and gravity (engines, props;
         // also ground contact while rolling), along the nose.
         if let Some(pc) = craft.prev_com.filter(|_| !client) {
@@ -982,6 +1083,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 stalled.entry(body).or_default().extend(p.cells.iter().map(|&c| model.grid.cell(c)));
             }
             let mut d = flight_data(id, &craft.designations, &model, &lbs, &bodies, main, &forces[..n_aero], &craft.stall, weight_mass);
+            craft.flex.fill_debug(&model, &mut d);
             let nose = mb.dir_to_world(v3(1.0, 0.0, 0.0));
             let (mut ef, mut ecalls, mut bits, mut wp, mut w) = live
                 .iter()
@@ -1101,6 +1203,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     if stepped || !want_debug || st.crafts.is_empty() {
         crate::paint::publish(stalled);
         crate::paint::publish_flight_tint(std::mem::take(&mut stalled_parts));
+    }
+    if stepped || st.crafts.is_empty() {
+        crate::flex::publish(flex_visual);
     }
     spawned_rows(scene);
     crate::game::watch::publish_rows();

@@ -497,7 +497,7 @@ impl Overlay {
         let host = !crate::game::flight::net_client();
         let on = |f: &AtomicBool| f.load(Ordering::Relaxed);
         // On a multiplayer client the rows show the host's settings (they arrive with its vehicles).
-        use crate::game::flight::{setting, S_ADDONS, S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS};
+        use crate::game::flight::{setting, S_ADDONS, S_FLEX_AERO, S_FLY, S_GFORCE, S_GROUND, S_JET, S_PROPS, S_VRS};
         // What is in force for all vehicles, and for this one: a setting under one that is off does nothing.
         let fly = (hooked && on(setting(S_FLY)), hooked && self.des.sw.fly.unwrap_or(on(setting(S_FLY))));
         let props = (props_hooked && fly.0 && on(setting(S_PROPS)), props_hooked && fly.1 && self.des.sw.props.unwrap_or(on(setting(S_PROPS))));
@@ -515,6 +515,24 @@ impl Overlay {
             saved |= setting_row(ui, 2, "Vortex ring state", VRS_TIP, setting(S_VRS), (props.0 && host, props.1 && vehicle), Some(&mut sw.vrs));
             saved |= setting_row(ui, 1, "Ground effect", GROUND_TIP, setting(S_GROUND), (fly.0 && host, fly.1 && vehicle), Some(&mut sw.ground));
             saved |= setting_row(ui, 1, "Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect). When off, thrust depends only on altitude.", setting(S_JET), (fly.0 && host, fly.1 && vehicle), Some(&mut sw.jet));
+            saved |= setting_row(
+                ui,
+                1,
+                "Wing flexibility & flutter",
+                "Bend and twist wings under lift, G-loads, touchdown bounce, and flutter.",
+                &crate::game::flight::WING_FLEX,
+                (true, false),
+                None,
+            );
+            saved |= setting_row(
+                ui,
+                2,
+                "Wing flex affects flight",
+                "Wing bending, twisting, and flutter affect lift, roll control, and handling.",
+                setting(S_FLEX_AERO),
+                (fly.0 && host && on(&crate::game::flight::WING_FLEX), false),
+                None,
+            );
             const G_TIP: &str = "Simulate G-force vision effects, blackout, and damage on seated players.";
             saved |= setting_row(ui, 1, "G-forces on player", G_TIP, setting(S_GFORCE), (fly.0 && host, false), None);
         }

@@ -72,6 +72,9 @@ pub const OFF_BODY_MATRIX: usize = 0x270;
 pub const OFF_COMP_BODY: usize = 0x28;
 pub const OFF_JOINT_CHILD: usize = 0x148;
 pub const OFF_JOINT_INFO: usize = 0x158;
+/// Connector / hardpoint (`c_scene_vehicle_component_connector`): the mated partner connector
+/// component, 0 while unmated.
+pub const OFF_CONNECTOR_PARTNER: usize = 0x950;
 pub const OFF_INFO_POSITION: usize = 0x128;
 
 /// Bullet contacts: physics scene `+0x08` btCollisionDispatcher, its manifold array (`+0x14` i32
@@ -117,6 +120,9 @@ pub const OFF_OBJ_MASS: usize = 0x08; // f32, without tank fluid
 /// Body compartment set `{items, mod, offset, count}` (tank fluid); per item f32 capacity and
 /// f32[13] amounts by fluid type.
 pub const OFF_BODY_COMPARTMENTS: usize = 0xf28;
+/// i32x3 voxel box min / max of a compartment item (×0.25 m: the body's grid metres, as `comp.pos`).
+pub const OFF_COMPARTMENT_MIN: usize = 0x00;
+pub const OFF_COMPARTMENT_MAX: usize = 0x0C;
 pub const OFF_COMPARTMENT_CAPACITY: usize = 0x4c;
 pub const OFF_COMPARTMENT_AMOUNTS: usize = 0x50;
 pub const OFF_OBJ_WORLD: usize = 0x18; // f64[16] row-major, row vectors

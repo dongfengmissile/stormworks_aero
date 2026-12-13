@@ -27,12 +27,14 @@ use crate::physics::wing::{build_panels, panel_forces, Key, Panel, Role, WingFlo
 
 mod atmo;
 mod detect;
+mod flex;
 mod slipstream;
 mod stability;
 #[cfg(test)]
 mod tests;
 
 pub use atmo::{atmosphere, fan_thrust_lapse, ground_effect, jet_thrust_lapse, measure_step, turboshaft_flow_lapse, Atmo, G, SEA_LEVEL_RHO};
+pub use flex::{FlexFollower, FlexRide};
 pub use detect::{bare_role_blocks, drop_bare_roles, part_kind, wing_hues, PartKind, NUMBERED_HUES, PLAIN_HUES};
 pub use slipstream::{blade_pitch, drawn_pitch, stops_implicit, PropLive, PropOut, PropUnit, Slipstream, BLADE_PITCH_RAD, CYCLIC_RAD, ROTOR_PITCH_DOWN, ROTOR_PITCH_UP};
 pub use stability::Stability;
@@ -98,8 +100,17 @@ pub struct Designations {
     pub stiffness: HashMap<[i32; 3], f64>,
     /// Rotor lag damping by position, x the hub's own (`lag::Params`).
     pub lag_damping: HashMap<[i32; 3], f64>,
+    /// Vehicle-wide wing stiffness, x the default (None: 1x).
+    pub flex_stiffness: Option<f64>,
     /// Aircraft Propeller look and thrust line by position.
     pub prop_styles: HashMap<[i32; 3], crate::marks::PropStyle>,
+}
+
+impl Designations {
+    /// Wing stiffness multiplier (`marks::FLEX_STIFFNESS_RANGE`).
+    pub fn flex_stiffness(&self) -> f64 {
+        self.flex_stiffness.unwrap_or(1.0).clamp(0.1, 3.0)
+    }
 }
 
 /// Whole wings: union of panels with face-adjacent cells (a wing and the surfaces hinged on it).
@@ -129,7 +140,7 @@ fn aero_to_grid(p: V3) -> V3 {
     v3(p.y, -p.z, p.x)
 }
 
-fn grid_to_aero(g: V3) -> V3 {
+pub(crate) fn grid_to_aero(g: V3) -> V3 {
     v3(g.z, g.x, -g.y)
 }
 
@@ -148,6 +159,10 @@ impl LiveBody {
     /// Grid metres (the vehicle file's voxel·0.25 frame) of a world point: inverse of `to_world` before the aero map.
     pub fn world_to_grid(&self, w: V3) -> V3 {
         self.world_dir_to_grid(w - self.trans) + self.origin
+    }
+    /// Aero-frame model point of a world point: inverse of `to_world`.
+    pub fn to_aero(&self, w: V3) -> V3 {
+        grid_to_aero(self.world_to_grid(w))
     }
     pub fn world_dir_to_grid(&self, w: V3) -> V3 {
         v3(self.rot[0].dot(w), self.rot[1].dot(w), self.rot[2].dot(w))
@@ -316,6 +331,20 @@ pub struct Model {
     pub poses: Vec<crate::pose::Pose>,
     /// Each joint's workbench setting (`pose::joint_settings`), set by `posed`.
     pub settings: Vec<f64>,
+    /// Per-panel aeroelastic wing-flex structural specs (derived from voxel geometry).
+    pub flex_specs: Vec<crate::physics::flex::WingFlexSpec>,
+    /// Per-panel padded body-local vertex AABB `(bb_min, bb_max)` in metres for fast VBO pre-reject.
+    pub flex_bb: Vec<([f32; 3], [f32; 3])>,
+    /// Per-panel exact voxel set in grid coordinates (prevents swept wings pulling fuselage blocks).
+    pub flex_voxels: Vec<Arc<HashSet<[i32; 3]>>>,
+    /// Sub-grids (folding wingtips, pylons, pods) that ride rigidly on a flexing parent wing.
+    pub flex_rides: Vec<FlexRide>,
+    /// Control surfaces (flaps, ailerons, slats) that deform continuously along their parent wing's curve.
+    pub flex_followers: Vec<FlexFollower>,
+    /// Wing stiffness multiplier (`Designations::flex_stiffness`).
+    pub flex_stiffness: f64,
+    /// Per body: dry mass (kg) and centroid (aero frame as built), for wing-flex carried loads.
+    pub flex_body_dry: Vec<(f64, V3)>,
 }
 
 /// A body without lifting panels (a landing gear leg, a door, anything on a pivot) as its own
@@ -615,7 +644,41 @@ impl Model {
         let panel_body = |i: usize| panels[i].cells.iter().map(|&c| grid.owner[c]).find(|&o| (o as usize) < comps.len()).map_or(0, |o| comps[o as usize].body as usize);
         let tips = crate::fx::free_tips(&panels, &wing_of, &panel_body);
         let joints = joint_links(&comps, lib);
-        Model { comps, grid, body, panels, panel_of, wing_of, separate, wing_hue, fin_live, fin_comp, fin_of, mass, com, inertia, s_ref, mac_ref, b_ref, props, bluff, main_body, silhouette, tips, joints, poses: Vec::new(), settings: Vec::new() }
+        let fb = flex::build_flex(&comps, &grid, lib, des, &panels, &wing_of, &joints, mass, s_ref, &panel_body);
+        Model {
+            comps,
+            grid,
+            body,
+            panels,
+            panel_of,
+            wing_of,
+            separate,
+            wing_hue,
+            fin_live,
+            fin_comp,
+            fin_of,
+            mass,
+            com,
+            inertia,
+            s_ref,
+            mac_ref,
+            b_ref,
+            props,
+            bluff,
+            main_body,
+            silhouette,
+            tips,
+            joints,
+            poses: Vec::new(),
+            settings: Vec::new(),
+            flex_specs: fb.specs,
+            flex_bb: fb.bb,
+            flex_voxels: fb.voxels,
+            flex_rides: fb.rides,
+            flex_followers: fb.followers,
+            flex_stiffness: des.flex_stiffness(),
+            flex_body_dry: fb.body_dry,
+        }
     }
 
     /// The workbench's vehicle with its joints at their workbench angles (`pose::vehicle_poses`),

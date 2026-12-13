@@ -303,17 +303,23 @@ impl<'a> PeImage<'a> {
         find_in_slice(start, bytes, pat)
     }
 
-    /// Returns all `(call_site_rva, target_rva)` for `0xE8 rel32` calls inside `start..start+len`
-    /// whose target equals `want_target`.
+    /// Returns all `call_site_rva` for `0xE8 rel32` calls inside `start..start+len` whose target
+    /// equals `want_target`.
     pub fn find_calls_to(&self, start: usize, len: usize, want_target: usize) -> Vec<usize> {
+        self.find_calls(start, len).into_iter().filter(|&(_, t)| t == want_target).map(|(c, _)| c).collect()
+    }
+
+    /// Returns all `(call_site_rva, target_rva)` for `0xE8 rel32` calls inside `start..start+len`
+    /// whose target lies in `.text` (skips stray `E8` bytes inside other instructions).
+    pub fn find_calls(&self, start: usize, len: usize) -> Vec<(usize, usize)> {
         let Some(bytes) = self.rva_bytes(start, len) else { return Vec::new() };
         let mut out = Vec::new();
         for i in 0..bytes.len().saturating_sub(5) {
             if bytes[i] == 0xE8 {
                 let disp = i32::from_le_bytes(bytes[i + 1..i + 5].try_into().unwrap()) as isize;
                 let tgt = (start + i + 5).wrapping_add(disp as usize);
-                if tgt == want_target {
-                    out.push(start + i);
+                if self.in_section(b".text", tgt) {
+                    out.push((start + i, tgt));
                 }
             }
         }

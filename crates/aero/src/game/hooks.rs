@@ -23,6 +23,7 @@ unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, 
     let _ = std::panic::catch_unwind(|| crate::game::editor::on_tick(a1));
     let _ = std::panic::catch_unwind(|| crate::gui::toolbar::panel_rows_tick(a1));
     let _ = std::panic::catch_unwind(|| crate::rotor::coaxport::editor_tick(a1));
+    let _ = std::panic::catch_unwind(|| crate::flex::editor_tick(a1));
     let _ = std::panic::catch_unwind(|| stormworks_core::toolbar::on_tick(a1));
 }
 
@@ -289,6 +290,7 @@ unsafe fn install_paint_hook() {
     }
     let _ = crate::paint::FLIGHT_SHOWN.set(|| crate::game::flight::DEBUG_WANTED.load(Ordering::Relaxed) && crate::game::flight::setting(crate::game::flight::S_FLY).load(Ordering::Relaxed));
     crate::paint::install();
+    crate::flex::install();
 }
 
 /// Rotor blur: the three pushes first (they route tagged items), the draw last, all or nothing,
@@ -439,16 +441,16 @@ unsafe extern "system" fn clamped_shim() {
     core::arch::naked_asm!("mov rax, [rsp]", "mov [rip + {ret}], rax", "jmp {detour}", ret = sym RET_CLAMPED, detour = sym clamped_detour);
 }
 
-/// Forces queued from a known thrust call site (jets, rockets, propellers/rotors, RCS, water jets) are thrust (world frame) on `phys_obj`'s rigid body.
-unsafe fn note_thrust(ret: usize, returns: &[(usize, u8)], phys_obj: usize, force: usize, rel: usize, max: usize, scale: usize) {
+/// Forces queued from a known thrust call site (jets, rockets, propellers/rotors, RCS, water jets) are thrust (world frame) on `phys_obj`'s rigid body;
+/// from a wheel call site (`wheels`) only a wing-flex local load.
+#[allow(clippy::too_many_arguments)]
+unsafe fn note_thrust(ret: usize, returns: &[(usize, u8)], wheels: &[usize], phys_obj: usize, force: usize, rel: usize, max: usize, scale: usize) {
     let base = MODULE_BASE.load(Ordering::Relaxed);
     if force == 0 || !crate::game::flight::flies_obj(phys_obj) {
         return;
     }
-    let Some(&(_, source)) = returns.iter().find(|(r, _)| base + r == ret) else {
-        return;
-    };
-    if !crate::game::editor::ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
+    let source = returns.iter().find(|(r, _)| base + r == ret).map(|&(_, s)| s);
+    if (source.is_none() && !wheels.iter().any(|r| base + r == ret)) || !crate::game::editor::ptr_ok(phys_obj + OFF_OBJ_RIGID_BODY, 8) {
         return;
     }
     let f = (force as *const [f32; 3]).read_unaligned();
@@ -457,7 +459,11 @@ unsafe fn note_thrust(ret: usize, returns: &[(usize, u8)], phys_obj: usize, forc
     let rel = (rel != 0 && crate::memory::readable(rel, 12))
         .then(|| (rel as *const [f32; 3]).read_unaligned().map(|x| x as f64))
         .filter(|r| r.iter().all(|x| x.is_finite() && x.abs() < 200.0));
-    crate::game::flight::note_engine_force(rb, f.map(|x| x as f64), source, rel, f32::from_bits(max as u32), f32::from_bits(scale as u32));
+    let (f, max, scale) = (f.map(|x| x as f64), f32::from_bits(max as u32), f32::from_bits(scale as u32));
+    match source {
+        Some(source) => crate::game::flight::note_engine_force(rb, f, source, rel, max, scale),
+        None => crate::game::flight::note_flex_force(rb, f, rel.unwrap_or([0.0; 3]), max, scale),
+    }
 }
 
 unsafe extern "system" fn threshold_detour(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize) -> usize {
@@ -487,7 +493,7 @@ unsafe extern "system" fn threshold_detour(a1: usize, a2: usize, a3: usize, a4: 
         shaped = (a3 as *const [f32; 3]).read_unaligned().map(|x| (x as f64 * k) as f32);
         force = shaped.as_ptr() as usize;
     }
-    note_thrust(ret, &a.threshold_thrust_returns, a2, force, a5, a6, a7);
+    note_thrust(ret, &a.threshold_thrust_returns, &a.wheel_threshold_returns, a2, force, a5, a6, a7);
     ORIGINAL_THRESHOLD.get().map_or(0, |o| o(a1, a2, force, a4, a5, a6, a7))
 }
 
@@ -505,7 +511,8 @@ unsafe extern "system" fn clamped_detour(a1: usize, a2: usize, a3: usize, a4: us
         crate::game::flight::touch(a2, 32);
         return 0;
     }
-    note_thrust(ret, &a.clamped_thrust_returns, a2, a3, a5, a6, a7);
+    // The clamped wrapper takes the point at a4 (a5 is a flag byte).
+    note_thrust(ret, &a.clamped_thrust_returns, &a.wheel_clamped_returns, a2, a3, a4, a6, a7);
     ORIGINAL_CLAMPED.get().map_or(0, |o| o(a1, a2, a3, a4, a5, a6, a7))
 }
 
