@@ -2,9 +2,10 @@
 //! and F7 Wings-tab deformed face rendering.
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use hudhook::imgui::{self, Ui};
+use stormworks_core::canvas2d::Canvas;
 
 use super::workbench::face_panel;
 use super::Overlay;
@@ -15,8 +16,78 @@ use crate::math::V3;
 use crate::physics::flex::WingFlexState;
 use crate::physics::model::{LiveBody, Model};
 
+/// What the workbench pre-UI pass draws the flex connections from (set while they are shown).
+static WORKBENCH_FLEX_OVERLAY: Mutex<Option<(Arc<Model>, Vec<WingFlexState>, Vec<LiveBody>)>> = Mutex::new(None);
+
+fn set_flex_overlay(v: Option<(Arc<Model>, Vec<WingFlexState>, Vec<LiveBody>)>) {
+    *WORKBENCH_FLEX_OVERLAY.lock().unwrap_or_else(|p| p.into_inner()) = v;
+}
+
+/// The wing-flex connections over the workbench vehicle, under the game's workbench UI.
+pub(super) fn draw_flex_pre_ui(canvas: &mut Canvas, size: [f32; 2]) {
+    if !stormworks_core::toolbar::workbench_ui_clear() || stormworks_core::ui_pass::pause_open() {
+        return;
+    }
+    let overlay = WORKBENCH_FLEX_OVERLAY.lock().unwrap_or_else(|p| p.into_inner());
+    let (Some((m, states, lbs)), Some(clip)) = (overlay.as_ref(), *editor::WORLD_CLIP.lock().unwrap_or_else(|p| p.into_inner())) else {
+        return;
+    };
+    let pr = view::Projection::from_clip(clip, size[0].max(1.0) as usize, size[1].max(1.0) as usize);
+    let proj_wb = |p: V3| -> Option<[f32; 2]> {
+        let (x, y, z) = pr.project(p);
+        (z > 0.05).then_some([x as f32, y as f32])
+    };
+    draw_flex_overlay(canvas, &proj_wb, m, states, lbs, true);
+}
+
+/// The 2D drawing `draw_flex_overlay` needs: the F7 window's ImGui list or the workbench canvas.
+pub(super) trait Draw2d {
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], col: [f32; 4], thick: f32);
+    fn rect_filled(&mut self, a: [f32; 2], b: [f32; 2], col: [f32; 4]);
+    fn circle_filled(&mut self, c: [f32; 2], r: f32, col: [f32; 4]);
+    fn circle_stroke(&mut self, c: [f32; 2], r: f32, col: [f32; 4], thick: f32);
+    fn text(&mut self, pos: [f32; 2], col: [f32; 4], s: &str);
+}
+
+impl Draw2d for imgui::DrawListMut<'_> {
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], col: [f32; 4], thick: f32) {
+        self.add_line(a, b, col).thickness(thick).build();
+    }
+    fn rect_filled(&mut self, a: [f32; 2], b: [f32; 2], col: [f32; 4]) {
+        self.add_rect(a, b, col).filled(true).build();
+    }
+    fn circle_filled(&mut self, c: [f32; 2], r: f32, col: [f32; 4]) {
+        self.add_circle(c, r, col).filled(true).build();
+    }
+    fn circle_stroke(&mut self, c: [f32; 2], r: f32, col: [f32; 4], thick: f32) {
+        self.add_circle(c, r, col).thickness(thick).build();
+    }
+    fn text(&mut self, pos: [f32; 2], col: [f32; 4], s: &str) {
+        self.add_text(pos, col, s);
+    }
+}
+
+impl Draw2d for Canvas {
+    fn line(&mut self, a: [f32; 2], b: [f32; 2], col: [f32; 4], thick: f32) {
+        Canvas::line(self, a, b, col, thick);
+    }
+    fn rect_filled(&mut self, a: [f32; 2], b: [f32; 2], col: [f32; 4]) {
+        Canvas::rect_filled(self, a, b, col);
+    }
+    fn circle_filled(&mut self, c: [f32; 2], r: f32, col: [f32; 4]) {
+        Canvas::circle_filled(self, c, r, col);
+    }
+    fn circle_stroke(&mut self, c: [f32; 2], r: f32, col: [f32; 4], thick: f32) {
+        Canvas::circle_stroke(self, c, r, col, thick);
+    }
+    fn text(&mut self, pos: [f32; 2], col: [f32; 4], s: &str) {
+        Canvas::text(self, pos, col, s);
+    }
+}
+
 impl Overlay {
     pub(super) fn clear_workbench_flex(&mut self) {
+        set_flex_overlay(None);
         if self.flex_pub_key.take().is_some() {
             *crate::flex::WORKBENCH_FLEX.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
@@ -165,8 +236,8 @@ impl Overlay {
         ui.dummy([0.0, 4.0]);
     }
 
-    /// Publish live workbench bending + draw the 3D connection overlay over the workbench camera.
-    pub(super) fn update_workbench_flex(&mut self, ui: &Ui) {
+    /// Publish live workbench bending, and the connections for the workbench pre-UI pass.
+    pub(super) fn update_workbench_flex(&mut self) {
         if !self.flex_bench_live || !editor::editor_active() {
             self.clear_workbench_flex();
             return;
@@ -178,8 +249,11 @@ impl Overlay {
         let stiff = self.des.flex_stiffness();
         let key = (Arc::as_ptr(&m) as usize, self.flex_load_g.to_bits(), (stiff as f32).to_bits(), self.mech_posed);
         let need_pub = self.flex_pub_key != Some(key);
-        if !need_pub && !self.flex_show_conn {
-            return;
+        if !self.flex_show_conn {
+            set_flex_overlay(None);
+            if !need_pub {
+                return;
+            }
         }
         let states = m.flex_static_states(self.flex_load_g as f64, stiff);
         let lbs = m.workbench_live_bodies();
@@ -193,16 +267,7 @@ impl Overlay {
             *crate::flex::WORKBENCH_FLEX.lock().unwrap_or_else(|p| p.into_inner()) = Some((pub_key, bodies));
         }
         if self.flex_show_conn {
-            if let Some(clip) = *editor::WORLD_CLIP.lock().unwrap_or_else(|p| p.into_inner()) {
-                let size = ui.io().display_size;
-                let pr = view::Projection::from_clip(clip, size[0].max(1.0) as usize, size[1].max(1.0) as usize);
-                let dl = ui.get_background_draw_list();
-                let proj_wb = |p: V3| -> Option<[f32; 2]> {
-                    let (x, y, z) = pr.project(p);
-                    (z > 0.05).then_some([x as f32, y as f32])
-                };
-                draw_flex_overlay(&dl, &proj_wb, &m, &states, &lbs, true);
-            }
+            set_flex_overlay(Some((m, states, lbs)));
         }
     }
 }
@@ -249,8 +314,8 @@ pub(super) fn deform_preview_faces(m: &Model, faces: &[Face], states: &[WingFlex
 
 /// Draw wing-flex elastic axes (cyan), unbent ghost axes (white), continuous followers (green),
 /// and rigid riders (orange) onto `dl` using `project(aero_point) -> Option<screen_px>`.
-pub(super) fn draw_flex_overlay(
-    dl: &imgui::DrawListMut,
+pub(super) fn draw_flex_overlay<D: Draw2d>(
+    dl: &mut D,
     project: &dyn Fn(V3) -> Option<[f32; 2]>,
     m: &Model,
     states: &[WingFlexState],
@@ -262,9 +327,9 @@ pub(super) fn draw_flex_overlay(
     let ghost = [1.0, 1.0, 1.0, 0.40];
     let green = [0.25, 0.95, 0.45, 0.95];
     let orange = [1.0, 0.60, 0.15, 0.95];
-    let stroke = |a: [f32; 2], b: [f32; 2], col: [f32; 4], thick: f32| {
-        dl.add_line(a, b, outline).thickness(thick + 2.5).build();
-        dl.add_line(a, b, col).thickness(thick).build();
+    let stroke = |dl: &mut D, a: [f32; 2], b: [f32; 2], col: [f32; 4], thick: f32| {
+        dl.line(a, b, outline, thick + 2.5);
+        dl.line(a, b, col, thick);
     };
     let ea_point_local = |spec: &crate::physics::flex::WingFlexSpec, eta: f64| -> V3 {
         let vspan = spec.visual_span.max(spec.span).max(0.25);
@@ -295,10 +360,10 @@ pub(super) fn draw_flex_overlay(
 
         if total_h.abs() > 0.01 {
             if let (Some(a), Some(b)) = (project(root_p), project(tip_unbent)) {
-                dl.add_line(a, b, ghost).thickness(1.5).build();
+                dl.line(a, b, ghost, 1.5);
             }
             if let (Some(a), Some(b)) = (project(tip_unbent), project(tip_bent)) {
-                dl.add_line(a, b, [0.95, 0.95, 0.4, 0.75]).thickness(1.5).build();
+                dl.line(a, b, [0.95, 0.95, 0.4, 0.75], 1.5);
             }
         }
 
@@ -308,25 +373,25 @@ pub(super) fn draw_flex_overlay(
             let p_def = m.deform_preview_point(pb, Some(pi), ea_point_local(spec, eta), states, lbs);
             let cur = project(p_def);
             if let (Some(a), Some(b)) = (prev, cur) {
-                stroke(a, b, cyan, 3.0);
+                stroke(dl, a, b, cyan, 3.0);
             }
             prev = cur;
         }
         if let Some(s) = project(root_p) {
-            dl.add_rect([s[0] - 4.5, s[1] - 4.5], [s[0] + 4.5, s[1] + 4.5], outline).filled(true).build();
-            dl.add_rect([s[0] - 3.0, s[1] - 3.0], [s[0] + 3.0, s[1] + 3.0], [1.0, 1.0, 1.0, 1.0]).filled(true).build();
+            dl.rect_filled([s[0] - 4.5, s[1] - 4.5], [s[0] + 4.5, s[1] + 4.5], outline);
+            dl.rect_filled([s[0] - 3.0, s[1] - 3.0], [s[0] + 3.0, s[1] + 3.0], [1.0, 1.0, 1.0, 1.0]);
         }
         if let Some(s) = project(tip_bent) {
-            dl.add_circle(s, 5.5, outline).filled(true).build();
-            dl.add_circle(s, 4.0, cyan).filled(true).build();
+            dl.circle_filled(s, 5.5, outline);
+            dl.circle_filled(s, 4.0, cyan);
             if show_labels {
                 let lbl = if total_h.abs() > 0.005 {
                     format!("W{wi} {:+.0}cm", total_h * 100.0)
                 } else {
                     format!("W{wi}")
                 };
-                dl.add_text([s[0] + 8.0, s[1] - 7.0], outline, &lbl);
-                dl.add_text([s[0] + 7.0, s[1] - 8.0], cyan, &lbl);
+                dl.text([s[0] + 8.0, s[1] - 7.0], outline, &lbl);
+                dl.text([s[0] + 7.0, s[1] - 8.0], cyan, &lbl);
             }
         }
     }
@@ -349,11 +414,11 @@ pub(super) fn draw_flex_overlay(
         let eta = ((c_in_parent.dot(spec.e_s) - spec.s_root) / vspan).clamp(0.0, 1.0);
         let spar_def = m.deform_preview_point(fl.parent_body, Some(fl.parent_panel), ea_point_local(spec, eta), states, lbs);
         if let (Some(a), Some(b)) = (project(spar_def), project(c_def)) {
-            stroke(a, b, green, 2.0);
-            dl.add_circle(b, 5.0, outline).filled(true).build();
-            dl.add_circle(b, 3.5, green).filled(true).build();
+            stroke(dl, a, b, green, 2.0);
+            dl.circle_filled(b, 5.0, outline);
+            dl.circle_filled(b, 3.5, green);
             if fl.whole_body {
-                dl.add_circle(b, 6.5, green).thickness(1.5).build();
+                dl.circle_stroke(b, 6.5, green, 1.5);
             }
         }
     }
@@ -374,13 +439,13 @@ pub(super) fn draw_flex_overlay(
         }
         let child_center = m.deform_preview_point(r.child_body, None, sum * (1.0 / cnt as f64), states, lbs);
         if let (Some(s_pt), Some(a_pt)) = (project(spar_def), project(anchor_def)) {
-            stroke(s_pt, a_pt, orange, 2.0);
-            dl.add_circle(a_pt, 4.5, outline).filled(true).build();
-            dl.add_circle(a_pt, 3.0, orange).filled(true).build();
+            stroke(dl, s_pt, a_pt, orange, 2.0);
+            dl.circle_filled(a_pt, 4.5, outline);
+            dl.circle_filled(a_pt, 3.0, orange);
             if let Some(c_pt) = project(child_center) {
-                stroke(a_pt, c_pt, orange, 2.0);
-                dl.add_circle(c_pt, 6.0, outline).thickness(3.5).build();
-                dl.add_circle(c_pt, 6.0, orange).thickness(2.0).build();
+                stroke(dl, a_pt, c_pt, orange, 2.0);
+                dl.circle_stroke(c_pt, 6.0, outline, 3.5);
+                dl.circle_stroke(c_pt, 6.0, orange, 2.0);
             }
         }
     }

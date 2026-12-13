@@ -2,6 +2,7 @@
 //! files, voxels and collision shapes, the joint tree and its poses. Platform independent, tested
 //! on the host.
 pub mod addrs;
+pub mod canvas2d;
 pub mod defs;
 pub mod hostsync;
 pub mod joints;
@@ -38,6 +39,8 @@ pub mod steamnet;
 pub mod paint;
 #[cfg(windows)]
 pub mod toolbar;
+#[cfg(windows)]
+pub mod ui_pass;
 #[cfg(windows)]
 pub mod unload;
 #[cfg(windows)]

@@ -68,6 +68,7 @@ pub struct Resolved {
     pub depth_chunk_draw_item: Option<usize>,
     pub net_client_connect: Option<usize>,
     pub queue_activate: Option<usize>,
+    pub ui_root_draw: Option<usize>,
 
     // Markhooks
     pub body_ser_xml: Option<usize>,
@@ -110,6 +111,8 @@ pub struct Resolved {
     pub dropdown_select: Option<usize>,
     pub panel_reset: Option<usize>,
     pub panel_show: Option<usize>,
+    pub help_popup_add: Option<usize>,
+    pub help_popup_set_shown: Option<usize>,
 
     // Watch / camera / input
     pub camera_step: Option<usize>,
@@ -151,6 +154,11 @@ pub struct Resolved {
     // Derived volatile offsets on force_emitter
     pub off_prop_reverse: Option<usize>,
     pub off_prop_force_acc: Option<usize>,
+
+    // Serialized component setting offsets
+    pub off_wheel_size: Option<usize>,
+    pub off_wheel_double: Option<usize>,
+    pub off_joint_power: Option<usize>,
 
     // Derived return addresses & mid-function sites
     pub prop_thrust_return: Option<usize>,
@@ -217,6 +225,8 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("gl_set_depth_test_mask", "40 53 48 83 EC 20 41 0F B6 D8 B9 71 0B 00 00 84 D2 74 ??"),
     ("group_select", "48 89 5C 24 20 41 56 48 83 EC 20 48 89 6C 24 30 4D 8B F0"),
     ("gstr_reserve", "48 89 5C 24 18 56 48 83 EC 20 BB 20 00 00 00 48 8B F1"),
+    ("help_popup_add", "48 89 5C 24 10 48 89 6C 24 20 4C 89 44 24 18 56 57 41 54 41 56 41 57 48 83 EC 60 4D 8B F0 48 8B"),
+    ("help_popup_set_shown", "48 83 EC 28 4D 8B D0 4D 85 C0 0F 84 83 00 00 00 41 0F B6 80 E8 00 00 00 45 84 C9 74 11 84 C0 75"),
     ("icon_add_region", "48 89 5C 24 18 48 89 54 24 10 55 56 57 41 56 41 57 48 83 EC 20 45 8B F1 41 8B E8"),
     ("icon_find", "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 48 89 54 24 10 57 41 54 41 55 41 56 41 57 48 83 EC 20 48 8B FA 33 DB 8B A9 70 01 00 00"),
     ("key_event", "48 8B C4 4C 89 48 20 4C 89 40 18 48 89 50 10 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 98"),
@@ -262,6 +272,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("slide_shelf_init_bg", "40 53 56 57 48 83 EC 30 48 8B F2 48 8B F9 B9 60 00 00 00 E8 ?? ?? ?? ?? 48 8B D8 48 89 44 24 68 C7 44 24 60 16 16 14 EB"),
     ("solid_rocket_draw", "4C 8B DC 55 53 41 55 49 8D AB 48 FB FF FF 48 81 EC A0 05 00 00"),
     ("sound_handle_release", "48 89 4C 24 08 53 48 83 EC 20 48 8B D9 48 89 4C 24 38 48 8B 01"),
+    ("ui_root_draw", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 50 F3 0F 10 8A ?? ?? 00 00 48 8B EA 0F"),
     ("undo_apply", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D 6C 24 F0"),
     ("undo_copy", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B FA"),
     ("undo_from_comp", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 49 8B E8"),
@@ -398,6 +409,8 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.gl_set_depth_test_mask = uniq("gl_set_depth_test_mask", &mut record);
     r.group_select = uniq("group_select", &mut record);
     r.gstr_reserve = uniq("gstr_reserve", &mut record);
+    r.help_popup_add = uniq("help_popup_add", &mut record);
+    r.help_popup_set_shown = uniq("help_popup_set_shown", &mut record);
     r.icon_add_region = uniq("icon_add_region", &mut record);
     r.icon_find = uniq("icon_find", &mut record);
     r.key_event = uniq("key_event", &mut record);
@@ -443,6 +456,7 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.slide_shelf_init_bg = uniq("slide_shelf_init_bg", &mut record);
     r.solid_rocket_draw = uniq("solid_rocket_draw", &mut record);
     r.sound_handle_release = uniq("sound_handle_release", &mut record);
+    r.ui_root_draw = uniq("ui_root_draw", &mut record);
     r.undo_apply = uniq("undo_apply", &mut record);
     r.undo_copy = uniq("undo_copy", &mut record);
     r.undo_from_comp = uniq("undo_from_comp", &mut record);
@@ -500,6 +514,10 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
             record(n, None);
         }
     }
+
+    r.off_wheel_size = record("off_wheel_size", pe.find_serialized_field_offset(b"wheel_size"));
+    r.off_wheel_double = record("off_wheel_double", pe.find_serialized_field_offset(b"double_wheel"));
+    r.off_joint_power = record("off_joint_power", pe.find_serialized_field_offset(b"max_force_scalar"));
 
     // 5. Derived jet / rudder / rocket / RCS thrust & air-force return addresses
     if let (Some(jt), Some(aft)) = (r.jet_tick, r.apply_force_threshold) {
@@ -699,6 +717,9 @@ mod tests {
         assert_eq!(r.net_is_authoritative, Some(0xdc15cf));
         assert_eq!(r.off_prop_reverse, Some(0x4f8));
         assert_eq!(r.off_prop_force_acc, Some(0x500));
+        assert_eq!(r.off_wheel_size, Some(0x43c));
+        assert_eq!(r.off_wheel_double, Some(0x444));
+        assert_eq!(r.off_joint_power, Some(0x388));
         assert_eq!(r.prop_thrust_return, Some(0x3a4289));
         assert_eq!(r.prop_couple_returns, vec![0x3a4727, 0x3a478a]);
         assert_eq!(r.jet_nozzle_return, Some(0x3b643e));

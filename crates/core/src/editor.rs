@@ -115,12 +115,14 @@ pub unsafe fn vehicle_comps(vehicle: usize) -> Option<(Vec<Comp>, Vec<usize>, Ve
 /// Live microcontroller width x length and advanced-wheel size setting (knowledge/vehicle-model.md
 /// "Per-component size settings").
 pub unsafe fn part_size(comp: usize, def: usize) -> (Option<[i32; 2]>, Option<(f64, bool)>) {
-    if !ptr_ok(def, OFF_DEF_CLASS + 4) || !ptr_ok(comp, OFF_WHEEL_SIZE + 4) {
+    let off_wheel_size = crate::addrs::get().off_wheel_size.unwrap_or(OFF_WHEEL_SIZE);
+    let off_wheel_double = crate::addrs::get().off_wheel_double.unwrap_or(OFF_WHEEL_DOUBLE);
+    if !ptr_ok(def, OFF_DEF_CLASS + 4) {
         return (None, None);
     }
     match read_u32_at(def + OFF_DEF_CLASS) {
-        37 => (Some([read_u32_at(comp + OFF_MC_WIDTH) as i32, read_u32_at(comp + OFF_MC_WIDTH + 4) as i32]), None),
-        41 => (None, Some(f32::from_bits(read_u32_at(comp + OFF_WHEEL_SIZE)) as f64).filter(|s| s.is_finite()).map(|s| (s, read_u32_at(comp + OFF_WHEEL_DOUBLE) & 0xFF != 0))),
+        37 if ptr_ok(comp, OFF_MC_WIDTH + 8) => (Some([read_u32_at(comp + OFF_MC_WIDTH) as i32, read_u32_at(comp + OFF_MC_WIDTH + 4) as i32]), None),
+        41 if ptr_ok(comp, off_wheel_size.max(off_wheel_double) + 4) => (None, Some(f32::from_bits(read_u32_at(comp + off_wheel_size)) as f64).filter(|s| s.is_finite()).map(|s| (s, read_u32_at(comp + off_wheel_double) & 0xFF != 0))),
         _ => (None, None),
     }
 }
@@ -128,10 +130,11 @@ pub unsafe fn part_size(comp: usize, def: usize) -> (Option<[i32; 2]>, Option<(f
 /// A driven joint's max power setting (`Comp::power`): the parent half of a type-7 part with
 /// flag 0x100, its config panel "%" slider (knowledge/editor-ui.md).
 pub unsafe fn joint_power(comp: usize, def: usize) -> Option<f64> {
-    if !ptr_ok(def, OFF_DEF_PROP_FLAGS + 4) || !ptr_ok(comp, OFF_JOINT_POWER + 4) || read_u32_at(def + OFF_DEF_CLASS) != 7 || read_u32_at(def + OFF_DEF_PROP_FLAGS) & 0x140 != 0x140 {
+    let off_joint_power = crate::addrs::get().off_joint_power.unwrap_or(OFF_JOINT_POWER);
+    if !ptr_ok(def, OFF_DEF_PROP_FLAGS + 4) || !ptr_ok(comp, off_joint_power + 4) || read_u32_at(def + OFF_DEF_CLASS) != 7 || read_u32_at(def + OFF_DEF_PROP_FLAGS) & 0x140 != 0x140 {
         return None;
     }
-    Some(f32::from_bits(read_u32_at(comp + OFF_JOINT_POWER)) as f64).filter(|s| s.is_finite())
+    Some(f32::from_bits(read_u32_at(comp + off_joint_power)) as f64).filter(|s| s.is_finite())
 }
 
 /// Live propeller / rotor settings of a type-2 part (knowledge/vehicle-model.md "Type 2 force
@@ -256,6 +259,7 @@ pub unsafe fn track_travel_of(comp: usize) -> Option<(f64, f64)> {
 /// Called after every editor tick, on the game thread.
 pub unsafe fn on_tick(editor: usize) {
     LAST_EDITOR.store(editor, Ordering::Relaxed);
+    crate::ui_pass::note_editor(editor);
     LAST_TICK_MS.store(now_ms().max(1), Ordering::Relaxed);
     let tick = TICKS.fetch_add(1, Ordering::Relaxed);
     if PICK_WANTED.load(Ordering::Relaxed) {

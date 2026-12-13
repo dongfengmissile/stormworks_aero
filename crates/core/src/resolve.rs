@@ -240,6 +240,38 @@ impl<'a> PeImage<'a> {
         None
     }
 
+    /// Finds a component field offset from its serializer: `lea r9, [reg+off]; lea r8, ["attr_name"]`.
+    /// Returns `None` unless exactly one distinct offset matches.
+    pub fn find_serialized_field_offset(&self, attr_name: &[u8]) -> Option<usize> {
+        let rdata = self.section(b".rdata")?;
+        let text = self.section(b".text")?;
+        let mut needle = Vec::with_capacity(attr_name.len() + 2);
+        needle.push(0);
+        needle.extend_from_slice(attr_name);
+        needle.push(0);
+        let pos = rdata.bytes.windows(needle.len()).position(|w| w == needle.as_slice())?;
+        let str_rva = rdata.va + pos + 1;
+        let d = text.bytes;
+        let mut offs: Vec<usize> = Vec::new();
+        for i in 7..d.len().saturating_sub(7) {
+            if d[i] != 0x4C || d[i + 1] != 0x8D || d[i + 2] != 0x05 {
+                continue;
+            }
+            let disp = i32::from_le_bytes(d[i + 3..i + 7].try_into().unwrap()) as isize;
+            if (text.va + i + 7).wrapping_add(disp as usize) != str_rva {
+                continue;
+            }
+            // lea r9, [reg+disp32] (mod 10, reg r9); rm 100 (0x8C) needs a SIB byte, so skip it.
+            if d[i - 7] == 0x4C && d[i - 6] == 0x8D && (d[i - 5] & 0xF8) == 0x88 && d[i - 5] != 0x8C {
+                let off = u32::from_le_bytes(d[i - 4..i].try_into().unwrap()) as usize;
+                if off < 0x4000 && !offs.contains(&off) {
+                    offs.push(off);
+                }
+            }
+        }
+        (offs.len() == 1).then(|| offs[0])
+    }
+
     /// Single-pass 2-byte-bucketed batch scan over `.text` for many masked AOB patterns at once.
     pub fn find_batch(&self, pats: &[Vec<Option<u8>>]) -> Vec<Vec<usize>> {
         let mut out = vec![Vec::new(); pats.len()];

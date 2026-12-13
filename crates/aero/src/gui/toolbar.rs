@@ -87,8 +87,9 @@ const ID_FOIL_CAT: i32 = 291;
 const ID_FOIL: i32 = 301;
 
 /// Side shelves (game thread): tools, wing modes, roles, aerofoil categories, lifting-surface
-/// aerofoils, missile-fin aerofoils, and the toolbar they were built for.
-static SHELVES: Mutex<(usize, [usize; 6])> = Mutex::new((0, [0; 6]));
+/// aerofoils, missile-fin aerofoils, the toolbar they were built for, and the help tips
+/// (`build_tips` order).
+static SHELVES: Mutex<(usize, [usize; 6], [usize; 9])> = Mutex::new((0, [0; 6], [0; 9]));
 
 /// Our button.
 static BUTTON: AtomicUsize = AtomicUsize::new(0);
@@ -330,6 +331,25 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
     shelves
 }
 
+/// The bottom-left `(i)` tips of the mode, hidden until `tick` shows them: select wing, new wing
+/// (mark), new wing (fill), deselect, merge, erase wing, role, aerofoil, pose.
+unsafe fn build_tips(iface: usize, ctx: usize) -> [usize; 9] {
+    let key = |b: &stormworks_core::swml::Bind| Some(b.bracket_label()).filter(|l| !l.is_empty()).unwrap_or_else(|| "[unbound]".into());
+    let (sel, pick) = (key(&crate::settings::WING_SELECT_KEY), key(&crate::settings::WING_PICK_KEY));
+    [
+        format!("Hold {sel} + click a wing to select it"),
+        format!("Hold {pick} + click or drag to start a new wing"),
+        format!("Hold {pick} + click a sub-grid to start a new wing"),
+        "Click empty space to deselect wing".into(),
+        "Click a wing, then click another wing to merge them".into(),
+        format!("Hold {pick} + click to unmark a whole wing"),
+        "Click a control surface or hinged sub-grid to assign role".into(),
+        "Click a wing to assign the selected aerofoil".into(),
+        "Workbench Pose is active (turn it off to edit wings)".into(),
+    ]
+    .map(|t| add_help_tip(iface, ctx, &t))
+}
+
 unsafe fn append(f: &Fns, toolbar: usize, shelf: usize, ctx: usize) {
     BUTTON.store(add_tool_toggle(f, toolbar, shelf, ctx, ICON, MY_ID, "Aero Wings", "Mark wings, assign control roles, and pick aerofoils directly on the vehicle."), Ordering::SeqCst);
 }
@@ -377,7 +397,7 @@ unsafe fn event(editor: usize, i: i32) {
 }
 
 unsafe fn click(_editor: usize, at: [f32; 2]) {
-    if ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed) && workbench_ui_clear() && !stormworks_core::ui_pass::pause_open() {
         *CLICK.lock().unwrap_or_else(|p| p.into_inner()) = Some(at);
     }
 }
@@ -393,6 +413,7 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
     let mut sh = SHELVES.lock().unwrap_or_else(|p| p.into_inner());
     if sh.0 != toolbar {
         sh.1 = build_shelves(f, iface, editor + OFF_UI_CTX);
+        sh.2 = build_tips(iface, editor + OFF_UI_CTX);
         sh.0 = toolbar;
         // The game's own confirm screen (as Clear vehicle's), with our text and button ids.
         let (mut title, mut body) = (gstr(f, "RESET WINGS"), gstr(f, "Clear all wing marks, control roles, and aerofoils from this vehicle?"));
@@ -425,14 +446,17 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
     }
     let tool = TOOL.load(Ordering::Relaxed);
     let cat = FOIL_CAT.load(Ordering::Relaxed);
+    // Shelves hide under the game's own dialogs and the pause menu.
+    let editing = iface_editing(iface) && !stormworks_core::ui_pass::pause_open();
     for (k, &shelf) in sh.1.iter().enumerate() {
         // Aerofoil: its category shelf, then the picked category's sections beside it. The
         // shelves draw over the dialog's background, so they go while it asks.
-        let want = on && !asking && (k == 0 || k == tool + 1 || (tool == 2 && k == 4 + cat));
+        let want = on && !asking && editing && (k == 0 || k == tool + 1 || (tool == 2 && k == 4 + cat));
         if shelf >= PTR_MIN && readable(shelf + 0x81, 1) && (*((shelf + 0x81) as *const u8) != 0) != want {
             set_shown(shelf, want, false);
         }
     }
+    let tips = sh.2;
     drop(sh);
     *POINTER.lock().unwrap_or_else(|p| p.into_inner()) = if on && !asking { pointer_over_view(editor) } else { None };
     // Workbench Pose: only with the mechanisms plugin; while on, the rest of the mode is greyed out.
@@ -449,6 +473,23 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
     }
     set_enabled(UNDO_BTN.load(Ordering::SeqCst), ctx, CAN_UNDO.load(Ordering::Relaxed) && !posed);
     set_enabled(REDO_BTN.load(Ordering::SeqCst), ctx, CAN_REDO.load(Ordering::Relaxed) && !posed);
+    let tips_on = on && !asking && editing;
+    let wing_mode = WING_MODE.load(Ordering::Relaxed).min(3);
+    let wing = tips_on && !posed && tool == 0;
+    let want = [
+        wing && wing_mode <= 1,
+        wing && wing_mode == 0,
+        wing && wing_mode == 1,
+        wing && wing_mode <= 1,
+        wing && wing_mode == 2,
+        wing && wing_mode == 3,
+        tips_on && !posed && tool == 1,
+        tips_on && !posed && tool == 2,
+        tips_on && posed,
+    ];
+    for (popup, show) in tips.into_iter().zip(want) {
+        set_help_tip_shown(iface, ctx, popup, show);
+    }
     if ACTIVE.swap(on, Ordering::Relaxed) != on {
         log_line(&format!("toolbar: Aero wings mode {}", if on { "on" } else { "off" }));
     }

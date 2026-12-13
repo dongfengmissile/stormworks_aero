@@ -4,7 +4,7 @@
 //! `install`; the toolbar init, editor event and mouse button hooks call them (both plugins hook
 //! them, chained through `crate::hook`).
 
-use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::logging::log_line;
@@ -23,6 +23,12 @@ pub const OFF_INTERFACE: usize = 0x8A8;
 pub const OFF_TOP_TOOLBAR: usize = 0x60;
 /// `c_ui_element_background` of the interface: the dark screen behind its dialogs.
 pub const OFF_IFACE_BACKGROUND: usize = 0x98;
+/// The interface's settings box (u8 `+0x58`, read by `iface_editing`).
+pub const OFF_IFACE_SETTINGS_BOX: usize = 0x80;
+/// `c_ui_help_popup_container` of the interface: the bottom-left `(i)` tip pills.
+pub const OFF_IFACE_HELP_POPUPS: usize = 0x168;
+/// The microcontroller editor tool mode (its own full-screen UI covers the 3D view).
+const MODE_MC_EDITOR: u32 = 9;
 pub const TOOLBAR_SHELF: usize = 0x130;
 pub const TOOLBAR_GROUP: usize = 0x88;
 pub const BTN_SELECTED: usize = 0x128;
@@ -97,6 +103,58 @@ pub fn fns() -> Option<&'static Fns> {
     .as_ref()
 }
 
+
+/// The help popup container's `add(container, ctx, text) -> popup` and
+/// `set_shown(container + 0x58, ctx, popup, show)`.
+pub struct HelpFns {
+    pub add: unsafe extern "system" fn(usize, usize, *mut GStr) -> usize,
+    pub set_shown: unsafe extern "system" fn(usize, usize, usize, u8),
+}
+
+/// Resolved apart from `fns` so missing tip functions only cost the tips, not the toolbar.
+pub fn help_fns() -> Option<&'static HelpFns> {
+    static F: OnceLock<Option<HelpFns>> = OnceLock::new();
+    F.get_or_init(|| unsafe {
+        let base = MODULE_BASE.load(Ordering::SeqCst);
+        let a = crate::addrs::get();
+        let (Some(add), Some(set_shown)) = (a.help_popup_add, a.help_popup_set_shown) else {
+            log_line("toolbar: help popup functions not resolved; no tips");
+            return None;
+        };
+        Some(HelpFns { add: std::mem::transmute::<usize, _>(base + add), set_shown: std::mem::transmute::<usize, _>(base + set_shown) })
+    })
+    .as_ref()
+}
+
+/// The interface's help popup container, if it looks alive.
+unsafe fn help_container(iface: usize) -> Option<usize> {
+    if iface < PTR_MIN || !readable(iface + OFF_IFACE_HELP_POPUPS, 8) {
+        return None;
+    }
+    let container = read_usize_at(iface + OFF_IFACE_HELP_POPUPS);
+    (container >= PTR_MIN && readable(container + 0x58, 8)).then_some(container)
+}
+
+/// Adds a bottom-left `(i)` tip with `text` to the interface's help popups (starts hidden).
+/// Returns the popup, 0 when it could not be made.
+pub unsafe fn add_help_tip(iface: usize, ctx: usize, text: &str) -> usize {
+    let (Some(f), Some(hf), Some(container)) = (fns(), help_fns(), help_container(iface)) else { return 0 };
+    let popup = (hf.add)(container, ctx, &mut gstr(f, text));
+    if popup < PTR_MIN {
+        return 0;
+    }
+    added(container, popup, Added::HelpPopup);
+    popup
+}
+
+/// Shows or hides a tip from `add_help_tip`.
+pub unsafe fn set_help_tip_shown(iface: usize, ctx: usize, popup: usize, show: bool) {
+    if popup < PTR_MIN {
+        return;
+    }
+    let (Some(hf), Some(container)) = (help_fns(), help_container(iface)) else { return };
+    (hf.set_shown)(container + 0x58, ctx, popup, show as u8);
+}
 
 /// A game string allocated by the game (the UI takes ownership and frees it).
 pub unsafe fn gstr(f: &Fns, s: &str) -> GStr {
@@ -246,6 +304,10 @@ pub unsafe fn build_shelf(
     *((s + 0x90 + 0x18) as *mut u8) = 1; // group: one always selected
     (f.add_child)(iface, ctx, s);
     added(iface, s, Added::Shelf);
+    // Drawn before the dialogs' dark background, so the game's dialogs cover the shelf.
+    if readable(iface + OFF_IFACE_BACKGROUND, 8) {
+        move_child_before(iface, s, read_usize_at(iface + OFF_IFACE_BACKGROUND));
+    }
     let w = ((s + 0x10) as *const f32).read_unaligned();
     ((s + 0x6C) as *mut f32).write_unaligned(-(w + x));
     ((s + 0x70) as *mut f32).write_unaligned(0.0);
@@ -362,9 +424,35 @@ pub unsafe fn idle(editor: usize) -> bool {
     readable(editor + OFF_TOOL_MODE, 4) && read_u32_at(editor + OFF_TOOL_MODE) == MODE_IDLE as u32
 }
 
+/// The workbench interface is in its editing state: no dialog background shown.
+pub unsafe fn iface_editing(iface: usize) -> bool {
+    if iface < PTR_MIN || !readable(iface + OFF_IFACE_SETTINGS_BOX, 8) || !readable(iface + OFF_IFACE_BACKGROUND, 8) {
+        return false;
+    }
+    let (settings, bg) = (read_usize_at(iface + OFF_IFACE_SETTINGS_BOX), read_usize_at(iface + OFF_IFACE_BACKGROUND));
+    let byte = |at: usize| readable(at, 1).then(|| *(at as *const u8));
+    byte(settings + 0x58).is_some_and(|b| b != 0) && byte(bg + 0x6C) == Some(0)
+}
+
+/// Whether the last editor tick saw the 3D view uncovered (no dialog, MC editor or pause menu).
+static WORKBENCH_UI_CLEAR: AtomicBool = AtomicBool::new(true);
+/// `pointer_over_view` of the last editor tick (None while the view is covered).
+static VIEW_POINTER: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+
+pub fn workbench_ui_clear() -> bool {
+    WORKBENCH_UI_CLEAR.load(Ordering::Relaxed)
+}
+
+pub fn view_pointer() -> Option<[f32; 2]> {
+    *VIEW_POINTER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The mouse over the 3D view (no UI element under it): normalised view position (x right, y down,
 /// -1..1).
 pub unsafe fn pointer_over_view(editor: usize) -> Option<[f32; 2]> {
+    if !WORKBENCH_UI_CLEAR.load(Ordering::Relaxed) || crate::ui_pass::pause_open() {
+        return None;
+    }
     let hovered = editor + OFF_UI_CTX + 0x188; // the UI element under the mouse
     if !readable(hovered, 8) || read_usize_at(hovered) != 0 || !readable(editor + OFF_MOUSE_X, 8) {
         return None;
@@ -422,6 +510,7 @@ enum Added {
     Shelf,
     Toggle,
     Separator,
+    HelpPopup,
     Other,
 }
 
@@ -450,6 +539,23 @@ unsafe fn child_slot(parent: usize, i: u32) -> Option<*mut usize> {
     }
     let (buf, cap, head, n) = (read_usize_at(parent + 0x30), read_u32_at(parent + 0x38), read_u32_at(parent + 0x3C), read_u32_at(parent + 0x40));
     (buf >= PTR_MIN && cap != 0 && n <= cap && i < n).then(|| (buf + ((head as u64 + i as u64) % cap as u64) as usize * 8) as *mut usize)
+}
+
+/// Moves `child` to just before `anchor` in `parent`'s children (drawn before it), if after it.
+unsafe fn move_child_before(parent: usize, child: usize, anchor: usize) -> bool {
+    let n = read_u32_at(parent + 0x40);
+    let find = |c: usize| (0..n).find(|&i| child_slot(parent, i).is_some_and(|s| *s == c));
+    let (Some(ci), Some(ai)) = (find(child), find(anchor)) else { return false };
+    if ci <= ai {
+        return false;
+    }
+    for j in (ai..ci).rev() {
+        let (Some(a), Some(b)) = (child_slot(parent, j), child_slot(parent, j + 1)) else { return false };
+        *b = *a;
+    }
+    let Some(a) = child_slot(parent, ai) else { return false };
+    *a = child;
+    true
 }
 
 unsafe fn last_child(parent: usize) -> Option<usize> {
@@ -492,6 +598,14 @@ unsafe fn take_out_now(editor: usize, toolbar: Option<usize>) {
                 }
             }
             Added::Shelf => set_shown(child, false, true),
+            // The container keeps its own list of popups: hidden in place, not unlinked.
+            Added::HelpPopup => {
+                if child >= PTR_MIN && readable(child, 0xEC) {
+                    *((child + 0xE8) as *mut u8) = 0;
+                    *((child + 0x1C) as *mut u8) = 0;
+                }
+                continue;
+            }
             _ => {}
         }
         if !remove_child(parent, child) {
@@ -600,7 +714,8 @@ unsafe extern "system" fn mouse_button_detour(editor: usize, a2: usize, a3: usiz
     let ui_took = !readable(editor + OFF_UI_PRESSED, 8) || read_usize_at(editor + OFF_UI_PRESSED) != 0;
     if !ui_took && button as u32 == 0 && action as u32 == 1 && readable(editor + OFF_MOUSE_X, 8) {
         let at = ((editor + OFF_MOUSE_X) as *const [f32; 2]).read_unaligned();
-        if let (true, Some(p)) = (at[0].is_finite() && at[1].is_finite(), PLUGIN.get()) {
+        let clear = WORKBENCH_UI_CLEAR.load(Ordering::Relaxed) && !crate::ui_pass::pause_open();
+        if let (true, Some(p)) = (clear && at[0].is_finite() && at[1].is_finite(), PLUGIN.get()) {
             let _ = std::panic::catch_unwind(|| (p.click)(editor, at));
         }
     }
@@ -636,6 +751,11 @@ pub unsafe fn on_tick(editor: usize) {
         }
         return;
     }
+    let clear = bar.is_some_and(|(_, iface)| iface_editing(iface))
+        && !(readable(editor + OFF_TOOL_MODE, 4) && read_u32_at(editor + OFF_TOOL_MODE) == MODE_MC_EDITOR)
+        && !crate::ui_pass::pause_open();
+    WORKBENCH_UI_CLEAR.store(clear, Ordering::Relaxed);
+    *VIEW_POINTER.lock().unwrap_or_else(|e| e.into_inner()) = if clear { pointer_over_view(editor) } else { None };
     if let Some((toolbar, _)) = bar {
         if APPENDED_TOOLBAR.load(Ordering::SeqCst) != toolbar {
             append(toolbar, editor + OFF_UI_CTX);

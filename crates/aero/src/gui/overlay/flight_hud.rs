@@ -10,6 +10,10 @@ use crate::gui::view;
 use crate::gui::widgets::*;
 use crate::logging::log_line;
 use crate::math::{xf_dir, xf_point, V3};
+use stormworks_core::canvas2d::Canvas;
+
+/// F9 is on: the force arrows draw in the in-flight pre-UI pass.
+pub(crate) static FLIGHT_DATA_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Overlay {
     /// FAR-style flight data for the vehicles the plugin flies (click-through: never takes keys).
@@ -159,18 +163,26 @@ fn flight_vehicle(ui: &Ui, n: usize, v: &crate::game::flight::VehicleDebug) {
     }
 }
 
-/// FAR-style lift (green, cyan on the fuselage) and drag (red) arrows, one per surface, totals at the CoM.
-pub(super) fn draw_force_arrows(ui: &Ui) {
-    // Camera and alpha as the game drew this frame (taken around its draw, not now).
-    let frame = crate::game::flight::frame_snap();
+/// FAR-style lift (green, cyan on the fuselage) and drag (red) arrows, one per surface, totals at the CoM,
+/// drawn under the game's HUD.
+pub(crate) fn draw_force_arrows_pre_ui(canvas: &mut Canvas, size: [f32; 2]) {
+    if !FLIGHT_DATA_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    // The HUD draws inside the frame's render, before its snapshot is taken: camera and alpha are
+    // this frame's, read live (the last snapshot as a fallback).
+    let frame = match (crate::game::flight::render_frame(), crate::game::flight::main_viewproj()) {
+        (Some((alpha, ts)), Some(vp)) => Some(crate::game::flight::FrameSnap { alpha, ts, vp }),
+        _ => crate::game::flight::frame_snap(),
+    };
     let Some(vp) = frame.map(|f| f.vp).or_else(crate::game::flight::main_viewproj) else {
         return;
     };
     let data = crate::game::flight::DEBUG.lock().map(|d| d.clone()).unwrap_or_default();
     publish_track(&data);
-    let size = ui.io().display_size;
-    let dl = ui.get_background_draw_list();
-    let arrow = |from: V3, vec: V3, col: [f32; 4], thick: f32| {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let time = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+    let arrow = |dl: &mut Canvas, from: V3, vec: V3, col: [f32; 4], thick: f32| {
         let (Some(a), Some(b)) = (view::project(&vp, from, size), view::project(&vp, from + vec, size)) else {
             return;
         };
@@ -184,11 +196,11 @@ pub(super) fn draw_force_arrows(ui: &Ui) {
         let r = [b[0] - ux * h + uy * h * 0.5, b[1] - uy * h - ux * h * 0.5];
         let base = [b[0] - ux * h * 0.8, b[1] - uy * h * 0.8];
         let outline = [0.0, 0.0, 0.0, 0.6];
-        dl.add_line(a, base, outline).thickness(thick + 3.0).build();
-        dl.add_triangle(b, l, r, outline).thickness(3.0).build();
-        dl.add_line(a, base, col).thickness(thick).build();
-        dl.add_triangle(b, l, r, col).filled(true).build();
-        dl.add_circle(a, thick * 0.9, col).filled(true).build();
+        dl.line(a, base, outline, thick + 3.0);
+        dl.triangle_stroke(b, l, r, outline, 3.0);
+        dl.line(a, base, col, thick);
+        dl.triangle_filled(b, l, r, col);
+        dl.circle_filled(a, thick * 0.9, col);
     };
     for v in &data {
         // Logarithmic length: small loads stay visible, high-g supersonic loads don't fill the screen.
@@ -219,8 +231,8 @@ pub(super) fn draw_force_arrows(ui: &Ui) {
                 com_shift = at - a.at;
                 note_render_motion(at, (at - a.at).len());
             }
-            arrow(at, scaled(lift, 4.0), if a.wing { [0.2, 1.0, 0.2, 1.0] } else { [0.2, 0.9, 1.0, 1.0] }, 4.0);
-            arrow(at, scaled(drag, 4.0), [1.0, 0.25, 0.2, 1.0], 4.0);
+            arrow(canvas, at, scaled(lift, 4.0), if a.wing { [0.2, 1.0, 0.2, 1.0] } else { [0.2, 0.9, 1.0, 1.0] }, 4.0);
+            arrow(canvas, at, scaled(drag, 4.0), [1.0, 0.25, 0.2, 1.0], 4.0);
         }
         // CG (yellow), live centre of lift (blue), centre of thrust (magenta) on the main body; the neutral
         // point (stability reference, hollow ring) too.
@@ -230,17 +242,17 @@ pub(super) fn draw_force_arrows(ui: &Ui) {
             let Some(s) = pt.and_then(|p| view::project(&vp, place(p), size)) else {
                 continue;
             };
-            dl.add_circle(s, 9.0, [0.0, 0.0, 0.0, 0.8]).filled(true).build();
-            dl.add_circle(s, 7.0, fill).filled(true).build();
-            dl.add_text([s[0] + 11.0, s[1] - 8.0], fill, label);
+            canvas.circle_filled(s, 9.0, [0.0, 0.0, 0.0, 0.8]);
+            canvas.circle_filled(s, 7.0, fill);
+            canvas.text([s[0] + 11.0, s[1] - 8.0], fill, label);
         }
         if let Some(s) = v.col.and_then(|p| view::project(&vp, place(p), size)) {
-            dl.add_circle(s, 7.0, [0.0, 0.0, 0.0, 0.8]).thickness(4.0).build();
-            dl.add_circle(s, 7.0, [0.5, 0.9, 1.0, 1.0]).thickness(2.0).build();
-            dl.add_text([s[0] + 11.0, s[1] + 2.0], [0.5, 0.9, 1.0, 1.0], "NP");
+            canvas.circle_stroke(s, 7.0, [0.0, 0.0, 0.0, 0.8], 4.0);
+            canvas.circle_stroke(s, 7.0, [0.5, 0.9, 1.0, 1.0], 2.0);
+            canvas.text([s[0] + 11.0, s[1] + 2.0], [0.5, 0.9, 1.0, 1.0], "NP");
         }
         if let Some((p, t)) = v.thrust_at {
-            arrow(place(p), scaled(t, 4.8), [1.0, 0.3, 1.0, 1.0], 6.0);
+            arrow(canvas, place(p), scaled(t, 4.8), [1.0, 0.3, 1.0, 1.0], 6.0);
         }
         for p in &v.props {
             // Point and direction on the propeller's body as the game drew it (world fallback, as above).
@@ -250,7 +262,7 @@ pub(super) fn draw_force_arrows(ui: &Ui) {
             // Each propeller's own force: red when it drags (windmilling, braking); its thrust only
             // when there are several, since one propeller's is the centre-of-thrust arrow.
             if p.thrust < 0.0 || v.props.len() > 1 {
-                arrow(hub, scaled(dir(p.force), 4.0), if p.thrust < 0.0 { [1.0, 0.25, 0.2, 1.0] } else { [1.0, 0.3, 1.0, 1.0] }, 4.0);
+                arrow(canvas, hub, scaled(dir(p.force), 4.0), if p.thrust < 0.0 { [1.0, 0.25, 0.2, 1.0] } else { [1.0, 0.3, 1.0, 1.0] }, 4.0);
             }
             // The load the drive has to meet: the air's torque and power, the 2 s peak, the stalled share.
             if let Some(sp) = view::project(&vp, hub, size) {
@@ -259,31 +271,30 @@ pub(super) fn draw_force_arrows(ui: &Ui) {
                     text += &format!("  stall {:.0}%", p.stalled * 100.0);
                 }
                 let at = [sp[0] + 12.0, sp[1] + 6.0];
-                dl.add_text([at[0] + 1.0, at[1] + 1.0], [0.0, 0.0, 0.0, 0.9], &text);
-                dl.add_text(at, [1.0, 0.85, 0.6, 1.0], &text);
+                canvas.text([at[0] + 1.0, at[1] + 1.0], [0.0, 0.0, 0.0, 0.9], &text);
+                canvas.text(at, [1.0, 0.85, 0.6, 1.0], &text);
             }
             if let Some((axis, [radius, v0, vi, circ])) = p.wash {
-                draw_propwash(&dl, ui.time(), &vp, size, crate::physics::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
+                draw_propwash(canvas, time, &vp, size, crate::physics::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
             }
         }
         let lift = v.arrows.iter().fold(V3::ZERO, |s, a| s + a.lift);
         let drag = v.arrows.iter().fold(V3::ZERO, |s, a| s + a.drag);
-        arrow(v.com + com_shift, scaled(lift, 4.8), [1.0, 1.0, 0.2, 1.0], 6.0);
-        arrow(v.com + com_shift, scaled(drag, 4.8), [1.0, 0.6, 0.1, 1.0], 6.0);
+        arrow(canvas, v.com + com_shift, scaled(lift, 4.8), [1.0, 1.0, 0.2, 1.0], 6.0);
+        arrow(canvas, v.com + com_shift, scaled(drag, 4.8), [1.0, 0.6, 0.1, 1.0], 6.0);
     }
 }
 
-/// A propeller's slipstream (`Slipstream::wash_lines`) through the main camera, on the arrows'
-/// draw list (imgui allows one borrow of the background list at a time: a second panics).
-fn draw_propwash(dl: &imgui::DrawListMut, time: f64, vp: &[f64; 16], size: [f32; 2], sl: crate::physics::model::Slipstream, circ: f64) {
+/// A propeller's slipstream (`Slipstream::wash_lines`) through the main camera.
+fn draw_propwash(dl: &mut Canvas, time: f64, vp: &[f64; 16], size: [f32; 2], sl: crate::physics::model::Slipstream, circ: f64) {
     let (mut drawn, mut total) = (0u32, 0u32);
     for (a, b, alpha, thick) in sl.wash_lines(circ, time) {
         total += 1;
         if let (Some(a), Some(b)) = (view::project(vp, a, size), view::project(vp, b, size)) {
             drawn += 1;
             // Dark under-stroke: pale lines alone vanish against the sky.
-            dl.add_line(a, b, [0.0, 0.1, 0.2, 0.8 * alpha]).thickness(thick + 2.0).build();
-            dl.add_line(a, b, [0.85, 0.97, 1.0, alpha]).thickness(thick).build();
+            dl.line(a, b, [0.0, 0.1, 0.2, 0.8 * alpha], thick + 2.0);
+            dl.line(a, b, [0.85, 0.97, 1.0, alpha], thick);
         }
     }
     // One line per ~10 s of drawing: tells "not drawn" from "drawn but hard to see".
@@ -313,8 +324,9 @@ fn note_render_motion(at: V3, off: f64) {
 /// The exact matrix the game drew this body with in the frame `f`: its interpolation between the two
 /// builds ending at `f.ts`, by `f.alpha`.
 fn smoothed_matrix(body: usize, f: Option<crate::game::flight::FrameSnap>) -> Option<[f64; 16]> {
-    // Exact: the matrix the game drew this body with (draw capture), when it was matched.
-    if let Some(m) = crate::game::drawcap::drawn(body) {
+    // Exact: the matrix the game drew this body with (draw capture), when it was matched; this
+    // frame's while its draw is still running (the HUD draws inside it), else the last frame's.
+    if let Some(m) = crate::game::drawcap::drawn_now(body).or_else(|| crate::game::drawcap::drawn(body)) {
         diag(|d| d.cases[3] += 1);
         return Some(m);
     }

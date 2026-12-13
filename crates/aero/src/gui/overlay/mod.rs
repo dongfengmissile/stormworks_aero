@@ -27,6 +27,17 @@ mod flight_hud;
 mod vehicles;
 mod workbench;
 
+/// Workbench pre-UI pass (`stormworks_core::ui_pass`): drawn under the game's workbench UI.
+pub(crate) fn draw_workbench_pre_ui(canvas: &mut stormworks_core::canvas2d::Canvas, size: [f32; 2]) {
+    flex::draw_flex_pre_ui(canvas, size);
+    workbench::draw_hover_pre_ui(canvas, size);
+}
+
+/// In-flight pre-UI pass (`stormworks_core::ui_pass`): drawn under the game's HUD.
+pub(crate) fn draw_flight_pre_ui(canvas: &mut stormworks_core::canvas2d::Canvas, size: [f32; 2]) {
+    flight_hud::draw_force_arrows_pre_ui(canvas, size);
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tool {
     Inspect,
@@ -607,6 +618,24 @@ impl ImguiRenderLoop for Overlay {
 }
 
 impl Overlay {
+    /// The F8 list shows over the 3D game view only (not the pause menu or map).
+    fn vehicles_visible(&self) -> bool {
+        self.vehicles && crate::game::flight::main_viewproj().is_some() && !stormworks_core::ui_pass::pause_open() && !stormworks_core::ui_pass::map_open()
+    }
+
+    /// The F7 window hides under the pause menu, the game's workbench dialogs and the in-game map.
+    fn open_visible(&self) -> bool {
+        self.open
+            && !stormworks_core::ui_pass::pause_open()
+            && !(editor::editor_active() && !stormworks_core::toolbar::workbench_ui_clear())
+            && !(stormworks_core::ui_pass::sim_rendering() && stormworks_core::ui_pass::map_open())
+    }
+
+    /// F7 / F8 / F9 toggle only while no pause menu or workbench dialog is up.
+    fn hotkeys_allowed(&self) -> bool {
+        !stormworks_core::ui_pass::pause_open() && !(editor::editor_active() && !stormworks_core::toolbar::workbench_ui_clear())
+    }
+
     fn frame(&mut self, ui: &Ui) {
         let _fault = crate::fault::enter(crate::fault::stage::OVERLAY_RENDER);
         crate::paint::new_frame();
@@ -614,26 +643,28 @@ impl Overlay {
         // imgui-rs builds the draw-list slice from a null pointer when a frame draws nothing,
         // which panics under debug assertions (and is UB anyway): always emit one invisible quad.
         ui.get_foreground_draw_list().add_rect([-4.0, -4.0], [-3.0, -3.0], [0.0, 0.0, 0.0, 0.01]).filled(true).build();
-        if crate::settings::ANALYSIS_KEY.pressed(ui) {
+        let hotkeys = self.hotkeys_allowed();
+        if hotkeys && crate::settings::ANALYSIS_KEY.pressed(ui) {
             self.open = !self.open;
         }
-        if crate::settings::FLIGHT_DATA_KEY.pressed(ui) {
+        if hotkeys && crate::settings::FLIGHT_DATA_KEY.pressed(ui) {
             self.flight_data = !self.flight_data;
         }
         crate::game::flight::DEBUG_WANTED.store(self.flight_data, Ordering::Relaxed);
-        if crate::settings::VEHICLES_KEY.pressed(ui) {
+        flight_hud::FLIGHT_DATA_ON.store(self.flight_data, Ordering::Relaxed);
+        if hotkeys && crate::settings::VEHICLES_KEY.pressed(ui) {
             self.vehicles = !self.vehicles;
         }
-        if self.vehicles {
+        let vehicles = self.vehicles_visible();
+        if vehicles {
             self.draw_vehicle_list(ui);
         }
-        crate::game::watch::FREE_CURSOR.store(self.vehicles, Ordering::Relaxed);
+        crate::game::watch::FREE_CURSOR.store(vehicles, Ordering::Relaxed);
         // A couple of frames more without mouse input after closing: the game's last cursor
         // position is stale and the first move would jerk the view.
-        self.mouse_hold = if self.vehicles { 2 } else { self.mouse_hold.saturating_sub(1) };
-        if self.flight_data {
+        self.mouse_hold = if vehicles { 2 } else { self.mouse_hold.saturating_sub(1) };
+        if self.flight_data && stormworks_core::ui_pass::in_flight_3d() {
             self.draw_flight_data(ui);
-            flight_hud::draw_force_arrows(ui);
         }
         editor::WANTED.store(self.open || self.world || self.flex_bench_live, Ordering::Relaxed);
         if self.open || self.world || self.flex_bench_live {
@@ -643,8 +674,8 @@ impl Overlay {
         if self.world {
             self.publish_paint();
         }
-        self.update_workbench_flex(ui);
-        if !self.open {
+        self.update_workbench_flex();
+        if !self.open_visible() {
             return;
         }
         let mut open = self.open;
@@ -696,10 +727,11 @@ impl Overlay {
         let mut f = MessageFilter::empty();
         // The F8 list owns the mouse while open (the view must not turn under the cursor);
         // keys still go to the game.
-        if self.vehicles || self.mouse_hold > 0 {
+        if self.vehicles_visible() || self.mouse_hold > 0 {
             f |= MessageFilter::InputMouse | MessageFilter::InputRaw;
         }
-        if !self.open && !self.bench {
+        let bench = self.bench && stormworks_core::toolbar::workbench_ui_clear() && !stormworks_core::ui_pass::pause_open();
+        if !self.open_visible() && !bench {
             return f;
         }
         if io.want_capture_mouse {

@@ -17,6 +17,47 @@ use crate::physics::model::{Designations, Model};
 use crate::physics::wing::{Role, AEROFOILS};
 use crate::voxel::{EMPTY, INTERIOR};
 
+/// The hover preview as the workbench pre-UI pass draws it.
+struct HoverOverlaySnap {
+    faces: Arc<Vec<Face>>,
+    /// Faces of the wing chosen by Merge wings' first click.
+    chosen: Vec<usize>,
+    /// Faces a press here would change, lit with `tint`.
+    hover: Vec<usize>,
+    tint: [f32; 4],
+    /// Text beside the cursor, and where.
+    hint: Option<(String, [f32; 2])>,
+}
+
+static HOVER_OVERLAY: Mutex<Option<HoverOverlaySnap>> = Mutex::new(None);
+
+fn set_hover_overlay(v: Option<HoverOverlaySnap>) {
+    *HOVER_OVERLAY.lock().unwrap_or_else(|p| p.into_inner()) = v;
+}
+
+/// The hover preview over the workbench vehicle, under the game's workbench UI.
+pub(super) fn draw_hover_pre_ui(canvas: &mut stormworks_core::canvas2d::Canvas, size: [f32; 2]) {
+    if !stormworks_core::toolbar::workbench_ui_clear() || stormworks_core::ui_pass::pause_open() {
+        return;
+    }
+    let snap = HOVER_OVERLAY.lock().unwrap_or_else(|p| p.into_inner());
+    let (Some(snap), Some(clip)) = (snap.as_ref(), *editor::WORLD_CLIP.lock().unwrap_or_else(|p| p.into_inner())) else {
+        return;
+    };
+    let pr = view::Projection::from_clip(clip, size[0] as usize, size[1] as usize);
+    for (i, tint) in snap.chosen.iter().map(|&i| (i, [1.0, 1.0, 1.0, 0.45])).chain(snap.hover.iter().map(|&i| (i, snap.tint))) {
+        let Some(face) = snap.faces.get(i) else { continue };
+        let pts: Vec<[f32; 2]> = face.poly.iter().map(|p| pr.project(*p)).filter(|q| q.2 > 0.05).map(|q| [q.0 as f32, q.1 as f32]).collect();
+        if pts.len() == face.poly.len() && pts.len() >= 3 {
+            canvas.convex_poly_filled(&pts, tint);
+        }
+    }
+    if let Some((text, at)) = &snap.hint {
+        canvas.text([at[0] + 1.0, at[1] + 1.0], [0.0, 0.0, 0.0, 0.9], text);
+        canvas.text(*at, [1.0, 1.0, 1.0, 0.95], text);
+    }
+}
+
 impl Overlay {
     /// The game's "Aero wings" toolbar mode: paint on, a small tool window, clicks on the vehicle
     /// applied with the current tool.
@@ -36,6 +77,7 @@ impl Overlay {
             }
         }
         if !on {
+            set_hover_overlay(None);
             crate::gui::toolbar::RESET_REQ.store(false, Ordering::Relaxed);
             crate::gui::toolbar::DETECT_REQ.store(false, Ordering::Relaxed);
             self.stroke = None;
@@ -61,10 +103,12 @@ impl Overlay {
             self.reset_designations();
         }
         if crate::gui::toolbar::RESET_ASKING.load(Ordering::Relaxed) {
+            set_hover_overlay(None);
             let _ = crate::gui::toolbar::take_click(); // clicks belong to the game's confirm screen
             return;
         }
         let Some(m) = self.model.clone() else {
+            set_hover_overlay(None);
             let _ = crate::gui::toolbar::take_click();
             return;
         };
@@ -76,6 +120,7 @@ impl Overlay {
             crate::gui::toolbar::DETECT_REQ.store(false, Ordering::Relaxed);
             (self.stroke, self.merge_from, self.hover_key) = (None, None, None);
             self.hover_faces.clear();
+            set_hover_overlay(None);
             return;
         }
         if self.tool != Tool::Wing || crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed) != 2 {
@@ -306,13 +351,13 @@ impl Overlay {
 
         // Markers: CoM (yellow), aerodynamic centre (cyan), and optional wing-flex connection overlay.
         let pr = self.cam.projection(VIEW_W, VIEW_H);
-        let dl = ui.get_window_draw_list();
+        let mut dl = ui.get_window_draw_list();
         let proj_f7 = |p: V3| -> Option<[f32; 2]> {
             let (x, y, z) = pr.project(p);
             (z > 0.0).then_some([origin[0] + x as f32 / VIEW_W as f32 * size[0], origin[1] + y as f32 / VIEW_H as f32 * size[1]])
         };
         if self.flex_show_conn {
-            draw_flex_overlay(&dl, &proj_f7, m, &flex_states, &lbs, true);
+            draw_flex_overlay(&mut dl, &proj_f7, m, &flex_states, &lbs, true);
         }
         let marker = |p: V3, col: [f32; 4], label: &str| {
             if let Some(s) = proj_f7(p) {
@@ -616,6 +661,11 @@ impl Overlay {
     /// Hover preview: the faces a press here would change, lit up over the vehicle.
     fn hover_preview(&mut self, ui: &Ui, m: &Arc<Model>) {
         let _slow = SlowLog("hover preview", std::time::Instant::now());
+        // Nothing shows under the game's dialogs and pause menu.
+        if !stormworks_core::toolbar::workbench_ui_clear() || stormworks_core::ui_pass::pause_open() {
+            set_hover_overlay(None);
+            return;
+        }
         let io = ui.io();
         let mode = crate::gui::toolbar::WING_MODE.load(Ordering::Relaxed);
         let ctrl = crate::settings::WING_PICK_KEY.down(ui) && self.tool == Tool::Wing && mode != 2;
@@ -633,9 +683,6 @@ impl Overlay {
                 .take(6000)
                 .collect();
         }
-        let Some(clip) = *editor::WORLD_CLIP.lock().unwrap_or_else(|p| p.into_inner()) else { return };
-        let pr = view::Projection::from_clip(clip, io.display_size[0] as usize, io.display_size[1] as usize);
-        let dl = ui.get_background_draw_list();
         // Marking shows in the colour of the wing the blocks will join, unmarking dark.
         let press = match self.stroke {
             Some((true, _)) => Some(Press::Mark(self.target)),
@@ -660,11 +707,7 @@ impl Overlay {
             Some(Press::Mark(_)) if new_wing => Some("New wing"),
             _ => None,
         };
-        if let Some(text) = hint {
-            let at = [io.mouse_pos[0] + 18.0, io.mouse_pos[1] + 14.0];
-            dl.add_text([at[0] + 1.0, at[1] + 1.0], [0.0, 0.0, 0.0, 0.9], text);
-            dl.add_text(at, [1.0, 1.0, 1.0, 0.95], text);
-        }
+        let hint = hint.map(|text| (text.to_string(), [io.mouse_pos[0] + 18.0, io.mouse_pos[1] + 14.0]));
         // Merge wings: the wing chosen by the first click stays lit until the second.
         let seen = self.pick.as_ref().map(|p| &p.visible);
         let faces = &self.faces;
@@ -672,12 +715,7 @@ impl Overlay {
             Some((set, _)) => (0..faces.len()).filter(|&i| seen.is_some_and(|v| v[i]) && set.contains(&m.comps[faces[i].comp as usize].pos)).take(6000).collect(),
             None => Vec::new(),
         };
-        for (i, tint) in chosen.into_iter().map(|i| (i, [1.0, 1.0, 1.0, 0.45])).chain(self.hover_faces.iter().map(|&i| (i, tint))) {
-            let pts: Vec<[f32; 2]> = self.faces[i].poly.iter().map(|p| pr.project(*p)).filter(|q| q.2 > 0.05).map(|q| [q.0 as f32, q.1 as f32]).collect();
-            if pts.len() == self.faces[i].poly.len() && pts.len() >= 3 {
-                dl.add_polyline(pts, tint).filled(true).build();
-            }
-        }
+        set_hover_overlay(Some(HoverOverlaySnap { faces: self.faces.clone(), chosen, hover: self.hover_faces.clone(), tint, hint }));
     }
 
     /// Reset (confirmed on the game's dialog): every wing block, separate wing, role and aerofoil goes.

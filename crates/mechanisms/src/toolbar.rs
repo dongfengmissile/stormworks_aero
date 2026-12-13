@@ -21,8 +21,9 @@ static MECH_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static LABELS_BTN: AtomicUsize = AtomicUsize::new(0);
 static SEQ_BTN: AtomicUsize = AtomicUsize::new(0);
 static FIXED_BTN: AtomicUsize = AtomicUsize::new(0);
-/// The side shelf and the toolbar it was built for (game thread).
-static SHELF: Mutex<(usize, usize)> = Mutex::new((0, 0));
+/// The toolbar, the side shelf built for it and the help tips (inspect, fix one, fix several;
+/// game thread).
+static SHELF: Mutex<(usize, usize, [usize; 3])> = Mutex::new((0, 0, [0; 3]));
 static MECH_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn mech_active() -> bool {
@@ -50,7 +51,7 @@ unsafe fn event(editor: usize, i: i32) {
 }
 
 unsafe fn click(_editor: usize, at: [f32; 2]) {
-    if mech_active() && crate::mechmode::FIXING.load(Ordering::Relaxed) {
+    if mech_active() && workbench_ui_clear() && !stormworks_core::ui_pass::pause_open() && crate::mechmode::FIXING.load(Ordering::Relaxed) {
         crate::mechmode::fix_click(at);
     }
 }
@@ -79,13 +80,26 @@ unsafe fn tick(f: &Fns, editor: usize, bar: Option<(usize, usize)>) {
         LABELS_BTN.store(btns.get(1).copied().unwrap_or(0), Ordering::SeqCst);
         FIXED_BTN.store(btns.get(2).copied().unwrap_or(0), Ordering::SeqCst);
         SEQ_BTN.store(btns.get(3).copied().unwrap_or(0), Ordering::SeqCst);
-        *sh = (toolbar, shelf);
+        let mod_key = Some(crate::plugin::MECH_KEY.bracket_label()).filter(|l| !l.is_empty()).unwrap_or_else(|| "[unbound]".into());
+        let tips = [
+            "Hover a joint or moving part to inspect its status".to_string(),
+            "Click a sub-grid to make it the only fixed one".into(),
+            format!("Hold {mod_key} + click to add or remove a fixed sub-grid"),
+        ]
+        .map(|t| add_help_tip(iface, ctx, &t));
+        *sh = (toolbar, shelf, tips);
         log_line(&format!("toolbar: Mechanisms shelf built {shelf:#x}"));
     }
-    let shelf = sh.1;
+    let (shelf, tips) = (sh.1, sh.2);
     drop(sh);
-    if shelf >= PTR_MIN && readable(shelf + 0x81, 1) && (*((shelf + 0x81) as *const u8) != 0) != on {
-        set_shown(shelf, on, false);
+    // Hidden under the game's dialogs and the pause menu.
+    let want = on && iface_editing(iface) && !stormworks_core::ui_pass::pause_open();
+    let fixing = crate::mechmode::FIXING.load(Ordering::Relaxed);
+    for (popup, show) in tips.into_iter().zip([want && !fixing, want && fixing, want && fixing]) {
+        set_help_tip_shown(iface, ctx, popup, show);
+    }
+    if shelf >= PTR_MIN && readable(shelf + 0x81, 1) && (*((shelf + 0x81) as *const u8) != 0) != want {
+        set_shown(shelf, want, false);
     }
     set_lit(LABELS_BTN.load(Ordering::SeqCst), crate::mechmode::LABELS_SHOWN.load(Ordering::Relaxed));
     set_lit(SEQ_BTN.load(Ordering::SeqCst), crate::mechmode::SEQ_OPEN.load(Ordering::Relaxed));

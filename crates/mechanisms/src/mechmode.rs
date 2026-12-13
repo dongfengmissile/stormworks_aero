@@ -1,7 +1,8 @@
 //! Mechanisms mode (workbench toolbar, beside Aero wings): the vehicle's joints checked like a CAD
 //! assembly (`mech`). Locked joints and, after Check, the parts each sub-grid stops against are
-//! painted on the vehicle, and each joint gets a label (`draw_labels`). The pose shows eased in
-//! (`pose::PoseAnim`). Game thread, a worker for the analysis, the overlay for the labels.
+//! painted on the vehicle, and each joint gets a label (`draw_pre_ui`). The pose shows eased in
+//! (`pose::PoseAnim`). Game thread, a worker for the analysis, the render thread for the labels
+//! (under the game's UI) and the overlay for the Sequences window.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -25,8 +26,10 @@ pub(crate) static FIXING: AtomicBool = AtomicBool::new(false);
 pub(crate) static SHIFT: AtomicBool = AtomicBool::new(false);
 /// A sequence frame is shown instead of the workbench pose.
 static SEQ_POSED: AtomicBool = AtomicBool::new(false);
-/// The game's label icons (`toolbar::LABEL_ICONS`) as overlay textures, by name.
-pub(crate) static ICONS: Mutex<Vec<(&'static str, imgui::TextureId)>> = Mutex::new(Vec::new());
+/// The overlay wants the mouse (over the Sequences window): no hover on the vehicle then.
+pub(crate) static IMGUI_WANTS_MOUSE: AtomicBool = AtomicBool::new(false);
+/// The lane the mouse is over in the Sequences window: its name and joint, ringed on the vehicle.
+static SEQ_HIGHLIGHT: Mutex<Option<(String, crate::math::V3)>> = Mutex::new(None);
 
 const RED: [u8; 3] = [230, 32, 32];
 const ORANGE: [u8; 3] = [245, 150, 20];
@@ -333,14 +336,38 @@ pub(crate) fn fix_click(at: [f32; 2]) {
     }
 }
 
-/// With the Fixed tool on: what a click on the sub-grid under the mouse would do (overlay frame).
-pub(crate) fn draw_fix_hint(ui: &imgui::Ui) {
+/// Text colour of the cards.
+const CARD_TEXT: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
+
+/// The mouse in view coordinates (−1..1, y down) and in pixels of a `size` viewport.
+fn mouse_at(at: [f32; 2], size: [f32; 2]) -> ([f64; 2], [f32; 2]) {
+    ([at[0] as f64, at[1] as f64], [(at[0] + 1.0) * 0.5 * size[0], (at[1] + 1.0) * 0.5 * size[1]])
+}
+
+/// The mode's drawing under the game's UI (render thread, `ui_pass`): the joint labels, the Fixed
+/// tool's hint and the ring on the Sequences lane under the mouse.
+pub(crate) fn draw_pre_ui(canvas: &mut stormworks_core::canvas2d::Canvas, size: [f32; 2]) {
+    if !crate::toolbar::mech_active() {
+        return;
+    }
+    let clear = stormworks_core::toolbar::workbench_ui_clear() && !stormworks_core::ui_pass::pause_open();
+    // The mouse on the vehicle: not on the overlay, a game panel or a dialog.
+    let hover_ptr = if !IMGUI_WANTS_MOUSE.load(Ordering::Relaxed) && clear { stormworks_core::toolbar::view_pointer() } else { None };
+    draw_labels_pre_ui(canvas, size, hover_ptr);
+    draw_fix_hint_pre_ui(canvas, size, hover_ptr);
+    if clear {
+        draw_highlight_pre_ui(canvas, size);
+    }
+}
+
+/// With the Fixed tool on: what a click on the sub-grid under the mouse would do.
+fn draw_fix_hint_pre_ui(canvas: &mut stormworks_core::canvas2d::Canvas, size: [f32; 2], hover_ptr: Option<[f32; 2]>) {
     if !FIXING.load(Ordering::Relaxed) {
         return;
     }
+    let Some(at) = hover_ptr else { return };
     let Some(b) = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
-    let (size, mouse) = (ui.io().display_size, ui.io().mouse_pos);
-    let ndc = [(mouse[0] / size[0] * 2.0 - 1.0) as f64, (mouse[1] / size[1] * 2.0 - 1.0) as f64];
+    let (ndc, mouse) = mouse_at(at, size);
     let Some((body, _)) = fix_target(&b, ndc) else { return };
     let text = if group(&b.report, body).len() < 2 {
         "No joints (stationary)"
@@ -350,31 +377,27 @@ pub(crate) fn draw_fix_hint(ui: &imgui::Ui) {
         "Click to fix only this sub-grid\nShift+Click to add to fixed sub-grids"
     };
     let (pad, at) = (5.0, [mouse[0] + 18.0, mouse[1] + 18.0]);
-    let t = ui.calc_text_size(text);
-    let dl = ui.get_foreground_draw_list();
-    dl.add_rect(at, [at[0] + t[0] + 2.0 * pad, at[1] + t[1] + 2.0 * pad], [0.08, 0.08, 0.09, 0.9]).filled(true).rounding(4.0).build();
-    dl.add_text([at[0] + pad, at[1] + pad], [0.95, 0.95, 0.95, 1.0], text);
+    let t = canvas.measure_text(text);
+    canvas.rounded_rect_filled(at, [at[0] + t[0] + 2.0 * pad, at[1] + t[1] + 2.0 * pad], 4.0, [0.08, 0.08, 0.09, 0.9]);
+    canvas.text([at[0] + pad, at[1] + pad], CARD_TEXT, text);
 }
 
 /// Each label: an icon at the joint (or the part rubbed on); with the mouse on the icon, or on a part
 /// the label is about, the text beside it.
-/// Drawn on top of the vehicle, so joints inside the fuselage show too. Overlay frame.
-pub(crate) fn draw_labels(ui: &imgui::Ui) {
+/// Drawn on top of the vehicle, so joints inside the fuselage show too.
+fn draw_labels_pre_ui(canvas: &mut stormworks_core::canvas2d::Canvas, size: [f32; 2], hover_ptr: Option<[f32; 2]>) {
     // Labels sit where the analysis put the joints, not where a sequence moved them.
     if !LABELS_SHOWN.load(Ordering::Relaxed) || SEQ_POSED.load(Ordering::Relaxed) {
         return;
     }
-    let icons = ICONS.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let icon = |n: &str| icons.iter().find(|i| i.0 == n).map(|i| i.1);
+    let icons = crate::toolbar::LABEL_ICONS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let icon = |n: &str| icons.iter().find(|i| i.0 == n).map(|i| (i.1, i.2));
     let Some(b) = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
     let Some(clip) = *crate::editor::WORLD_CLIP.lock().unwrap_or_else(|p| p.into_inner()) else { return };
-    let size = ui.io().display_size;
-    let mouse = ui.io().mouse_pos;
-    let ndc = [(mouse[0] / size[0] * 2.0 - 1.0) as f64, (mouse[1] / size[1] * 2.0 - 1.0) as f64];
-    let pick = crate::mech::pick(&b.report.hulls, &b.report.poses, &clip, ndc);
+    let hover = hover_ptr.map(|at| mouse_at(at, size));
+    let pick = hover.and_then(|(ndc, _)| crate::mech::pick(&b.report.hulls, &b.report.poses, &clip, ndc));
     let under = pick.and_then(|c| b.report.joint_at(&b.comps, c as usize));
-    let dl = ui.get_background_draw_list();
-    let (pad, line) = (5.0, ui.text_line_height());
+    let (pad, line) = (5.0, canvas.line_height());
     // The label whose icon the mouse is on, else the last one about the part under it.
     let mut open: Option<(&Label, [f32; 2], bool)> = None;
     for l in &b.labels {
@@ -384,13 +407,14 @@ pub(crate) fn draw_labels(ui: &imgui::Ui) {
         }
         let col = colour(l.status);
         // The game's warning or tick icon on a disc of the status colour, like its round buttons.
-        dl.add_circle([x, y], 11.0, col).filled(true).build();
+        canvas.circle_filled([x, y], 11.0, col);
         let (name, mark) = if l.status == Status::Free { ("action_tick", "v") } else { ("warning", "!") };
         match icon(name) {
-            Some(tex) => dl.add_image(tex, [x - 8.0, y - 8.0], [x + 8.0, y + 8.0]).build(),
-            None => dl.add_text([x - 3.0, y - line * 0.5], [1.0; 4], mark),
+            // The atlas is stored bottom row first: the icon's top is at v = t.
+            Some((tex, [u0, u1, v_b, v_t])) => canvas.image(tex, [u0, v_t], [u1, v_b], [x - 8.0, y - 8.0], [x + 8.0, y + 8.0], [1.0; 4]),
+            None => canvas.text([x - canvas.measure_text(mark)[0] * 0.5, y - line * 0.5], [1.0; 4], mark),
         }
-        let on_icon = (mouse[0] - x).hypot(mouse[1] - y) <= 11.0;
+        let on_icon = hover.is_some_and(|(_, m)| (m[0] - x).hypot(m[1] - y) <= 11.0);
         let on_part = (l.joint.is_some() && l.joint == under) || pick.is_some_and(|c| l.parts.contains(&c));
         if on_icon || (on_part && !open.is_some_and(|o| o.2)) {
             open = Some((l, [x + 14.0, y - line * 0.5 - pad], on_icon));
@@ -398,14 +422,26 @@ pub(crate) fn draw_labels(ui: &imgui::Ui) {
     }
     // The open one last, so it sits on top.
     if let Some((l, at, _)) = open {
-        let w = ui.calc_text_size(&l.title)[0].max(ui.calc_text_size(&l.text)[0]);
+        let w = canvas.measure_text(&l.title)[0].max(canvas.measure_text(&l.text)[0]);
         let n = 1 + l.text.lines().count();
         let end = [at[0] + w + 2.0 * pad, at[1] + n as f32 * line + 2.0 * pad];
         let col = colour(l.status);
-        dl.add_rect(at, end, [0.08, 0.08, 0.09, 0.95]).filled(true).rounding(4.0).build();
-        dl.add_rect(at, end, col).rounding(4.0).build();
-        dl.add_text([at[0] + pad, at[1] + pad], col, &l.title);
-        dl.add_text([at[0] + pad, at[1] + pad + line], [0.95, 0.95, 0.95, 1.0], &l.text);
+        canvas.rounded_rect_filled(at, end, 4.0, [0.08, 0.08, 0.09, 0.95]);
+        canvas.rounded_rect_stroke(at, end, 4.0, col, 1.0);
+        canvas.text([at[0] + pad, at[1] + pad], col, &l.title);
+        canvas.text([at[0] + pad, at[1] + pad + line], CARD_TEXT, &l.text);
+    }
+}
+
+/// Rings the joint of the Sequences lane the mouse is over, on the vehicle.
+fn draw_highlight_pre_ui(canvas: &mut stormworks_core::canvas2d::Canvas, size: [f32; 2]) {
+    let Some((name, at)) = SEQ_HIGHLIGHT.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
+    let Some(clip) = *crate::editor::WORLD_CLIP.lock().unwrap_or_else(|p| p.into_inner()) else { return };
+    let (x, y, depth) = crate::ui::project(&clip, size[0], size[1], at);
+    if depth > 0.0 {
+        let col = [1.0, 0.85, 0.2, 1.0];
+        canvas.circle_stroke([x, y], 16.0, col, 3.0);
+        canvas.text([x + 20.0, y - canvas.line_height() * 0.5], col, &name);
     }
 }
 
@@ -438,6 +474,7 @@ static SEQ: LazyLock<Mutex<Seq>> = LazyLock::new(Mutex::default);
 
 /// The Sequences window (overlay frame, Mechanisms mode).
 pub(crate) fn draw_sequence(ui: &imgui::Ui) {
+    *SEQ_HIGHLIGHT.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let Some(b) = SHOWN.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
     let mut s = SEQ.lock().unwrap_or_else(|p| p.into_inner());
     let mut open = SEQ_OPEN.load(Ordering::Relaxed);
@@ -451,7 +488,8 @@ pub(crate) fn draw_sequence(ui: &imgui::Ui) {
     s.last = Some(now);
     s.ui.step(dt);
     let mut acts = Vec::new();
-    if open {
+    // Hidden under the game's dialogs and the pause menu, staying open behind them.
+    if open && stormworks_core::toolbar::workbench_ui_clear() && !stormworks_core::ui_pass::pause_open() {
         let size = ui.io().display_size;
         let w = crate::seqwin::WINDOW_W;
         ui.window("Sequences##mech")
@@ -460,8 +498,8 @@ pub(crate) fn draw_sequence(ui: &imgui::Ui) {
             .flags(imgui::WindowFlags::ALWAYS_AUTO_RESIZE)
             .opened(&mut open)
             .build(|| acts = crate::seqwin::contents(ui, &b.lanes, &mut s.ui));
+        SEQ_OPEN.store(open, Ordering::Relaxed);
     }
-    SEQ_OPEN.store(open, Ordering::Relaxed);
     acts.dedup();
     for a in acts {
         match a {
@@ -475,7 +513,11 @@ pub(crate) fn draw_sequence(ui: &imgui::Ui) {
                 }
                 s.restart();
             }
-            crate::seqwin::Act::Show(i) => highlight(ui, &b.lanes[i].name, b.lane_at[i]),
+            crate::seqwin::Act::Show(i) => {
+                if let Some(at) = b.lane_at[i] {
+                    *SEQ_HIGHLIGHT.lock().unwrap_or_else(|p| p.into_inner()) = Some((b.lanes[i].name.clone(), at));
+                }
+            }
             crate::seqwin::Act::Error => crate::sound::error(),
         }
     }
@@ -556,18 +598,6 @@ fn follow(b: &Built, s: &mut Seq) -> Vec<f64> {
 /// The joint setting (`pose::body_poses`) for a value in the Workbench Angle's units.
 fn setting(j: &crate::joints::JointLink, slide: bool, v: f64) -> f64 {
     (j.sign * if slide { v } else { v.to_radians() }).clamp(j.travel.0, j.travel.1)
-}
-
-/// Rings the joint of a lane the mouse is over, on the vehicle.
-fn highlight(ui: &imgui::Ui, name: &str, at: Option<crate::math::V3>) {
-    let (Some(at), Some(clip)) = (at, *crate::editor::WORLD_CLIP.lock().unwrap_or_else(|p| p.into_inner())) else { return };
-    let size = ui.io().display_size;
-    let (x, y, depth) = crate::ui::project(&clip, size[0], size[1], at);
-    if depth > 0.0 {
-        let dl = ui.get_foreground_draw_list();
-        dl.add_circle([x, y], 16.0, [1.0, 0.85, 0.2, 1.0]).thickness(3.0).build();
-        dl.add_text([x + 20.0, y - 8.0], [1.0, 0.85, 0.2, 1.0], name);
-    }
 }
 
 fn colour(s: Status) -> [f32; 4] {

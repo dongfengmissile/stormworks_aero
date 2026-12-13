@@ -38,5 +38,9 @@ pub(crate) unsafe fn install_hooks() -> Result<(), String> {
     if let Err(e) = install_rva("joint config panel", base, a.joint_panel, crate::toolbar::joint_panel_detour as *mut c_void, &crate::toolbar::ORIGINAL_JOINT_PANEL) {
         log_line(&format!("{e}: no Workbench Angle row"));
     }
+    // Labels, hints and highlights drawn under the game's own UI.
+    if let Err(e) = stormworks_core::ui_pass::install(Some(crate::mechmode::draw_pre_ui), None) {
+        log_line(&format!("ui_pass: {e}"));
+    }
     Ok(())
 }

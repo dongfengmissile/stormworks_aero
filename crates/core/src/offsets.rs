@@ -38,9 +38,10 @@ pub const OFF_DEF_PROP_FLAGS: usize = 0x2B8;
 pub const OFF_PROP_CYCLIC: usize = 0x258; // f32 ×2 cyclic x / y input
 pub const OFF_PROP_COLLECTIVE: usize = 0x260; // f32 live pitch input
 pub const OFF_MC_WIDTH: usize = 0x188; // i32 microcontroller width, then i32 length
-pub const OFF_WHEEL_SIZE: usize = 0x42c; // f32 advanced wheel wheel_size setting
-pub const OFF_WHEEL_DOUBLE: usize = 0x434; // u8 advanced wheel double_wheel setting
-pub const OFF_JOINT_POWER: usize = 0x378; // f32 type-7 driven joint max power setting (`max_force_scalar`)
+// Fallbacks only: the next three are resolved at runtime from their serializers (`addrs`).
+pub const OFF_WHEEL_SIZE: usize = 0x43c; // f32 advanced wheel wheel_size setting
+pub const OFF_WHEEL_DOUBLE: usize = 0x444; // u8 advanced wheel double_wheel setting
+pub const OFF_JOINT_POWER: usize = 0x388; // f32 type-7 driven joint max power setting (`max_force_scalar`)
 pub const OFF_PROP_BLADES: usize = 0x264; // u32 blade_count
 pub const OFF_PROP_PITCH: usize = 0x268; // i32 blade_pitch setting
 pub const OFF_PROP_FOLDED: usize = 0x270; // u8
@@ -179,6 +180,30 @@ pub const OFF_VIEW_MOON_COLOR: usize = 0x74C;
 pub const OFF_VIEW_MOON_INTENSITY: usize = 0x758;
 pub const OFF_VIEW_AMBIENT_LOW: usize = 0x7B4;
 pub const OFF_VIEW_AMBIENT_HIGH: usize = 0x7B8;
+
+// 2D UI roots drawn by `ui_root_draw(ui_root, gl_ctx)` and the flags of what covers the view.
+/// Workbench UI root (its UI context is `+0x50`, editor+0x448).
+pub const OFF_EDITOR_UI_ROOT: usize = 0x3F8;
+/// In-game HUD and dialogs UI root.
+pub const OFF_SIM_UI_HUD: usize = 0x1B30;
+/// Full-screen map UI root.
+pub const OFF_SIM_UI_MAP: usize = 0x3678;
+/// u8: 1 = 3D view, 0 = the full-screen map is open.
+pub const OFF_SIM_VIEW_3D: usize = 0x3020;
+/// In-game dialogs, all 0 while none is open: u8 at `*ptr1+36`, `*ptr2+36`, `b1`, `b2`,
+/// `*ptr3+129`, `*ptr4+28`.
+pub const OFF_SIM_MODAL_PTR1: usize = 0x3C58;
+pub const OFF_SIM_MODAL_PTR2: usize = 0x3C78;
+pub const OFF_SIM_MODAL_B1: usize = 0x3C50;
+pub const OFF_SIM_MODAL_B2: usize = 0x3C40;
+pub const OFF_SIM_MODAL_PTR3: usize = 0x3C48;
+pub const OFF_SIM_MODAL_PTR4: usize = 0x3C00;
+/// The application's pause / settings UI root: pause interface (u32 `+0x58` != 0 while open),
+/// secondary modal (u8 `+0x80` != 0 while open), and the editor and simulation states it serves.
+pub const OFF_APP_UI_PAUSE_IFACE: usize = 0x4B0;
+pub const OFF_APP_UI_MODAL2: usize = 0x4C0;
+pub const OFF_APP_UI_EDITOR: usize = 0x4E0;
+pub const OFF_APP_UI_SIM: usize = 0x4F8;
 
 pub const OFF_SETTINGS_AIR_DENSITY: usize = 0xC4; // f32 sea-level air density (1.225)
 

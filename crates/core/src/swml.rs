@@ -58,6 +58,20 @@ impl Bind {
         Key::VARIANTS.get(((code & 0xffff) as usize).checked_sub(1)?).copied()
     }
 
+    /// The binding as UI text: `[shift]`, `[ctrl+z]`; empty when unbound.
+    pub fn bracket_label(&self) -> String {
+        let code = self.code();
+        if code == 0 {
+            return String::new();
+        }
+        let mut parts: Vec<String> = [(CTRL, "ctrl"), (SHIFT, "shift"), (ALT, "alt")].iter().filter(|(bit, _)| code & bit != 0).map(|(_, n)| n.to_string()).collect();
+        parts.extend(Self::key(code).map(|k| format!("{k:?}").to_lowercase()));
+        if parts.is_empty() {
+            parts.push(self.default.to_lowercase());
+        }
+        format!("[{}]", parts.join("+"))
+    }
+
     /// Pressed this frame with exactly its modifiers (repeats while held, as `is_key_pressed`).
     pub fn pressed(&self, ui: &Ui) -> bool {
         let code = self.code();
@@ -164,6 +178,9 @@ mod tests {
         assert_eq!(Bind::key(b.code()), Some(Key::F7));
         assert!(b.set("Shift+Delete") && Bind::key(b.code()) == Some(Key::Delete));
         assert!(!b.set("Bogus") && Bind::key(b.code()) == Some(Key::Delete));
+        assert_eq!(b.bracket_label(), "[shift+delete]");
+        assert!(b.set("Ctrl") && b.bracket_label() == "[ctrl]");
+        assert!(b.set("None") && b.bracket_label().is_empty());
     }
 
     #[test]

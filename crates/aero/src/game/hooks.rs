@@ -93,10 +93,12 @@ unsafe extern "system" fn sim_render_detour(g: usize, a2: usize, a3: usize, a4: 
     crate::game::flight::note_sim_state(g);
     crate::game::drawcap::begin(g);
     crate::paint::main_view(true);
+    stormworks_core::ui_pass::note_sim_begin(g);
     let r = match ORIGINAL_SIM_RENDER.get() {
         Some(original) => original(g, a2, a3, a4, a5, a6),
         None => 0,
     };
+    stormworks_core::ui_pass::note_sim_end();
     crate::paint::main_view(false);
     crate::game::drawcap::end();
     crate::game::flight::note_sim_frame();
@@ -674,6 +676,9 @@ pub(crate) unsafe fn install_hooks() -> Result<(), String> {
         log_line("Aero wings toolbar button disabled by request (aero_disable_toolbar)");
     } else {
         crate::gui::toolbar::install();
+    }
+    if let Err(e) = stormworks_core::ui_pass::install(Some(crate::gui::overlay::draw_workbench_pre_ui), Some(crate::gui::overlay::draw_flight_pre_ui)) {
+        log_line(&format!("ui_pass: {e}"));
     }
     Ok(())
 }
