@@ -38,10 +38,11 @@ pub const OFF_DEF_PROP_FLAGS: usize = 0x2B8;
 pub const OFF_PROP_CYCLIC: usize = 0x258; // f32 ×2 cyclic x / y input
 pub const OFF_PROP_COLLECTIVE: usize = 0x260; // f32 live pitch input
 pub const OFF_MC_WIDTH: usize = 0x188; // i32 microcontroller width, then i32 length
-// Fallbacks only: the next three are resolved at runtime from their serializers (`addrs`).
+// Fallbacks only: the next four are resolved at runtime from their serializers and code (`addrs`).
 pub const OFF_WHEEL_SIZE: usize = 0x43c; // f32 advanced wheel wheel_size setting
 pub const OFF_WHEEL_DOUBLE: usize = 0x444; // u8 advanced wheel double_wheel setting
 pub const OFF_JOINT_POWER: usize = 0x388; // f32 type-7 driven joint max power setting (`max_force_scalar`)
+pub const OFF_JOINT_INVERT: usize = 0x380; // u8 type-7 joint input invert (from the part's mirroring)
 pub const OFF_PROP_BLADES: usize = 0x264; // u32 blade_count
 pub const OFF_PROP_PITCH: usize = 0x268; // i32 blade_pitch setting
 pub const OFF_PROP_FOLDED: usize = 0x270; // u8

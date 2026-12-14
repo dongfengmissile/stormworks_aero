@@ -161,6 +161,7 @@ impl WingFlexSpec {
     /// Spar stiffness follows Raymer/Niu cantilever stress-limited sizing:
     /// `δ_1g / L = 0.5 / n_lim * (σ_allow / E) * (L / t_eff)`, so diverse aircraft (micro-planes,
     /// heavy supersonic fighters, and long-span airliners/gliders) all flex realistically.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_panel(
         panel: &Panel,
         grid: &Grid,
@@ -169,6 +170,7 @@ impl WingFlexSpec {
         s_ref: f64,
         chained_span: f64,
         root_frac: f64,
+        carried_area: f64,
     ) -> Self {
         // Only flex fixed lifting surfaces (wings, tails, fins: Role::None) with span >= 1.0 m (4 voxels).
         let eligible = panel.role == Role::None && panel.b >= 1.0 && !panel.cells.is_empty();
@@ -247,9 +249,11 @@ impl WingFlexSpec {
         let i_per_span = m_per_span * semi_chord * semi_chord * (0.35 + x_alpha * x_alpha);
         let s_per_span = m_per_span * x_alpha * semi_chord;
 
-        // Use the full chained wing's geometric AR when chained into outboard wingtips (e.g. an inner
-        // wing panel whose `panel.ar` was cut short because an aileron took the tip_next chain).
-        let eff_ar = ((2.0 * eff_span / mac).max(panel.ar)).clamp(1.5, 25.0);
+        // Structural AR from the full chained span over the mean chord of everything the spar carries
+        // (followers included), so chordwise splits and control surfaces cannot inflate it.
+        let total_area = carried_area.max(panel.area).max(0.05);
+        let eff_mac = (total_area / eff_span.max(0.25)).max(mac);
+        let eff_ar = (2.0 * eff_span / eff_mac).clamp(1.5, 25.0);
         // Aircraft class blend from planform aspect ratio (AR), NOT span/airfoil_thickness:
         // low-AR fighters/deltas (AR <= 4) -> 0.0 (stiff 8G wing box, smooth ~5.5 Hz);
         // high-AR airliners/gliders (AR >= 12) -> 1.0 (flexible 3.5G wing, smooth ~3 Hz).
@@ -269,7 +273,7 @@ impl WingFlexSpec {
         let delta_1g_ratio = (2.85 * (0.5 / n_lim) * SIGMA_OVER_E * eff_slender).clamp(0.0050, 0.055);
         // Panel's share of total aircraft 1G lift (small floor only for degenerate zero-mass models).
         let lift_share = if veh_mass > 10.0 && s_ref > 0.5 {
-            (veh_mass * 9.81 * (panel.area / s_ref)).max(wing_mass * 9.81 * 0.5)
+            (veh_mass * 9.81 * (total_area / s_ref)).max(wing_mass * 9.81 * 0.5)
         } else {
             wing_mass * 9.81 * 4.0
         };
@@ -1317,8 +1321,8 @@ mod tests {
         let (g_in, p_in) = make_panel(14, 10, 2, 3.0, 0);   // 3.5m × 2.5m, 2 voxels thick
         let (g_out, p_out) = make_panel(8, 7, 1, 3.0, 0);   // 2.0m × 1.75m, 1 voxel thick
         let s_ref = 2.0 * (p_in.area + p_out.area);
-        let sp_in = WingFlexSpec::from_panel(&p_in, &g_in, &|_| 12.0, veh_mass, s_ref, 5.5, 0.0);
-        let sp_out = WingFlexSpec::from_panel(&p_out, &g_out, &|_| 8.0, veh_mass, s_ref, 2.0, 3.5 / 5.5);
+        let sp_in = WingFlexSpec::from_panel(&p_in, &g_in, &|_| 12.0, veh_mass, s_ref, 5.5, 0.0, p_in.area);
+        let sp_out = WingFlexSpec::from_panel(&p_out, &g_out, &|_| 8.0, veh_mass, s_ref, 2.0, 3.5 / 5.5, p_out.area);
 
         for &speed in &[150.0, 250.0, 330.0, 380.0] {
             let mut st_in = WingFlexState::default();
@@ -1590,7 +1594,7 @@ mod tests {
             ctrl_sign: 1.0,
             foil,
         };
-        let spec = WingFlexSpec::from_panel(&panel, &grid, &|_| 10.0, 15_000.0, 2.0 * panel.area, b, 0.0);
+        let spec = WingFlexSpec::from_panel(&panel, &grid, &|_| 10.0, 15_000.0, 2.0 * panel.area, b, 0.0, panel.area);
         assert!(spec.active);
 
         // Sea-level and high-altitude supersonic dashes.

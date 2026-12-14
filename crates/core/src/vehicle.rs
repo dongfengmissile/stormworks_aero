@@ -26,7 +26,7 @@ pub struct Comp {
     /// An advanced wheel's size setting (`<o wheel_size>`, 1 when unset) and whether it is a
     /// double wheel (`<o double_wheel>`): `defs::Wheel::tyres`.
     pub wheel_size: Option<(f64, bool)>,
-    /// A driven joint's max power setting (`<o max_force_scalar>`, `comp+0x420`, 1 when unset):
+    /// A driven joint's max power setting (`<o max_force_scalar>`, `comp+0x388`, 1 when unset):
     /// 0 leaves it free.
     pub power: Option<f64>,
 }

@@ -631,6 +631,12 @@ impl Overlay {
             && !(stormworks_core::ui_pass::sim_rendering() && stormworks_core::ui_pass::map_open())
     }
 
+    /// Whether a flight-time overlay window (F8 or F7) currently needs the cursor unlocked and
+    /// mouse input withheld from the 3D camera.
+    fn free_cursor_wanted(&self) -> bool {
+        self.vehicles_visible() || (self.open_visible() && stormworks_core::ui_pass::in_flight_3d())
+    }
+
     /// F7 / F8 / F9 toggle only while no pause menu or workbench dialog is up.
     fn hotkeys_allowed(&self) -> bool {
         !stormworks_core::ui_pass::pause_open() && !(editor::editor_active() && !stormworks_core::toolbar::workbench_ui_clear())
@@ -659,10 +665,11 @@ impl Overlay {
         if vehicles {
             self.draw_vehicle_list(ui);
         }
-        crate::game::watch::FREE_CURSOR.store(vehicles, Ordering::Relaxed);
+        let free_cursor = self.free_cursor_wanted();
+        crate::game::watch::FREE_CURSOR.store(free_cursor, Ordering::Relaxed);
         // A couple of frames more without mouse input after closing: the game's last cursor
         // position is stale and the first move would jerk the view.
-        self.mouse_hold = if vehicles { 2 } else { self.mouse_hold.saturating_sub(1) };
+        self.mouse_hold = if free_cursor { 2 } else { self.mouse_hold.saturating_sub(1) };
         if self.flight_data && stormworks_core::ui_pass::in_flight_3d() {
             self.draw_flight_data(ui);
         }
@@ -725,9 +732,9 @@ impl Overlay {
 
     fn filter(&self, io: &Io) -> MessageFilter {
         let mut f = MessageFilter::empty();
-        // The F8 list owns the mouse while open (the view must not turn under the cursor);
-        // keys still go to the game.
-        if self.vehicles_visible() || self.mouse_hold > 0 {
+        // The F8 list (and F7 in flight) owns the mouse while open (the view must not turn under
+        // the cursor); keys still go to the game.
+        if self.free_cursor_wanted() || self.mouse_hold > 0 {
             f |= MessageFilter::InputMouse | MessageFilter::InputRaw;
         }
         let bench = self.bench && stormworks_core::toolbar::workbench_ui_clear() && !stormworks_core::ui_pass::pause_open();

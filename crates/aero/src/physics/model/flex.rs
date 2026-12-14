@@ -214,24 +214,8 @@ pub(super) fn build_flex(
             primary_of_group.insert(root, i);
         }
     }
-    let mut flex_specs: Vec<WingFlexSpec> = panels
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if !is_fixed_wing(i) {
-                return WingFlexSpec::default();
-            }
-            let root = uf_find(&mut uf, i);
-            if primary_of_group.get(&root) != Some(&i) {
-                return WingFlexSpec::default();
-            }
-            if inboard_span[i] >= 1.0 {
-                return WingFlexSpec::default();
-            }
-            let total_wing = (inboard_span[i] + outboard_span[i]).max(p.b.max(0.25));
-            let root_frac = (inboard_span[i] / total_wing).clamp(0.0, 0.75);
-            WingFlexSpec::from_panel(p, grid, &cell_mass, airframe_mass, s_ref, outboard_span[i], root_frac)
-        })
+    let is_primary: Vec<bool> = (0..panels.len())
+        .map(|i| is_fixed_wing(i) && primary_of_group.get(&uf_find(&mut uf, i)) == Some(&i) && inboard_span[i] < 1.0)
         .collect();
     let flex_bb: Vec<([f32; 3], [f32; 3])> = panels
         .iter()
@@ -253,14 +237,14 @@ pub(super) fn build_flex(
     let mut flex_followers: Vec<FlexFollower> = Vec::new();
     let mut follower_panels: HashSet<usize> = HashSet::new();
     let mut follower_bodies: HashMap<usize, (usize, usize)> = HashMap::new();
-    let mut active_primaries: Vec<usize> = (0..panels.len()).filter(|&pi| flex_specs[pi].active).collect();
+    let mut active_primaries: Vec<usize> = (0..panels.len()).filter(|&pi| is_primary[pi]).collect();
     active_primaries.sort_by(|&a, &b| panels[b].area.total_cmp(&panels[a].area));
     for pi in active_primaries {
         let p = &panels[pi];
         let pb = panel_body(pi);
         let root_pi = uf_find(&mut uf, pi);
         let mut try_follow = |cj: usize, whole_body: bool| {
-            if cj == pi || flex_specs[cj].active || panels[cj].cells.is_empty() || !follower_panels.insert(cj) {
+            if cj == pi || is_primary[cj] || panels[cj].cells.is_empty() || !follower_panels.insert(cj) {
                 return;
             }
             let cb = panel_body(cj);
@@ -300,6 +284,23 @@ pub(super) fn build_flex(
             }
         }
     }
+    // Area each primary's spar carries: itself plus its continuous followers.
+    let mut carried_area: Vec<f64> = panels.iter().map(|p| p.area).collect();
+    for fl in &flex_followers {
+        carried_area[fl.parent_panel] += panels[fl.child_panel].area;
+    }
+    let mut flex_specs: Vec<WingFlexSpec> = panels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if !is_primary[i] {
+                return WingFlexSpec::default();
+            }
+            let total_wing = (inboard_span[i] + outboard_span[i]).max(p.b.max(0.25));
+            let root_frac = (inboard_span[i] / total_wing).clamp(0.0, 0.75);
+            WingFlexSpec::from_panel(p, grid, &cell_mass, airframe_mass, s_ref, outboard_span[i], root_frac, carried_area[i])
+        })
+        .collect();
     for pi in 0..panels.len() {
         if !flex_specs[pi].active {
             continue;

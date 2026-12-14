@@ -551,6 +551,7 @@ void main() {
         let compile_shader: unsafe extern "system" fn(u32) = std::mem::transmute(f(c"glCompileShader")?);
         let get_shaderiv: unsafe extern "system" fn(u32, u32, *mut i32) = std::mem::transmute(f(c"glGetShaderiv")?);
         let delete_shader: unsafe extern "system" fn(u32) = std::mem::transmute(f(c"glDeleteShader")?);
+        let delete_program: unsafe extern "system" fn(u32) = std::mem::transmute(f(c"glDeleteProgram")?);
         let create_program: unsafe extern "system" fn() -> u32 = std::mem::transmute(f(c"glCreateProgram")?);
         let attach_shader: unsafe extern "system" fn(u32, u32) = std::mem::transmute(f(c"glAttachShader")?);
         let link_program: unsafe extern "system" fn(u32) = std::mem::transmute(f(c"glLinkProgram")?);
@@ -588,6 +589,7 @@ void main() {
         let mut ok = 0;
         get_programiv(program, LINK_STATUS, &mut ok);
         if ok == 0 {
+            delete_program(program);
             return Err("program did not link".into());
         }
         (g.use_program)(program);

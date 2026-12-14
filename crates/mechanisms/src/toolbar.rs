@@ -124,11 +124,13 @@ pub(crate) unsafe fn install() {
 static ANGLE: SliderRow = SliderRow::new();
 /// A sliding joint's workbench offset, metres.
 static OFFSET: SliderRow = SliderRow::new();
+/// A turning joint held at its workbench angle in the spawned vehicle (`crate::hooks`).
+static LOCK_SPAWN: CheckboxRow = CheckboxRow::new();
 
 pub(crate) static ORIGINAL_JOINT_PANEL: OnceLock<PartPanel> = OnceLock::new();
 /// Definition: joint flags (0x80 child half), `constraint_type`, `constraint_range_of_motion` (turns).
-const JOINT_CHILD_HALF: u32 = 0x80;
-const OFF_DEF_CONSTRAINT_TYPE: usize = 0x33C;
+pub(crate) const JOINT_CHILD_HALF: u32 = 0x80;
+pub(crate) const OFF_DEF_CONSTRAINT_TYPE: usize = 0x33C;
 const OFF_DEF_RANGE_OF_MOTION: usize = 0x38C;
 const OFF_DEF_CONSTRAINT_AXIS: usize = 0x388;
 
@@ -170,6 +172,7 @@ unsafe fn add_angle_row(comp: usize, ctx: usize, panel: usize) {
     let max = joint_max_deg(if flags & 0x200 != 0 { 0.0 } else { range });
     let a = crate::marks::get(comp).and_then(|m| m.joint_angle).unwrap_or(0.0).clamp(-max, max);
     ANGLE.add(comp, ctx, panel, "Workbench Angle", "%.0f deg", a.round(), (-max, max, 1.0));
+    LOCK_SPAWN.add(comp, ctx, panel, "Lock angle at spawn", crate::marks::get(comp).is_some_and(|m| m.lock_spawn));
 }
 
 /// The largest workbench angle of a joint, degrees: its range of motion (total turns), else a half turn.
@@ -189,6 +192,11 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
     if let Some((comp, v)) = ANGLE.moved(editor) {
         let mut m = crate::marks::get(comp).unwrap_or_default();
         m.joint_angle = (v.round() != 0.0).then_some(v.round());
+        crate::marks::set(comp, Some(m), true);
+    }
+    if let Some((comp, on)) = LOCK_SPAWN.toggled(editor) {
+        let mut m = crate::marks::get(comp).unwrap_or_default();
+        m.lock_spawn = on;
         crate::marks::set(comp, Some(m), true);
     }
 }

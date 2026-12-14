@@ -566,9 +566,22 @@ fn interactions(grid: &Grid, panels: &mut [Panel], owner: &[usize]) {
                 }
             }
         }
+        // Fixed wings only chain into fixed wings and control surfaces into control surfaces, and
+        // only a genuine outboard continuation counts (not a chordwise neighbour overlapping in span).
+        let outboard = |j: usize| {
+            let (lo_j, hi_j) = panels[j].cells.iter().fold((f64::MAX, f64::MIN), |(a, b), &i| (a.min(span_pos(i)), b.max(span_pos(i))));
+            let overlap = (hi.min(hi_j) - lo.max(lo_j)).max(0.0);
+            let min_span = (hi - lo).min(hi_j - lo_j).max(VOXEL_M);
+            hi_j > hi + 0.5 * VOXEL_M && overlap < 0.35 * min_span
+        };
         panels[pi].tip_next = next
             .into_iter()
-            .filter(|&(j, n)| 4 * n >= tips.len().max(1) && panels[j].n.dot(p.n).abs() > 0.85)
+            .filter(|&(j, n)| {
+                4 * n >= tips.len().max(1)
+                    && panels[j].n.dot(p.n).abs() > 0.85
+                    && (p.role == Role::None) == (panels[j].role == Role::None)
+                    && outboard(j)
+            })
             .max_by_key(|&(_, n)| n)
             .map(|(j, n)| (j, n as f64));
 
@@ -1193,6 +1206,42 @@ mod tests {
             panels.iter().zip(&f).filter(|(p, _)| p.role == Role::None).map(|(_, f)| f.cl).sum::<f64>()
         };
         assert!(wing_cl(35.0) > wing_cl(0.0) + 0.1, "wing gains lift from its flap: {} vs {}", wing_cl(35.0), wing_cl(0.0));
+    }
+
+    #[test]
+    fn aileron_tip_does_not_chain_into_fixed_wingtip() {
+        // Right wing: fixed inner wing (0) ahead of a full-span aileron (2), and a fixed wingtip (3)
+        // touched only by the aileron's tip.
+        let mut cells = Vec::new();
+        for x in 1..=16 {
+            for z in 0..8 {
+                cells.push(([x, 0, z], 1.0, if z < 2 { 2 } else { 0 }));
+            }
+        }
+        for x in 17..=20 {
+            for z in 0..2 {
+                cells.push(([x, 0, z], 1.0, 3));
+            }
+        }
+        let g = Grid::from_cells(&cells);
+        let panels = build_panels(
+            &g,
+            &|o| match o {
+                0 => Some((Key::Wing(0), Role::None)),
+                2 => Some((Key::Comp(2), Role::Roll)),
+                3 => Some((Key::Wing(1), Role::None)),
+                _ => None,
+            },
+            &|_| None,
+            v3(0.0, 0.0, 0.0),
+        );
+        assert_eq!(panels.len(), 3);
+        let ail = panels.iter().position(|p| p.role == Role::Roll).unwrap();
+        let tip = panels.iter().position(|p| p.role == Role::None && p.b < 1.5).unwrap();
+        assert_eq!(panels[ail].tip_next, None, "aileron must not chain into the fixed wingtip");
+        let t = &panels[tip];
+        let own_ar = (t.b * t.b / t.area * (1.0 + t.root_covered + 0.5 * t.tip_covered)).clamp(0.25, 30.0);
+        assert!((t.ar - own_ar).abs() < 1e-9, "wingtip AR {} inflated past its own {}", t.ar, own_ar);
     }
 
     #[test]

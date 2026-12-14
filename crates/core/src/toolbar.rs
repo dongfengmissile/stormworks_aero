@@ -520,9 +520,17 @@ static ADDED: Mutex<Vec<(usize, usize, Added)>> = Mutex::new(Vec::new());
 static TOOL_SHELF: Mutex<(usize, f32, f32, f32)> = Mutex::new((0, 0.0, 0.0, 0.0));
 /// 1: the unload asks the editor tick to take the UI out; 3: claimed / running; 2: done.
 static TAKE_OUT: AtomicU8 = AtomicU8::new(0);
-/// Whether any `SliderRow`/`DropdownRow` was added to the part configuration panel (its target
+/// Whether any `SliderRow`/`DropdownRow`/`CheckboxRow` was added to the part configuration panel (its target
 /// pointers live in this DLL, so unload must reset the panel before the DLL unmaps).
 static PANEL_ROWS_ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The editor whose panel those rows went into, for an unload outside the editor tick.
+static PANEL_EDITOR: AtomicUsize = AtomicUsize::new(0);
+
+/// A plugin row went into `panel` (the editor's part panel, `editor + OFF_EDITOR_PANEL`).
+fn note_panel_rows(panel: usize) {
+    PANEL_EDITOR.store(panel.wrapping_sub(OFF_EDITOR_PANEL), Ordering::SeqCst);
+    PANEL_ROWS_ADDED.store(true, Ordering::SeqCst);
+}
 
 fn added(parent: usize, child: usize, what: Added) {
     ADDED.lock().unwrap_or_else(|e| e.into_inner()).push((parent, child, what));
@@ -579,8 +587,10 @@ unsafe fn remove_child(parent: usize, child: usize) -> bool {
 /// shelves from the toolbar it built them in, and resets the part configuration panel if any
 /// plugin slider/dropdown pointed into this DLL. `editor == 0` when called outside the workbench.
 unsafe fn take_out_now(editor: usize, toolbar: Option<usize>) {
-    if editor >= PTR_MIN && PANEL_ROWS_ADDED.swap(false, Ordering::SeqCst) {
-        clear_part_panel(editor);
+    let saved = PANEL_EDITOR.swap(0, Ordering::SeqCst);
+    let panel_editor = if editor >= PTR_MIN { editor } else { saved };
+    if panel_editor >= PTR_MIN && PANEL_ROWS_ADDED.swap(false, Ordering::SeqCst) {
+        clear_part_panel(panel_editor);
     }
     let items = std::mem::take(&mut *ADDED.lock().unwrap_or_else(|e| e.into_inner()));
     let expected = APPENDED_TOOLBAR.swap(0, Ordering::SeqCst);
@@ -682,6 +692,9 @@ unsafe extern "system" fn toolbar_init_detour(toolbar: usize, ctx: usize) {
         return;
     };
     orig(toolbar, ctx);
+    if crate::unload::STOP.load(Ordering::SeqCst) {
+        return;
+    }
     let _ = std::panic::catch_unwind(|| append(toolbar, ctx));
 }
 
@@ -856,7 +869,7 @@ impl SliderRow {
         let add: AddSliderRow = std::mem::transmute(base + rva_add);
         let (lo, hi, step) = range;
         add(panel, ctx, &mut label, &mut fmt, lo.to_bits(), hi.to_bits(), step.to_bits(), self.cell.as_ptr() as *mut f32, 1.0f32.to_bits());
-        PANEL_ROWS_ADDED.store(true, Ordering::SeqCst);
+        note_panel_rows(panel);
     }
 
     /// The part and its new value when the slider moved while that part is still selected.
@@ -928,7 +941,7 @@ impl DropdownRow {
         }
         let select: DropdownSelect = std::mem::transmute(base + rva_sel);
         select(dd, value);
-        PANEL_ROWS_ADDED.store(true, Ordering::SeqCst);
+        note_panel_rows(panel);
     }
 
     /// The part and its new value when the choice changed while that part is still selected.
@@ -940,6 +953,54 @@ impl DropdownRow {
         }
         self.seen.store(v, Ordering::Relaxed);
         (read_usize_at(editor + OFF_SELECTED_COMP) == comp).then_some((comp, v))
+    }
+}
+
+/// `(panel, ctx, label (copied, ours), u8* target) -> row`.
+type AddCheckboxRow = unsafe extern "system" fn(usize, usize, *const GStr, *mut u8) -> usize;
+
+/// A plugin-owned checkbox row: as `SliderRow`, the row writes its state into `cell` every frame.
+pub struct CheckboxRow {
+    cell: AtomicU8,
+    comp: AtomicUsize,
+    seen: AtomicU8,
+    label: OnceLock<(usize, u32, u32)>,
+}
+
+impl CheckboxRow {
+    pub const fn new() -> Self {
+        CheckboxRow { cell: AtomicU8::new(0), comp: AtomicUsize::new(0), seen: AtomicU8::new(0), label: OnceLock::new() }
+    }
+
+    /// Adds the row to `panel` for `comp`, showing `value`.
+    pub unsafe fn add(&self, comp: usize, ctx: usize, panel: usize, label: &str, value: bool) {
+        let base = MODULE_BASE.load(Ordering::Relaxed);
+        let (Some(f), Some(rva_add)) = (fns(), crate::addrs::get().add_checkbox_row) else { return };
+        self.cell.store(value as u8, Ordering::SeqCst);
+        self.seen.store(value as u8, Ordering::SeqCst);
+        self.comp.store(comp, Ordering::SeqCst);
+        let &(data, len, cap) = self.label.get_or_init(|| {
+            let g = gstr(f, label);
+            (g.data as usize, g.len, g.cap)
+        });
+        if data == 0 {
+            return;
+        }
+        let label = GStr { data: data as *mut u8, len, cap };
+        let add: AddCheckboxRow = std::mem::transmute(base + rva_add);
+        add(panel, ctx, &label, self.cell.as_ptr());
+        note_panel_rows(panel);
+    }
+
+    /// The part and its new state when the box was toggled while that part is still selected.
+    pub unsafe fn toggled(&self, editor: usize) -> Option<(usize, bool)> {
+        let comp = self.comp.load(Ordering::Relaxed);
+        let v = self.cell.load(Ordering::Relaxed);
+        if comp == 0 || v == self.seen.load(Ordering::Relaxed) || !readable(editor + OFF_SELECTED_COMP, 8) {
+            return None;
+        }
+        self.seen.store(v, Ordering::Relaxed);
+        (read_usize_at(editor + OFF_SELECTED_COMP) == comp).then_some((comp, v != 0))
     }
 }
 

@@ -33,6 +33,8 @@ pub struct Resolved {
     pub rudder_tick: Option<usize>,
     pub rocket_tick: Option<usize>,
     pub joint_panel: Option<usize>,
+    pub multibody_create_constraint: Option<usize>,
+    pub multibody_physics_tick: Option<usize>,
     pub rcs_tick: Option<usize>,
     pub wheel_tick: Option<usize>,
     pub connector_vtable: Option<usize>,
@@ -57,6 +59,7 @@ pub struct Resolved {
     pub apply_force_threshold: Option<usize>,
     pub apply_force_clamped: Option<usize>,
     pub raycast_closest: Option<usize>,
+    pub physics_queue_hinge_angular_limits: Option<usize>,
     pub water_height: Option<usize>,
     pub weather_sample: Option<usize>,
     pub gl_set_depth_test_mask: Option<usize>,
@@ -107,6 +110,7 @@ pub struct Resolved {
     pub group_select: Option<usize>,
     pub add_slider_row: Option<usize>,
     pub add_dropdown_row: Option<usize>,
+    pub add_checkbox_row: Option<usize>,
     pub dropdown_add_option: Option<usize>,
     pub dropdown_select: Option<usize>,
     pub panel_reset: Option<usize>,
@@ -159,6 +163,7 @@ pub struct Resolved {
     pub off_wheel_size: Option<usize>,
     pub off_wheel_double: Option<usize>,
     pub off_joint_power: Option<usize>,
+    pub off_joint_invert: Option<usize>,
 
     // Derived return addresses & mid-function sites
     pub prop_thrust_return: Option<usize>,
@@ -182,6 +187,7 @@ pub struct Resolved {
 
 /// Ordered masked AOB table scanned in a single pass over `.text`.
 const AOB_SPECS: &[(&str, &str)] = &[
+    ("add_checkbox_row", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 49 8B F1 49 8B D8 48 8B EA 4C 8B F1 B9 90 00 00 00 E8 ?? ?? ?? ?? 48 8B F8 48 89 44 24 60 48 8D 44 24 28 48 89 44 24 20"),
     ("add_child", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B F1 49 8B F8 8B 49 40 48 8B EA 44 8B 4E 38 41 3B C9 75 ?? 43 8D 14 09 B8 20 00 00 00 3B D0 48 8D 4E 30 0F 42 D0 E8 ?? ?? ?? ?? 8B 4E 40 44 8B 4E 38 8B 46 3C FF C1 FF C8 89 4E 40 03 C1 33 D2 41 F7 F1 48 8B 46 30 48 8B CF 48 89 3C D0 48 8B D5 48 8B 07 FF 50 08 48 8B 07"),
     ("add_dropdown_row", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 49 8B F1 49 8B D8 48 8B EA 4C 8B F1 B9 A0 00 00 00 E8 ?? ?? ?? ?? 48 8B F8 48 89 44 24 60 48 8D 44 24 28 48 89 44 24 20 33 C0 48 89 44 24 28 89 44 24 34 8B 53 08 89 54 24 30 FF C2 48 8D 4C 24 28 E8 ?? ?? ?? ?? 44 8B 44 24 30 49 FF C0 48 8B 13 48 8B 4C 24 28 E8 ?? ?? ?? ?? 90 4C 8B C6 48 8D 54 24 28 48 8B CF E8 ?? ?? ?? ?? 48 8B D8 49 8B 4E 28 4C 8B 09 4C 8B C0 48 8B D5 41 FF 11 41 8B 4E 18 45 8B 46 10 41 3B C8 75 ?? 43 8D 14 00 B8 20 00 00 00 3B D0 0F 42 D0 49 8D 4E 08 E8 ?? ?? ?? ?? 41 8B 4E 18 45 8B 46 10 FF C1 41 89 4E 18 41 8B 46 14 FF C8 03 C1 33 D2 41 F7 F0 49 8B 46 08 48 89 1C D0"),
     ("add_slider_row", "48 89 5C 24 10 4C 89 4C 24 20 55 56 57 41 56 41 57 48 83 EC 70 4D 8B F1 49 8B D8 48 8B F2 48 8B E9 B9 B0 00 00 00 E8 ?? ?? ?? ?? 48 8B F8 48 89 84 24 A0 00 00 00 48 8D 44 24 50 48 89 44 24 40 45 33 FF 4C 89 7C 24 50 44 89 7C 24 5C 41 8B 56 08 89 54 24 58 FF C2 48 8D 4C 24 50 E8 ?? ?? ?? ?? 44 8B 44 24 58 49 FF C0 49 8B 16 48 8B 4C 24 50 E8 ?? ?? ?? ?? 90 48 8D 44 24 60 48 89 44 24 48 4C 89 7C 24 60 44 89 7C 24 6C 8B 53 08 89 54 24 68 FF C2 48 8D 4C 24 60 E8 ?? ?? ?? ?? 44 8B 44 24 68 49 FF C0 48 8B 13 48 8B 4C 24 60 E8 ?? ?? ?? ?? 90 F3 0F 10 84 24 D0 00 00 00 F3 0F 11 44 24 38 F3 0F 10 8C 24 C8 00 00 00 F3 0F 11 4C 24 30 F3 0F 10 84 24 C0 00 00 00"),
@@ -330,6 +336,8 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
 
     let vt_mb = pe.find_vtable(b".?AUc_scene_vehicle_component_multibody@@", 0);
     r.joint_panel = record("joint_panel", vt_mb.and_then(|v| pe.vtable_slot(v, 67)));
+    r.multibody_create_constraint = record("multibody_create_constraint", vt_mb.and_then(|v| pe.vtable_slot(v, 93)));
+    r.multibody_physics_tick = record("multibody_physics_tick", vt_mb.and_then(|v| pe.vtable_slot(v, 106)));
 
     let vt_wat = pe.find_vtable(b".?AUc_scene_vehicle_component_water@@", 0);
     r.rcs_tick = record("rcs_tick", vt_wat.and_then(|v| pe.vtable_slot(v, 105)));
@@ -357,6 +365,16 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     };
     r.add_dropdown_row = record("add_dropdown_row", called_by_prop(&hits[idx_of("add_dropdown_row")]));
     r.add_slider_row = record("add_slider_row", called_by_prop(&hits[idx_of("add_slider_row")]));
+    // Several rows share the checkbox row's prologue: the advanced wheel panel's (double wheel) is it.
+    let checkbox = &hits[idx_of("add_checkbox_row")];
+    let checkbox = if checkbox.len() == 1 {
+        Some(checkbox[0])
+    } else {
+        let wp = vt_wheel.and_then(|v| pe.vtable_slot(v, 67));
+        let matched: Vec<usize> = checkbox.iter().copied().filter(|&t| wp.is_some_and(|wp| !pe.find_calls_to(wp, 0x900, t).is_empty())).collect();
+        (matched.len() == 1).then(|| matched[0])
+    };
+    r.add_checkbox_row = record("add_checkbox_row", checkbox);
 
     r.air_node_forces = uniq("air_node_forces", &mut record);
     r.apply_force = uniq("apply_force", &mut record);
@@ -518,6 +536,18 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.off_wheel_size = record("off_wheel_size", pe.find_serialized_field_offset(b"wheel_size"));
     r.off_wheel_double = record("off_wheel_double", pe.find_serialized_field_offset(b"double_wheel"));
     r.off_joint_power = record("off_joint_power", pe.find_serialized_field_offset(b"max_force_scalar"));
+    // The hinge limits call follows the `test rcx, 0x20000` (lower stop at 0) flag test.
+    let hinge_limits = r.multibody_create_constraint.and_then(|f| {
+        let h = pe.find_in_range(f, 0xA00, &parse_sig("48 F7 C1 00 00 02 00"));
+        (h.len() == 1).then(|| pe.find_calls(h[0], 32).into_iter().next().map(|(_, target)| target)).flatten()
+    });
+    r.physics_queue_hinge_angular_limits = record("physics_queue_hinge_angular_limits", hinge_limits);
+    // The tick's invert byte test: `cmp byte ptr [rcx+disp32], r12b`.
+    let invert = r.multibody_physics_tick.and_then(|f| {
+        let h = pe.find_in_range(f, 0x160, &parse_sig("44 38 A1 ?? ?? ?? ??"));
+        (h.len() == 1).then(|| pe.read_u32(h[0] + 3)).flatten().map(|v| v as usize).filter(|&v| v < 0x4000)
+    });
+    r.off_joint_invert = record("off_joint_invert", invert);
 
     // 5. Derived jet / rudder / rocket / RCS thrust & air-force return addresses
     if let (Some(jt), Some(aft)) = (r.jet_tick, r.apply_force_threshold) {
@@ -720,6 +750,11 @@ mod tests {
         assert_eq!(r.off_wheel_size, Some(0x43c));
         assert_eq!(r.off_wheel_double, Some(0x444));
         assert_eq!(r.off_joint_power, Some(0x388));
+        assert_eq!(r.add_checkbox_row, Some(0x92cb60));
+        assert_eq!(r.multibody_create_constraint, Some(0x3bb410));
+        assert_eq!(r.multibody_physics_tick, Some(0x3bc110));
+        assert_eq!(r.physics_queue_hinge_angular_limits, Some(0x1b09e0));
+        assert_eq!(r.off_joint_invert, Some(0x380));
         assert_eq!(r.prop_thrust_return, Some(0x3a4289));
         assert_eq!(r.prop_couple_returns, vec![0x3a4727, 0x3a478a]);
         assert_eq!(r.jet_nozzle_return, Some(0x3b643e));

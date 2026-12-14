@@ -21,6 +21,8 @@ pub struct Mark {
     pub seq: Vec<(String, Vec<[f32; 3]>)>,
     /// The part's sub-grid stays put in the Mechanisms mode; the joints move the rest about it.
     pub fixed: bool,
+    /// A turning joint is held rigidly at its workbench angle in the spawned vehicle.
+    pub lock_spawn: bool,
     /// Tokens this version does not know (a newer plugin's), written back unchanged.
     pub other: Vec<String>,
 }
@@ -38,7 +40,7 @@ impl Mark {
     }
 
     /// Attribute value: space-separated `pa:<degrees>`, `po:<metres>`,
-    /// `sq:<name>@<start>/<duration>/<target>;...` (one per sequence, `_` for spaces), `fx` (fixed).
+    /// `sq:<name>@<start>/<duration>/<target>;...` (one per sequence, `_` for spaces), `fx` (fixed), `lk` (locked at spawn).
     pub fn encode(&self) -> String {
         let mut t: Vec<String> = Vec::new();
         t.extend(self.joint_angle.map(|a| format!("pa:{a:.1}")));
@@ -50,6 +52,9 @@ impl Mark {
         if self.fixed {
             t.push("fx".into());
         }
+        if self.lock_spawn {
+            t.push("lk".into());
+        }
         t.extend(self.other.iter().cloned());
         t.join(" ")
     }
@@ -60,6 +65,10 @@ impl Mark {
         for tok in s.split_whitespace() {
             if tok == "fx" {
                 m.fixed = true;
+                continue;
+            }
+            if tok == "lk" {
+                m.lock_spawn = true;
                 continue;
             }
             match tok.split_once(':') {
@@ -162,6 +171,16 @@ mod tests {
         assert_eq!(Mark::decode(&m.encode()), m);
         let m = Mark { joint_offset: Some(0.375), ..Default::default() };
         assert_eq!(m.encode(), "po:0.375");
+        assert_eq!(Mark::decode(&m.encode()), m);
+    }
+
+    #[test]
+    fn lock_at_spawn_round_trips() {
+        let m = Mark { lock_spawn: true, ..Default::default() };
+        assert_eq!(m.encode(), "lk");
+        assert_eq!(Mark::decode("lk"), m);
+        let m = Mark { lock_spawn: true, joint_angle: Some(12.0), ..Default::default() };
+        assert_eq!(m.encode(), "pa:12.0 lk");
         assert_eq!(Mark::decode(&m.encode()), m);
     }
 

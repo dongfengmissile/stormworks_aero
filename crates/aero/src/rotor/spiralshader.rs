@@ -179,7 +179,8 @@ mod gl {
 
     struct Patched {
         prog: u32,
-        shaders: [(u32, String); 2],
+        /// The original sources; None if it was already patched when found (a hot reload).
+        shaders: Option<[(u32, String); 2]>,
         /// Its signature once patched: anything else means the game deleted it and the names
         /// went to other programs, which must not be touched.
         sig: Vec<(u32, i32)>,
@@ -255,7 +256,8 @@ mod gl {
                         if (gl.IsProgram)(p.prog) == 0 || signature(gl, p.prog) != p.sig {
                             continue;
                         }
-                        if let Err(e) = restore(gl, p.prog, &p.shaders) {
+                        let Some(shaders) = &p.shaders else { continue };
+                        if let Err(e) = restore(gl, p.prog, shaders) {
                             log_line(&format!("spinner paint: program {}: putting back failed: {e}", p.prog));
                         }
                     }
@@ -309,6 +311,9 @@ mod gl {
         };
         let (Some(&vs), Some(&fs)) = (shaders.iter().find(|&&s| kind(s) == GL_VERTEX_SHADER), shaders.iter().find(|&&s| kind(s) == GL_FRAGMENT_SHADER)) else { return Ok(None) };
         let (vs_src, fs_src) = (source(gl, vs), source(gl, fs));
+        if vs_src.contains(MARK) && fs_src.contains(MARK) {
+            return Ok(Some(Patched { prog, shaders: None, sig: Vec::new() }));
+        }
         let (Some(vs_new), Some(fs_new)) = (patch_vertex(&vs_src), patch_fragment(&fs_src)) else { return Ok(None) };
         let before = iface(gl, prog)?;
         let orig = [(vs, vs_src), (fs, fs_src)];
@@ -317,7 +322,7 @@ mod gl {
             restore(gl, prog, &orig).map_err(|r| format!("{e}; putting back: {r}"))?;
             return Err(e);
         }
-        Ok(Some(Patched { prog, shaders: orig, sig: Vec::new() }))
+        Ok(Some(Patched { prog, shaders: Some(orig), sig: Vec::new() }))
     }
 
     /// The original sources back, relinked with the interface as it was.
