@@ -144,21 +144,24 @@ impl Transport for Channel {
     }
 }
 
-/// This game's part in a multiplayer session (listen server; dedicated servers are not analysed).
-pub fn role() -> Role {
+/// The game's session flags `(multiplayer, authoritative)`; None before the game is resolved.
+/// They are byte globals at unaligned addresses: only a readability check, never `ptr_ok`.
+pub fn session() -> Option<(bool, bool)> {
     let base = MODULE_BASE.load(Ordering::Relaxed);
     let addrs = crate::addrs::get();
-    let (Some(rva_m), Some(rva_a)) = (addrs.net_is_multiplayer, addrs.net_is_authoritative) else {
-        return Role::Off;
-    };
+    let (rva_m, rva_a) = (addrs.net_is_multiplayer?, addrs.net_is_authoritative?);
     let (m_addr, a_addr) = (base.wrapping_add(rva_m), base.wrapping_add(rva_a));
     if base == 0 || !crate::memory::readable(m_addr, 1) || !crate::memory::readable(a_addr, 1) {
-        return Role::Off;
+        return None;
     }
-    let (multi, auth) = unsafe { (*(m_addr as *const u8), *(a_addr as *const u8)) };
-    match (multi != 0, auth != 0) {
-        (true, true) => Role::Host,
-        (true, false) => host_steam_id().map_or(Role::Off, Role::Client),
+    unsafe { Some((*(m_addr as *const u8) != 0, *(a_addr as *const u8) != 0)) }
+}
+
+/// This game's part in a multiplayer session (listen server; dedicated servers are not analysed).
+pub fn role() -> Role {
+    match session() {
+        Some((true, true)) => Role::Host,
+        Some((true, false)) => host_steam_id().map_or(Role::Off, Role::Client),
         _ => Role::Off,
     }
 }
