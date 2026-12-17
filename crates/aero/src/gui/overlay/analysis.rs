@@ -567,8 +567,10 @@ impl Overlay {
         if let Some(_t) = table(ui, "##display", &SETTING_COLS) {
             saved |= setting_row(ui, 0, "Rotor blur", BLUR_TIP, &crate::rotor::blur::ENABLED, (true, false), None);
             saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::game::hooks::JET_SMOKE, (true, false), None);
-            saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails and wing condensation in humid air during high-G pulls or transonic flight.", &crate::fx::ENABLED, (true, false), None);
+            saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails, wing condensation, and Mach clouds in humid air.", &crate::fx::ENABLED, (true, false), None);
             saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
+            saved |= setting_row(ui, 1, "Mach clouds", "Show transonic vapor cones around aircraft near Mach 1 in humid air.", &crate::fx::MACH_CLOUDS, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
+            saved |= setting_row(ui, 1, "Rotor wash dust", "Show dust, snow and spray kicked up by rotor downwash near the ground.", &crate::fx::DUST, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
         }
 
         if saved {

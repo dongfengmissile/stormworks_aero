@@ -18,17 +18,29 @@ pub(super) static STEP: AtomicU64 = AtomicU64::new(0);
 
 /// A propeller the plugin flies, by component pointer: the air's torque against the spin (N·m),
 /// the shaft-speed direction it opposes (±1), the speed drop per N·m and tick, and the step.
+/// `mass`, `i_phys`, `i_slot`: `Model::prop_load`. `prev_next`: the speed `prop_after_tick` last left.
 #[derive(Clone, Copy)]
 pub(super) struct PropLoad {
     pub(super) torque: f64,
     pub(super) sign: f64,
     pub(super) per_nm: f64,
     pub(super) step: u64,
+    pub(super) mass: f64,
+    pub(super) i_phys: f64,
+    pub(super) i_slot: f64,
+    pub(super) prev_next: Option<f64>,
 }
 static PROP_LOADS: std::sync::LazyLock<Mutex<HashMap<usize, PropLoad>>> = std::sync::LazyLock::new(Default::default);
 
 pub(super) fn prop_loads() -> std::sync::MutexGuard<'static, HashMap<usize, PropLoad>> {
     PROP_LOADS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// This tick's load for `comp`, keeping the speed `prop_after_tick` last left (its `prev_next`).
+pub(super) fn update_prop_load(comp: usize, l: PropLoad) {
+    let mut loads = prop_loads();
+    let prev_next = loads.get(&comp).and_then(|o| o.prev_next);
+    loads.insert(comp, PropLoad { prev_next, ..l });
 }
 
 /// Flapping rotors the plugin flies, by component pointer: how their blades ride (`blur`), and
@@ -63,13 +75,37 @@ pub(crate) unsafe fn prop_after_tick(comp: usize, w_in: f32) {
     if l.step + 30 < STEP.load(Ordering::Relaxed) || !w_in.is_finite() {
         return;
     }
-    let w = w_in as f64 * 0.9999;
-    let mut next = w - l.per_nm * l.torque * l.sign;
-    // Drag stops a shaft, it does not reverse it.
-    if l.torque > 0.0 && next * l.sign < 0.0 {
-        next = 0.0;
+    let next = next_speed(&l, w_in as f64);
+    if let Some(e) = prop_loads().get_mut(&comp) {
+        e.prev_next = Some(next);
     }
     ((comp + OFF_PROP_SPEED) as *mut f32).write_unaligned(next as f32);
+}
+
+/// The shaft speed a tick leaves from `w_in` under load `l`. What the network added since our last
+/// tick (`j_drive`, slot momentum) is the drive, and the torque it carries (`q_drive`) goes on the
+/// shaft as is. The rest of the blades' drag acts on the blades' own inertia: where the slot stands
+/// for less (`i_slot < i_phys`) it slows the shaft by only `i_slot / i_phys` of it, so an unpowered
+/// rotor keeps its speed as long as real blades would.
+fn next_speed(l: &PropLoad, w_in: f64) -> f64 {
+    let j_drive = l.prev_next.map_or(0.0, |pn| (l.mass * (w_in - pn) * l.sign).max(0.0));
+    let q_drive = if l.mass * l.per_nm > 1e-12 { j_drive / (l.mass * l.per_nm) } else { 0.0 };
+    let q_eff = if l.i_slot < l.i_phys && l.torque > q_drive {
+        let alpha_i = (l.i_slot / l.i_phys).clamp(0.02, 1.0);
+        let drive_frac = (q_drive / l.torque.max(1.0)).clamp(0.0, 1.0);
+        q_drive + alpha_i.max(drive_frac) * (l.torque - q_drive)
+    } else {
+        l.torque
+    };
+    let mut next = w_in * 0.9999 - l.per_nm * q_eff * l.sign;
+    // Drag stops a shaft, it does not reverse it; a driven one may dip below zero by part of what the drive just added.
+    if l.torque > 0.0 {
+        let floor = if j_drive > 0.0 { -0.8 * j_drive / l.mass.max(1.0) } else { 0.0 };
+        if next * l.sign < floor {
+            next = floor * l.sign;
+        }
+    }
+    next
 }
 
 /// F9 open: log when a propeller's slipstream state changes (shown or why not).
@@ -123,4 +159,31 @@ pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate:
     };
     let ok = [live.w, live.pitch, live.cyclic[0], live.cyclic[1], live.length].iter().all(|v| v.is_finite()) && active > 0;
     ok.then_some((live, linked, read_usize_at(comp + OFF_PROP_HINGE) != 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(torque: f64, prev_next: Option<f64>) -> PropLoad {
+        PropLoad { torque, sign: 1.0, per_nm: 1e-4, step: 0, mass: 10.0, i_phys: 1000.0, i_slot: 100.0, prev_next }
+    }
+
+    /// Unpowered (nothing added since the last tick), drag slows the shaft at the slot's share of
+    /// the blades' real inertia, never reverses it, and the drive's torque goes on in full.
+    #[test]
+    fn unpowered_rotor_coasts_on_its_blades_inertia() {
+        let w = 2.0;
+        let coast = next_speed(&load(500.0, Some(w)), w);
+        let full = w * 0.9999 - 1e-4 * 500.0;
+        assert!(coast < w && coast > full, "{coast} vs {full}");
+        assert!((w * 0.9999 - coast - 0.1 * (w * 0.9999 - full)).abs() < 1e-9);
+        assert_eq!(next_speed(&load(1e6, Some(w)), w), 0.0);
+        // Driven: 0.03 speed added since the last tick carries 300 N·m, of a 500 N·m load.
+        let driven = next_speed(&load(500.0, Some(w - 0.03)), w);
+        let q = 300.0 + 0.6 * 200.0;
+        assert!((driven - (w * 0.9999 - 1e-4 * q)).abs() < 1e-9, "{driven}");
+        // A windmilling rotor (the air drives it) speeds up at the slot's rate.
+        assert!((next_speed(&load(-500.0, Some(w)), w) - (w * 0.9999 + 0.05)).abs() < 1e-9);
+    }
 }

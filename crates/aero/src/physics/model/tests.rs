@@ -368,7 +368,7 @@ fn step_from_motion() {
 
 #[test]
 fn slipstream_tube_speeds_up_and_narrows_behind_the_disc() {
-    let sl = Slipstream { hub: V3::ZERO, axis: v3(1.0, 0.0, 0.0), radius: 1.5, v0: 20.0, vi: 10.0 };
+    let sl = Slipstream { hub: V3::ZERO, axis: v3(1.0, 0.0, 0.0), wake: v3(1.0, 0.0, 0.0), radius: 1.5, v0: 20.0, vi: 10.0, v_in: 0.0 };
     assert!(sl.at(v3(1.0, 0.0, 0.0)).is_none(), "ahead of the disc");
     let (near, _) = sl.at(v3(-0.01, 1.45, 0.0)).unwrap();
     let (far, rv) = sl.at(v3(-30.0, 1.0, 0.0)).unwrap();
@@ -468,16 +468,92 @@ fn inspect_vehicle_flex() {
     }
 }
 
-/// A bare 4 m rotor on an empty 2 t airframe at 5 rev/s with fixed inflow, and its world shaft axis.
-fn lone_rotor(s: PropLive) -> (PropOut, V3) {
+/// A bare 4 m rotor (shaft up, `airscrew` false) or propeller on an empty 2 t airframe, and its body pose.
+fn rotor_model(airscrew: bool) -> (Model, LiveBody) {
     let (mut lib, _) = crate::defs::test_library();
     let mut m = Model::build(Vec::new(), &mut lib, &Designations::default());
     m.mass = 2000.0;
     let def = crate::defs::PropDef { rotation_speed: 1.0, max_force: 8000.0, radius: 4.0, root: 0.3, chord: 0.25, ..Default::default() };
     let axis = v3(0.0, 1.0, 0.0);
-    m.props.push(PropUnit { comp: 0, body: 0, hub: V3::ZERO, axis, ex: v3(1.0, 0.0, 0.0), ez: v3(0.0, 0.0, 1.0), spin: 1.0, def, width: 1.0, airscrew: false, hub_type: None, stiffness: 1.0, lag_damping: 1.0 });
+    m.props.push(PropUnit { comp: 0, body: 0, hub: V3::ZERO, axis, ex: v3(1.0, 0.0, 0.0), ez: v3(0.0, 0.0, 1.0), spin: 1.0, def, width: 1.0, airscrew, tail_rotor: false, tail_style: None, hub_type: None, stiffness: 1.0, lag_damping: 1.0 });
     let lb = LiveBody { origin: V3::ZERO, rot: [v3(1.0, 0.0, 0.0), axis, v3(0.0, 0.0, 1.0)], trans: v3(0.0, 100.0, 0.0), com: V3::ZERO, vel: V3::ZERO, omega: V3::ZERO, wind: V3::ZERO };
-    (m.prop_live(0, &lb, &s, 5.0, false), lb.dir_to_world(axis))
+    (m, lb)
+}
+
+/// A bare 4 m rotor on an empty 2 t airframe at 5 rev/s with fixed inflow, and its world shaft axis.
+fn lone_rotor(s: PropLive) -> (PropOut, V3) {
+    let (m, lb) = rotor_model(false);
+    (m.prop_live(0, &lb, &s, 5.0, false), lb.dir_to_world(m.props[0].axis))
+}
+
+/// The rotor's world shaft and a world direction across it, for flying edgewise.
+fn shaft_and_across(m: &Model, lb: &LiveBody) -> (V3, V3) {
+    let up = lb.dir_to_world(m.props[0].axis).norm();
+    (up, up.cross(if up.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }).norm())
+}
+
+#[test]
+fn propeller_slipstream_is_the_straight_rankine_froude_tube() {
+    let (m, mut lb) = rotor_model(true);
+    let (up, fwd) = shaft_and_across(&m, &lb);
+    let side = up.cross(fwd);
+    lb.vel = fwd * 30.0 + up * 20.0;
+    // Propellers ignore the disc tilt and the in-plane flow: the tube runs straight back.
+    let sl = m.slipstream(0, &lb, &rotor_state(2, 2, 0b11, 0.0), 10.0, Some(fwd * 0.1)).unwrap();
+    assert!(sl.v_in == 0.0 && sl.wake == sl.axis && (sl.axis - up).len() < 1e-12 && (sl.v0 - 20.0).abs() < 1e-9, "{sl:?}");
+    // Speed v0 + vi·(1 + x/√(x² + R²)), radius R·√((v0 + vi)/speed), x straight behind the disc.
+    for x in [0.0, 0.5, 2.0, 10.0, 100.0] {
+        let speed = sl.v0 + sl.vi * (1.0 + x / (x * x + sl.radius * sl.radius).sqrt());
+        let tube = sl.radius * ((sl.v0 + sl.vi) / speed).sqrt();
+        assert_eq!(sl.section(x), (speed, tube));
+        let inside = sl.hub - up * (x + 1e-6) + side * (0.99 * tube);
+        let (at_speed, rv) = sl.at(inside).unwrap();
+        assert!((at_speed - speed).abs() < 1e-4 && rv.dot(up).abs() < 1e-9 && sl.at(inside + side * (0.02 * tube)).is_none(), "{x}");
+    }
+}
+
+#[test]
+fn hovering_rotor_washes_straight_down() {
+    let (m, lb) = rotor_model(false);
+    let (up, fwd) = shaft_and_across(&m, &lb);
+    let sl = m.slipstream(0, &lb, &rotor_state(2, 2, 0b11, 0.0), 8.0, None).unwrap();
+    assert!(sl.v_in < 1e-9 && (sl.wake - up).len() < 1e-9 && (sl.axis - up).len() < 1e-9 && sl.v0 == 0.0, "{sl:?}");
+    // A panel half a radius out and a radius below the disc meets the wash; `live_forces` adds its
+    // speed along +axis to the panel's motion through the air: the air comes down on it.
+    let r = sl.radius;
+    let (speed, rv) = sl.at(sl.hub + fwd * (0.5 * r) - up * r).unwrap();
+    assert!(speed > sl.vi && speed < 2.0 * sl.vi && (rv - fwd * (0.5 * r)).len() < 1e-9, "{speed}");
+    assert!(sl.at(sl.hub + fwd * (0.5 * r) + up * 0.1).is_none(), "above the disc");
+    assert!(sl.at(sl.hub + fwd * (1.1 * r) - up * r).is_none(), "outside the contracted tube");
+}
+
+#[test]
+fn forward_flight_skews_the_rotor_wake_aft_over_the_tail() {
+    let (m, mut lb) = rotor_model(false);
+    let (up, fwd) = shaft_and_across(&m, &lb);
+    let s = rotor_state(2, 2, 0b11, 0.0);
+    let r = m.slipstream(0, &lb, &s, 8.0, None).unwrap().radius;
+    // A tailplane 1.3 R aft and 0.2 R below the disc.
+    let tail = |sl: &Slipstream| sl.at(sl.hub - fwd * (1.3 * r) - up * (0.2 * r));
+    // Level flight at `v` m/s with induced speed `vi`, which falls as the rotor speeds up.
+    let mut fly = |v: f64, vi: f64| {
+        lb.vel = fwd * v;
+        m.slipstream(0, &lb, &s, vi, None).unwrap()
+    };
+    let hover = fly(0.0, 8.0);
+    assert!(tail(&hover).is_none(), "hover: the wash falls ahead of the tail");
+    let slow = fly(15.0, 6.0);
+    let skew = slow.wake.dot(slow.axis).acos();
+    assert!((slow.v_in - 15.0).abs() < 1e-9 && (skew - (15.0f64 / 6.0).atan()).abs() < 1e-9, "{skew}");
+    // Downstream (−wake) is aft and down.
+    assert!(slow.wake.dot(fwd) > 0.0 && slow.wake.dot(up) > 0.0, "{:?}", slow.wake);
+    let (speed, _) = tail(&slow).expect("transition: the wake sweeps over the tail");
+    assert!(speed > slow.vi, "{speed}");
+    assert!(tail(&fly(60.0, 2.0)).is_none(), "cruise: the wake streams back clear of the tail");
+    // The disc tilted back (forward flight's flapback) tilts the wash with it.
+    lb.vel = V3::ZERO;
+    let tilted = m.slipstream(0, &lb, &s, 8.0, Some(fwd * 0.1)).unwrap();
+    assert!(tilted.axis.dot(fwd) < 0.0 && (tilted.wake - tilted.axis).len() < 1e-9, "{:?}", tilted.axis);
 }
 
 fn rotor_state(blades: u32, total_blades: u32, active_mask: u32, angle: f64) -> PropLive {

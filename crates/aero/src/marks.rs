@@ -23,11 +23,13 @@ pub struct Mark {
     pub sw: Switches,
     /// Propeller/rotor blade width, x the part's own (`BLADE_WIDTH_RANGE`).
     pub blade_width: Option<f32>,
-    /// Rotor mast tilt, degrees (`MAST_TILT_RANGE`): + leans the shaft toward the part's +z, the
-    /// way forward cyclic tilts the disc.
+    /// Rotor mast tilt, degrees (`MAST_TILT_RANGE`; a tail rotor's cant, `TAIL_CANT_RANGE`): + leans
+    /// the shaft toward the part's +z, the way forward cyclic tilts the disc.
     pub mast_tilt: Option<f32>,
     /// Rotor hub type (None: auto).
     pub hub: Option<Hub>,
+    /// Tail rotor head (None: by blade count, `TailStyle::of`).
+    pub tail: Option<TailStyle>,
     /// Rotor blade stiffness, x a typical blade's (`BLADE_STIFFNESS_RANGE`).
     pub blade_stiffness: Option<f32>,
     /// Rotor lag damping, x the hub's own (`LAG_DAMPING_RANGE`).
@@ -48,6 +50,11 @@ pub struct Mark {
 /// plugin owns. Exact match: boat propellers, the tail rotor and workshop props stay vanilla.
 pub fn aircraft_propeller(name: &str) -> bool {
     name == "aircraft_propeller"
+}
+
+/// The vanilla tail rotor: flown as a small rotor with a symmetric pitch range, not a propeller.
+pub fn tail_rotor(name: &str) -> bool {
+    name == "tail_rotor"
 }
 
 /// A choice with a token for the marks and a label for the part panel; the first is the default.
@@ -83,6 +90,31 @@ choice! {
     /// head at the game's height, its spinner reaching back over the part's block.
     SpinnerMount { Compact = "compact", "Compact"; Full = "full", "Full"; }
 }
+choice! {
+    /// Tail rotor head: teetering and scissor heads fix the blade count.
+    TailStyle { Teetering = "teeter", "Teetering"; Scissor = "scissor", "Scissor"; Crossbeam = "crossbeam", "Crossbeam"; Articulated = "articulated", "Articulated"; }
+}
+
+impl TailStyle {
+    /// A tail rotor's head: its setting, else by blade count.
+    pub fn of(setting: Option<TailStyle>, blades: u32) -> TailStyle {
+        setting.unwrap_or(match blades {
+            2 => TailStyle::Teetering,
+            4 => TailStyle::Crossbeam,
+            _ => TailStyle::Articulated,
+        })
+    }
+
+    /// The blade count the head is built for, if it fixes one.
+    pub fn locked_blades(self) -> Option<u32> {
+        match self {
+            TailStyle::Teetering => Some(2),
+            TailStyle::Scissor => Some(4),
+            TailStyle::Crossbeam | TailStyle::Articulated => None,
+        }
+    }
+}
+
 choice! {
     SpinnerPaint { Plain = "plain", "Plain"; Spiral = "spiral", "Spiral"; Quartered = "quartered", "Quartered"; Halves = "halves", "Two-tone"; Band = "band", "Tip band"; }
 }
@@ -169,6 +201,8 @@ impl PropStyle {
 pub const BLADE_WIDTH_RANGE: (f32, f32) = (0.25, 2.0);
 /// Rotor mast tilt range, degrees.
 pub const MAST_TILT_RANGE: (f32, f32) = (-20.0, 20.0);
+/// Tail rotor cant range, degrees (stored as `mast_tilt`).
+pub const TAIL_CANT_RANGE: (f32, f32) = (-30.0, 30.0);
 /// Rotor blade stiffness multiplier range.
 pub const BLADE_STIFFNESS_RANGE: (f32, f32) = (0.5, 2.0);
 /// Rotor lag damping multiplier range.
@@ -187,7 +221,7 @@ impl Mark {
 
     /// Attribute value: space-separated `w`, `s` / `s:<n>`, `r:<role>`, `f:<foil>`, `fd:<foil>`, `ff:<foil>`,
     /// `fm:on|off`, `vrs:on|off`, `pm:on|off`, `ge:on|off`, `js:on|off`, `bw:<width>`, `sh:prop|rotor`, `mt:<deg>`,
-    /// `hub:teeter|hinged|hingeless|coax_lower|coax_upper`, `bs:<stiffness>`, `ld:<lag damping>`, `fs:<wing stiffness>`, `pl`.
+    /// `hub:teeter|hinged|hingeless|coax_lower|coax_upper`, `tr:<tail style>`, `bs:<stiffness>`, `ld:<lag damping>`, `fs:<wing stiffness>`, `pl`.
     pub fn encode(&self) -> String {
         let mut t: Vec<String> = Vec::new();
         if self.wing {
@@ -207,6 +241,7 @@ impl Mark {
         t.extend(self.blade_width.map(|w| format!("bw:{w:.2}")));
         t.extend(self.mast_tilt.map(|d| format!("mt:{}", (d * 10.0).round() / 10.0)));
         t.extend(self.hub.map(|h| format!("hub:{}", h.token())));
+        t.extend(self.tail.map(|s| format!("tr:{}", s.token())));
         t.extend(self.blade_stiffness.map(|b| format!("bs:{b:.2}")));
         t.extend(self.lag_damping.map(|d| format!("ld:{d:.2}")));
         t.extend(self.flex_stiffness.filter(|k| (k - 1.0).abs() >= 0.005).map(|k| format!("fs:{k:.2}")));
@@ -240,8 +275,10 @@ impl Mark {
                 Some(("ff", v)) => m.default_fin = aerofoil_index(v),
                 // The blade shape choice (propeller/rotor), dropped 2026-12: the part's own is used.
                 Some(("sh", "prop" | "rotor")) => {}
-                Some(("mt", v)) => m.mast_tilt = v.parse::<f32>().ok().filter(|d| d.is_finite() && *d != 0.0).map(|d| d.clamp(MAST_TILT_RANGE.0, MAST_TILT_RANGE.1)),
+                // The widest range (a tail rotor's cant): the model clamps main rotors to theirs.
+                Some(("mt", v)) => m.mast_tilt = v.parse::<f32>().ok().filter(|d| d.is_finite() && *d != 0.0).map(|d| d.clamp(TAIL_CANT_RANGE.0, TAIL_CANT_RANGE.1)),
                 Some(("hub", v)) if Hub::parse(v).is_some() => m.hub = Hub::parse(v),
+                Some(("tr", v)) if TailStyle::parse(v).is_some() => m.tail = TailStyle::parse(v),
                 Some(("bs", v)) => m.blade_stiffness = v.parse::<f32>().ok().filter(|b| b.is_finite()).map(|b| b.clamp(BLADE_STIFFNESS_RANGE.0, BLADE_STIFFNESS_RANGE.1)),
                 Some(("ld", v)) => m.lag_damping = v.parse::<f32>().ok().filter(|d| d.is_finite()).map(|d| d.clamp(LAG_DAMPING_RANGE.0, LAG_DAMPING_RANGE.1)),
                 Some(("bw", v)) => m.blade_width = v.parse::<f32>().ok().filter(|w| w.is_finite()).map(|w| w.clamp(BLADE_WIDTH_RANGE.0, BLADE_WIDTH_RANGE.1)),
@@ -290,6 +327,7 @@ pub fn from_designations(des: &Designations, comps: &[Comp]) -> Vec<Mark> {
             blade_width: des.widths.get(&c.pos).map(|&w| w as f32),
             mast_tilt: des.tilts.get(&c.pos).map(|&d| d as f32),
             hub: des.hubs.get(&c.pos).copied(),
+            tail: des.tail_styles.get(&c.pos).copied(),
             blade_stiffness: des.stiffness.get(&c.pos).map(|&b| b as f32),
             lag_damping: des.lag_damping.get(&c.pos).map(|&d| d as f32),
             flex_stiffness: des.flex_stiffness.filter(|_| first).map(|k| (k as f32).clamp(FLEX_STIFFNESS_RANGE.0, FLEX_STIFFNESS_RANGE.1)).filter(|k| (k - 1.0).abs() >= 0.005),
@@ -328,6 +366,9 @@ pub fn to_designations(comps: &[Comp], marks: &[Mark]) -> Option<Designations> {
         }
         if let Some(h) = m.hub {
             d.hubs.insert(c.pos, h);
+        }
+        if let Some(s) = m.tail {
+            d.tail_styles.insert(c.pos, s);
         }
         if let Some(b) = m.blade_stiffness {
             d.stiffness.insert(c.pos, b as f64);
@@ -472,6 +513,27 @@ mod tests {
     }
 
     #[test]
+    fn tail_style_round_trips() {
+        for &s in TailStyle::ALL {
+            let m = Mark { tail: Some(s), ..Default::default() };
+            assert_eq!(m.encode(), format!("tr:{}", s.token()));
+            assert_eq!(Mark::decode(&m.encode()), m);
+            let comps = [comp([1, 2, 3])];
+            let des = to_designations(&comps, &[m.clone()]).unwrap();
+            assert_eq!(des.tail_styles.get(&[1, 2, 3]), Some(&s));
+            assert_eq!(from_designations(&des, &comps)[0], m);
+        }
+        assert_eq!(Mark::decode("tr:scissor").tail, Some(TailStyle::Scissor));
+        assert_eq!(Mark::decode("tr:fenestron").other, vec!["tr:fenestron".to_string()]);
+        assert_eq!(TailStyle::of(None, 2), TailStyle::Teetering);
+        assert_eq!(TailStyle::of(None, 4), TailStyle::Crossbeam);
+        assert_eq!(TailStyle::of(None, 3), TailStyle::Articulated);
+        assert_eq!(TailStyle::of(Some(TailStyle::Scissor), 2), TailStyle::Scissor);
+        assert_eq!(TailStyle::Scissor.locked_blades(), Some(4));
+        assert_eq!(TailStyle::Crossbeam.locked_blades(), None);
+    }
+
+    #[test]
     fn wing_stiffness_round_trips_and_clamps() {
         let m = Mark { flex_stiffness: Some(2.5), ..Default::default() };
         assert_eq!(m.encode(), "fs:2.50");
@@ -493,7 +555,11 @@ mod tests {
         let m = Mark { mast_tilt: Some(-7.5), ..Default::default() };
         assert_eq!(m.encode(), "mt:-7.5");
         assert_eq!(Mark::decode(&m.encode()), m);
-        assert_eq!(Mark::decode("mt:45").mast_tilt, Some(MAST_TILT_RANGE.1));
+        assert_eq!(Mark::decode("mt:45").mast_tilt, Some(TAIL_CANT_RANGE.1));
+        // A tail rotor's cant reaches past the main rotors' range.
+        let cant = Mark { mast_tilt: Some(25.0), ..Default::default() };
+        assert_eq!(cant.encode(), "mt:25");
+        assert_eq!(Mark::decode("mt:25"), cant);
         assert_eq!(Mark::decode("mt:0").mast_tilt, None);
         assert_eq!(Mark::decode("mt:inf").mast_tilt, None);
         let comps = [comp([1, 2, 3])];

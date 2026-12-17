@@ -16,6 +16,7 @@ mod hinged;
 mod hingeless;
 pub mod propeller;
 mod swash;
+pub mod tail;
 mod teeter;
 
 use crate::rotor::bladebend;
@@ -38,6 +39,8 @@ pub enum Look {
     /// An Aircraft Propeller: hub, spinner and rigid blades in its style (thrust line and port
     /// left out: `PropStyle::look`).
     Propeller(crate::marks::PropStyle),
+    /// A tail rotor: a spider on the shaft's end works the pitch, no swashplate (`tail`).
+    Tail(crate::marks::TailStyle),
 }
 
 impl Look {
@@ -72,6 +75,10 @@ impl Look {
             Look::KamovLower => "Coaxial lower (Ka-32)",
             Look::KamovUpper => "Coaxial upper (Ka-32)",
             Look::Propeller(_) => "Propeller",
+            Look::Tail(crate::marks::TailStyle::Teetering) => "Tail rotor (Teetering)",
+            Look::Tail(crate::marks::TailStyle::Scissor) => "Tail rotor (Scissor)",
+            Look::Tail(crate::marks::TailStyle::Crossbeam) => "Tail rotor (Crossbeam)",
+            Look::Tail(crate::marks::TailStyle::Articulated) => "Tail rotor (Articulated)",
         }
     }
 }
@@ -378,6 +385,7 @@ enum Geo {
     Hinged(hinged::Geo),
     Hingeless(hingeless::Geo),
     Prop(propeller::Geo),
+    Tail(tail::Geo),
 }
 
 /// Kinematic checks of one pose: how far each link is from its length (m).
@@ -402,6 +410,7 @@ pub fn build(look: Look, fit: Fit) -> Kit {
         Look::KamovUpper => (Geo::Hinged(hinged::build(&fit, &mut meshes, hinged::Style::KamovUpper)), hinged::grip(&fit)),
         Look::Hingeless => (Geo::Hingeless(hingeless::build(&fit, &mut meshes)), hingeless::grip(&fit)),
         Look::Propeller(style) => (Geo::Prop(propeller::build(&fit, style, &mut meshes)), propeller::grip(&fit)),
+        Look::Tail(style) => (Geo::Tail(tail::build(&fit, style, &mut meshes)), tail::grip(&fit, style)),
     };
     // Drive shaft from the hub to the top power connection, open on top where the game's
     // octagon sits (as the game's coaxial hubs end). The lower Kamov head's is a thick column
@@ -431,6 +440,7 @@ pub fn pose(kit: &Kit, inp: &Input) -> (Vec<Placed>, Check) {
         Geo::Hinged(g) => hinged::pose(g, &kit.fit, inp, &mut out),
         Geo::Hingeless(g) => hingeless::pose(g, &kit.fit, inp, &mut out),
         Geo::Prop(g) => propeller::pose(g, &kit.fit, inp, &mut out),
+        Geo::Tail(g) => tail::pose(&kit.fit, g, inp, &mut out),
     };
     if let Some(m) = kit.shaft {
         put(&mut out, m, Xf::rot(Y, inp.azimuth), None);
@@ -477,3 +487,6 @@ pub fn elbow(a: V3, c: V3, l1: f64, l2: f64, side: V3) -> V3 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod zz_probe;

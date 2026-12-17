@@ -62,7 +62,7 @@ use jets::{fill_jets, ENGINE_FORCES, FLEX_LOCAL_FORCES, JETS};
 use net::{
     drain_motion, from_body, on, sent_motion, stream_sample, to_body, NetBody, MOTION_CHANNEL, MOTION_MS, MOTION_REST_MS, MOTION_TO, NET_MOTION_USED, NET_STREAM,
 };
-use props::{note_wash, prop_live_state, prop_loads, rotor_poses, PropLoad, STEP};
+use props::{note_wash, prop_live_state, prop_loads, rotor_poses, update_prop_load, PropLoad, STEP};
 use render_sync::record_builds;
 
 pub(crate) static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -108,11 +108,24 @@ struct Craft {
     /// Per `Model::props`: the blades' cyclic lag (`lag`), the stabilizer bar (`stabbar`).
     prop_lag: Vec<crate::rotor::lag::State>,
     prop_bar: Vec<crate::rotor::stabbar::Bar>,
+    /// Per `Model::props`: the tip-path plane's tilt (`PropOut::flap`, the part's body frame), and
+    /// the blade speed last tick (rad/s) with its filtered rate of change (rad/s²).
+    prop_flap: Vec<V3>,
+    prop_omega: Vec<Option<f64>>,
+    prop_domega: Vec<f64>,
+    /// Propeller and rotor slipstreams of the last tick in the model frame (hub, axis and wake
+    /// through the main body's pose then), for the air sensors.
+    washes: Vec<crate::physics::model::Slipstream>,
     /// Vehicle key whose marks `sw` was read from (they gate the build).
     read_key: u64,
     /// Wingtip condensation trails (`fx`).
     trails: crate::fx::Trails,
     mist: crate::fx::wing::Mist,
+    mach: crate::fx::mach::MachState,
+    /// Rotor wash dust and spray (`fx::dust`).
+    dust: crate::fx::dust::DustState,
+    /// When its dust last stepped (`editor::now_ms`): a sleeping body has no physics step to pace it.
+    sleep_dust_ms: u64,
     /// The vehicle's own settings (None: the global `ENABLED` / `VRS` / `PROPS` / ...).
     sw: crate::physics::model::Switches,
     /// A player spawned it, or it carries aero designations: `ADDON_VEHICLES` does not apply.
@@ -345,6 +358,22 @@ unsafe fn live_body(body: usize, client: bool) -> Option<(LiveBody, usize, f64)>
     if read_u32_at(rb + OFF_RB_ACTIVATION) == 2 {
         return None; // asleep: not moving, nothing to do
     }
+    Some((body_pose(body)?, rb, mass))
+}
+
+/// Pose and motion of any body with a rigid body, asleep or fixed too (the air sensors).
+unsafe fn body_pose(body: usize) -> Option<LiveBody> {
+    if !ptr_ok(body, OFF_BODY_WIND + 12) {
+        return None;
+    }
+    let obj = read_usize_at(body + OFF_BODY_PHYS_OBJ);
+    if !ptr_ok(obj, OFF_OBJ_RIGID_BODY + 8) {
+        return None;
+    }
+    let rb = read_usize_at(obj + OFF_OBJ_RIGID_BODY);
+    if !ptr_ok(rb, OFF_RB_ANGULAR_FACTOR + 24) {
+        return None;
+    }
     let m: [f64; 16] = std::array::from_fn(|k| f64_at(obj + OFF_OBJ_WORLD + 8 * k));
     let lb = LiveBody {
         origin: v3_f32(body + OFF_BODY_ORIGIN),
@@ -356,7 +385,116 @@ unsafe fn live_body(body: usize, client: bool) -> Option<(LiveBody, usize, f64)>
         wind: v3_f32(body + OFF_BODY_WIND),
     };
     let finite = [lb.trans, lb.com, lb.vel, lb.omega, lb.wind, lb.origin].iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
-    finite.then_some((lb, rb, mass))
+    finite.then_some(lb)
+}
+
+/// The air an air-data sensor at `world_pos` on `body` meets.
+pub(crate) struct SensorAir {
+    /// The sensor's velocity through the air (body motion, wind and propeller slipstream), world.
+    pub rel_vel: V3,
+    pub rho: f64,
+    /// Static pressure, Pa.
+    pub pressure: f64,
+    pub temp_c: f64,
+    pub speed_of_sound: f64,
+}
+
+/// Air data at a point on `body`. Game memory is read with `STATE` unlocked.
+/// shortcut: on a net client Bullet's velocity is zero (`sent_motion`), so it reads still air there;
+/// component Lua runs on the host.
+pub(crate) unsafe fn sample_sensor_air(body: usize, world_pos: V3) -> Option<SensorAir> {
+    let lb = body_pose(body)?;
+    let mut rel_vel = lb.vel + lb.omega.cross(world_pos - lb.com) - lb.wind;
+    let wash = {
+        let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        st.crafts.values().find(|c| c.bodies.contains(&body)).and_then(|c| {
+            let main = c.built.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.2;
+            Some((c.washes.clone(), *c.bodies.get(main)?))
+        })
+    };
+    // Air flowing aft through a propeller adds to the speed into a forward-facing sensor. The
+    // washes are in the main body's model frame: its pose now carries them along with the vehicle.
+    if let Some(mb) = wash.as_ref().and_then(|&(_, main)| body_pose(main)) {
+        let at = mb.to_aero(world_pos);
+        for sl in wash.iter().flat_map(|w| &w.0) {
+            if let Some((speed, _)) = sl.at(at) {
+                rel_vel += mb.dir_to_world(sl.axis) * (speed - sl.v0).max(0.0);
+            }
+        }
+    }
+    let atmo = crate::physics::model::atmosphere(world_pos.y);
+    let ok = rel_vel.len().is_finite() && atmo.rho.is_finite();
+    ok.then(|| SensorAir { rel_vel, rho: atmo.rho, pressure: atmo.rho * 287.058 * atmo.temp, temp_c: atmo.temp - 273.15, speed_of_sound: atmo.a })
+}
+
+/// The sensor's velocity on `body` at `world_pos` (body motion only, no wind), world.
+pub(crate) unsafe fn sample_sensor_vel(body: usize, world_pos: V3) -> Option<V3> {
+    let lb = body_pose(body)?;
+    Some(lb.vel + lb.omega.cross(world_pos - lb.com))
+}
+
+/// Live flex of a wing panel.
+#[derive(Debug, Default)]
+pub(crate) struct WingStrain {
+    /// Tip bending deflection, m.
+    pub bend_m: f64,
+    /// Tip elastic twist, turns.
+    pub twist_turns: f64,
+    /// Tip bending rate, m/s.
+    pub bend_rate: f64,
+    /// Structural strain, 1 at design yield.
+    pub ratio: f64,
+}
+
+/// Stall (0..1) of the wing panel of `body`'s vehicle nearest `world_pos`, if one lies within
+/// `max_dist_m`: on any of its bodies, so a sensor beside a wing on another sub-grid sees it too.
+pub(crate) unsafe fn sample_wing_stall(body: usize, world_pos: V3, max_dist_m: f64) -> Option<f64> {
+    nearest_wing_panel(body, world_pos, max_dist_m, |c, _| c.stall.clone())
+}
+
+/// Live flex of the wing panel nearest `world_pos`, found as in `sample_wing_stall`; zeros while
+/// wing flex is off or the panel does not flex.
+pub(crate) unsafe fn sample_wing_strain(body: usize, world_pos: V3, max_dist_m: f64) -> Option<WingStrain> {
+    nearest_wing_panel(body, world_pos, max_dist_m, |c, m| {
+        let states = &c.flex.states;
+        let live = WING_FLEX.load(Ordering::Relaxed) && states.len() == m.panels.len();
+        let strain = |i: usize| {
+            let [bend_m, twist_turns, bend_rate, ratio] = crate::game::lua::strain_readings(&states[i]);
+            WingStrain { bend_m, twist_turns, bend_rate, ratio }
+        };
+        (0..m.panels.len()).map(|i| if live { strain(i) } else { WingStrain::default() }).collect()
+    })
+}
+
+/// `per_panel`'s entry for the wing panel of `body`'s vehicle nearest `world_pos` within `max_dist_m`.
+unsafe fn nearest_wing_panel<T>(body: usize, world_pos: V3, max_dist_m: f64, per_panel: impl FnOnce(&Craft, &Model) -> Vec<T>) -> Option<T> {
+    let (model, mut values, bodies) = {
+        let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let c = st.crafts.values().find(|c| c.bodies.contains(&body))?;
+        let model = c.built.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.1.clone();
+        let values = per_panel(c, &model);
+        (model, values, c.bodies.clone())
+    };
+    if values.len() != model.panels.len() {
+        return None;
+    }
+    // The sensor in each body's model frame (game memory read with `STATE` unlocked).
+    let at: Vec<Option<V3>> = bodies.iter().map(|&b| body_pose(b).map(|lb| lb.to_aero(world_pos))).collect();
+    let cell_pos = |c: usize| crate::physics::body::aero_pos(model.grid.cell(c));
+    let nearest = model
+        .panels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let b = model.panel_body(p);
+            let d = p.distance(at.get(b).copied().flatten()?, cell_pos);
+            // On a tie the sensor's own body wins.
+            Some((d, bodies[b] != body, i))
+        })
+        .filter(|&(d, _, _)| d <= max_dist_m)
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))?
+        .2;
+    Some(values.swap_remove(nearest))
 }
 
 fn spawn_build(lib: Arc<Mutex<Library>>, comps: Vec<Comp>, marked: Option<Designations>, key: u64, out: Built, id: u32) {
@@ -508,6 +646,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     crate::flex::set_visual(flex_visual_on);
     crate::flex::set_wheel_dynamic(flex_aero_on);
     let mut stepped = false;
+    // Sleeping vehicles' dust (no physics step): stepped this call, or kept from the last one.
+    let (mut sleep_fresh, mut sleep_keep): (Vec<u32>, Vec<u32>) = Default::default();
     for &rec in &records {
         if !ptr_ok(rec, 0x18) || *(rec as *const u8) != 0 || read_u32_at(rec + 0x10) != 5 {
             continue;
@@ -549,9 +689,16 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             prop_peak: Vec::new(),
             prop_lag: Vec::new(),
             prop_bar: Vec::new(),
+            prop_flap: Vec::new(),
+            prop_omega: Vec::new(),
+            prop_domega: Vec::new(),
+            washes: Vec::new(),
             read_key: 0,
             trails: crate::fx::Trails::default(),
             mist: crate::fx::wing::Mist::default(),
+            mach: Default::default(),
+            dust: Default::default(),
+            sleep_dust_ms: 0,
             sw: Default::default(),
             players: false,
             #[cfg(feature = "logging")]
@@ -590,6 +737,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             }
         }
         if !fly {
+            craft.washes.clear();
             #[cfg(feature = "logging")]
             {
                 let bits = bodies.iter().fold(0u8, |a, &b| {
@@ -614,7 +762,12 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 craft.comp_ptrs = ptrs;
                 craft.built = Arc::default();
                 craft.stall.clear();
+                craft.prop_flap.clear();
+                craft.prop_omega.clear();
+                craft.prop_domega.clear();
                 craft.flex.reset_for_rebuild();
+                // Its cones' points are in the old bodies' grids.
+                craft.mach = Default::default();
                 craft.warned = false;
                 spawn_build(lib.clone(), comps, marked, key, craft.built.clone(), id);
             }
@@ -696,10 +849,56 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             }
         }
         let Some((mb, _, _)) = live.get(main).copied().flatten() else {
+            // Asleep (landed, the player walked off) with its rotor idling: the dust keeps rising,
+            // paced by the clock as no physics steps (a repeat sync call within 15 ms keeps its last puffs).
+            let near = fx_eye.zip(bodies.get(main).and_then(|&b| body_pose(b))).filter(|(eye, mb)| (mb.to_world(model.com) - *eye).len() < crate::fx::RANGE);
+            match near {
+                Some(_) if !crate::fx::DUST.load(Ordering::Relaxed) || physics_scene == 0 => craft.dust.clear(),
+                None => craft.dust.clear(),
+                Some(_) if now_ms.saturating_sub(craft.sleep_dust_ms) < 15 => sleep_keep.push(id),
+                Some((_, mb)) => {
+                    let lbs: Vec<LiveBody> = bodies.iter().map(|&b| body_pose(b).unwrap_or(mb)).collect();
+                    let own_cell = std::cell::OnceCell::new();
+                    let own = || own_cell.get_or_init(|| env::own_filter(&model, &lbs, main, &bodies));
+                    let mut impacts = Vec::new();
+                    for (k, u) in model.props.iter().enumerate() {
+                        if !props_on || u.airscrew || u.tail_rotor {
+                            continue;
+                        }
+                        let Some(lb) = lbs.get(u.body as usize) else { continue };
+                        let Some((s, linked, _)) = craft.comp_ptrs.get(u.comp).and_then(|&p| prop_live_state(p, u.def.rotor())) else { continue };
+                        let hub = lb.to_world(u.hub);
+                        let omega = std::f64::consts::TAU * s.w.abs() * u.def.rotation_speed;
+                        let radius = model.prop_geom(k, s.blades, s.length).radius;
+                        if !(linked && hub.y > 0.0 && omega > 2.0 && radius > 0.0) {
+                            continue;
+                        }
+                        let v_idle = (0.075 * omega * radius).clamp(0.0, 10.5);
+                        let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
+                        if v_idle <= 4.2 || (-axis).y >= -0.35 {
+                            continue;
+                        }
+                        let hit = env::wash_impact(physics_scene, scene, hub, axis, -axis, radius, (3.0 * radius).clamp(6.0, 20.0), own());
+                        if let Some(hit) = hit.filter(|h| h.dist / (2.0 * radius) < 1.5) {
+                            let (_, rain) = weather_at(scene, hub);
+                            impacts.push(crate::fx::dust::WashImpact { pos: hit.pos, radius, speed: v_idle, height_ratio: hit.dist / (2.0 * radius), water: hit.water, rain, spin: s.w.signum(), drift: V3::ZERO });
+                        }
+                    }
+                    let dt = if craft.sleep_dust_ms == 0 { 1.0 / 60.0 } else { ((now_ms - craft.sleep_dust_ms) as f64 * 1e-3).clamp(1.0 / 120.0, 0.05) };
+                    craft.sleep_dust_ms = now_ms;
+                    let dust = craft.dust.step(&impacts, mb.wind, dt);
+                    sleep_fresh.push(id);
+                    if !dust.is_empty() {
+                        let pace = Some((bodies[main], mb.world_to_grid(mb.com), mb.com, V3::ZERO));
+                        fx_out.push(crate::fx::Snapshot { id, now: craft.trails.now, dt, trails: Vec::new(), clouds: Vec::new(), cones: Vec::new(), dust, pace });
+                    }
+                }
+            }
             continue;
         };
         let com = [mb.com.x, mb.com.y, mb.com.z];
         if com == craft.last_com && !client {
+            sleep_keep.push(id);
             continue; // physics has not stepped since our last forces (second sync call)
         }
         // Frame check: the model's centre of mass must land near Bullet's.
@@ -736,6 +935,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             ));
         }
         craft.last_com = com;
+        craft.sleep_dust_ms = now_ms;
         stepped = true;
         if craft.stall.len() != model.panels.len() {
             craft.stall = model.fresh_stall();
@@ -790,13 +990,16 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         craft.prop_peak.resize(model.props.len(), (0.0, 0));
         craft.prop_lag.resize(model.props.len(), crate::rotor::lag::State::default());
         craft.prop_bar.resize(model.props.len(), crate::rotor::stabbar::Bar::default());
+        craft.prop_flap.resize(model.props.len(), V3::ZERO);
+        craft.prop_omega.resize(model.props.len(), None);
+        craft.prop_domega.resize(model.props.len(), 0.0);
         let slips: Vec<Option<crate::physics::model::Slipstream>> = (0..model.props.len())
             .map(|k| {
                 let u = &model.props[k];
                 let lb = live.get(u.body as usize).copied().flatten()?.0;
                 let (s, linked, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
                 let below = lb.to_world(u.hub).y <= 0.0;
-                let slip = (props_on && linked && !below).then(|| model.slipstream(k, &lb, &s, craft.prop_v[k] + craft.prop_ring[k])).flatten();
+                let slip = (props_on && linked && !below).then(|| model.slipstream(k, &lb, &s, craft.prop_v[k] + craft.prop_ring[k], (!u.airscrew).then(|| lb.dir_to_world(craft.prop_flap[k])))).flatten();
                 if want_debug && craft.in_debug_range {
                     let why = if slip.is_some() {
                         "has a slipstream"
@@ -806,8 +1009,6 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                         "no slipstream: not driven by a shaft"
                     } else if below {
                         "no slipstream: below sea level"
-                    } else if !u.airscrew {
-                        "no slipstream: rotor blades (only propellers have one)"
                     } else {
                         "no slipstream: inflow under 0.5 m/s"
                     };
@@ -817,6 +1018,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             })
             .collect();
         let washes: Vec<crate::physics::model::Slipstream> = slips.iter().flatten().copied().collect();
+        craft.washes = washes.iter().map(|sl| crate::physics::model::Slipstream { hub: mb.to_aero(sl.hub), axis: mb.dir_to_aero(sl.axis), wake: mb.dir_to_aero(sl.wake), ..*sl }).collect();
         let mut forces = model.live_forces(&lbs, main, &mut craft.stall, &ground, &deflect, &washes);
         // Wings and fuselage only: the flight data's lift, drag and coefficients leave out rotor thrust.
         let n_aero = forces.len();
@@ -839,17 +1041,18 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 continue;
             };
             let state = prop_live_state(ptr, u.def.rotor()).map(|(s, linked, hinged)| {
-                let per_nm = model.prop_load(k, s.blades);
-                (s, linked, hinged, per_nm)
+                let load = model.prop_load(k, s.blades, s.length, s.w);
+                (s, linked, hinged, load)
             });
             // Under water (air props only push in air) or folded: the game's own behaviour.
-            let Some((s, linked, _, per_nm)) = state.filter(|_| lb.to_world(u.hub).y > 0.0) else {
+            let Some((s, linked, _, (mass, per_nm, i_phys, i_slot))) = state.filter(|_| lb.to_world(u.hub).y > 0.0) else {
                 prop_loads().remove(&ptr);
+                craft.prop_omega[k] = None;
                 continue;
             };
             // Teetering heads' stabilizer bar (`stabbar`): its tilt from the shaft adds cyclic.
             let (ex, ey, ez) = (lb.dir_to_world(u.ex).norm(), lb.dir_to_world(u.axis).norm(), lb.dir_to_world(u.ez).norm());
-            let bar = (u.def.rotor() && !u.airscrew && crate::physics::prop::Hub::of(u.hub_type) == crate::physics::prop::Hub::Teetering).then(|| {
+            let bar = (u.def.rotor() && !u.airscrew && !u.tail_rotor && crate::physics::prop::Hub::of(u.hub_type) == crate::physics::prop::Hub::Teetering).then(|| {
                 let omega = 2.0 * std::f64::consts::PI * s.w.abs() * u.def.rotation_speed;
                 crate::rotor::stabbar::cyclic(craft.prop_bar[k].step(ey, omega, craft.dt), ex, ez)
             });
@@ -858,10 +1061,17 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             }
             let bar_cyc = bar.unwrap_or([0.0; 2]);
             let flown = crate::physics::model::PropLive { cyclic: [s.cyclic[0] + bar_cyc[0], s.cyclic[1] + bar_cyc[1]], ..s };
-            let mut out = model.prop_live(k, &lb, &flown, craft.prop_v[k] + craft.prop_ring[k], vrs);
-            if !(out.force.len().is_finite() && out.moment.len().is_finite() && out.v_target.is_finite()) {
+            let mut out = model.prop_live_step(k, &lb, &flown, craft.prop_v[k] + craft.prop_ring[k], vrs, Some(lb.dir_to_world(craft.prop_flap[k])), craft.dt);
+            if !(out.force.len().is_finite() && out.moment.len().is_finite() && out.v_target.is_finite() && out.flap.len().is_finite()) {
                 continue;
             }
+            craft.prop_flap[k] = lb.dir_to_aero(out.flap);
+            // The blades' angular acceleration, filtered over 0.05 s (the shaft speed moves in steps).
+            if let Some(prev_w) = craft.prop_omega[k] {
+                let raw = (out.omega - prev_w) / craft.dt.max(1e-4);
+                craft.prop_domega[k] += (craft.dt / 0.05).min(1.0) * (raw - craft.prop_domega[k]);
+            }
+            craft.prop_omega[k] = Some(out.omega);
             // Flap stops: their stiff gyroscopic moment taken implicitly (`model::stops_implicit`).
             let stop = crate::physics::model::stops_implicit(out.stop, out.gyro, model.inertia, |m| mb.axial_to_aero(m), craft.dt);
             out.moment += stop - out.stop;
@@ -919,7 +1129,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     ));
                 }
             }
-            prop_loads().insert(ptr, PropLoad { torque: out.torque, sign: if s.w < 0.0 { -1.0 } else { 1.0 }, per_nm, step });
+            update_prop_load(ptr, PropLoad { torque: out.torque, sign: if s.w < 0.0 { -1.0 } else { 1.0 }, per_nm, step, mass, i_phys, i_slot, prev_next: None });
             // Lead-lag (`lag`): every blade's steady lag under the torque, and the cyclic lag,
             // which the hub's sway drives and which pushes the hub back (ground resonance).
             let lag = match model.prop_lag(k, s.blades, s.length).filter(|_| !u.airscrew) {
@@ -932,7 +1142,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     let flap = if up > 0.1 { out.disc.reject(axis) * (-1.0 / up) } else { V3::ZERO };
                     let f = p.forcing(out.lag_harm, spin, out.omega, out.cone * turn, flap);
                     let v_hub = lb.vel + lb.omega.cross(out.at - lb.com);
-                    let push = craft.prop_lag[k].step(&p, spin, out.omega, v_hub, f, lag0, craft.dt);
+                    let inv_m = crate::rotor::lag::hub_inv_mass(total_mass.max(model.mass), model.inertia, out.at - mb.com, |v| mb.axial_to_aero(v));
+                    let push = craft.prop_lag[k].step(&p, spin, out.omega, v_hub, f, lag0, craft.dt, inv_m);
                     out.force += push;
                     if cfg!(feature = "logging") && step % 60 == 0 && p.whirls() {
                         log_line(&format!(
@@ -972,7 +1183,15 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             // engine or hinge motor holds it); a free rotor just changes speed. A hinge motor only
             // holds the hub's speed: the air never loads the hub, so it reacts with nothing itself.
             // A driven propeller's slipstream swirl hands part of that torque back through the wing and tail.
-            let torque = if linked { out.moment + slips[k].map_or(V3::ZERO, |sl| model.swirl_recovery(&sl, &lbs, &out)) } else { out.moment - out.axial };
+            // A driven mast also carries what speeds the blades up: Q_aero + I·dΩ/dt, so its reaction
+            // on the airframe is −spin·I·dΩ/dt about the axis on top of the air's (out.moment · axis
+            // = −spin·Q_aero). A free rotor's (I·dΩ/dt = −Q_aero) is nothing, as above.
+            let torque = if linked {
+                let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
+                out.moment + slips[k].filter(|_| u.airscrew).map_or(V3::ZERO, |sl| model.swirl_recovery(&sl, &lbs, &out)) - axis * (i_phys * craft.prop_domega[k] * out.spin)
+            } else {
+                out.moment - out.axial
+            };
             forces.push(crate::physics::model::LiveForce { body: u.body as usize, force: out.force, at: out.at, torque });
             prop_out.push((k, out, s.w, craft.prop_peak[k].0));
         }
@@ -1010,12 +1229,70 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             for c in &mut clouds {
                 c.body = bodies.get(c.body).copied().unwrap_or(0);
             }
+            let mut cones = if crate::fx::MACH_CLOUDS.load(Ordering::Relaxed) {
+                crate::fx::mach::mach_cones(&model, &lbs, &forces[..n_aero], rh, craft.dt, &mut craft.mach)
+            } else {
+                craft.mach = Default::default();
+                Vec::new()
+            };
+            for c in &mut cones {
+                c.body = bodies.get(c.body).copied().unwrap_or(0);
+            }
+            // Rotor wash that reaches the ground raises dust, or spray off water.
+            let dust = if crate::fx::DUST.load(Ordering::Relaxed) && physics_scene != 0 {
+                let own_cell = std::cell::OnceCell::new();
+                let own = || own_cell.get_or_init(|| env::own_filter(&model, &lbs, main, &bodies));
+                let mut impacts = Vec::new();
+                for (k, u) in model.props.iter().enumerate() {
+                    // A spinning main rotor's blades stir the ground even at flat pitch, with little downwash:
+                    // (hub, axis, radius, stirred air speed), world.
+                    let idle = (props_on && !u.airscrew && !u.tail_rotor)
+                        .then(|| {
+                            let lb = live.get(u.body as usize).copied().flatten()?.0;
+                            let (s, linked, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
+                            let hub = lb.to_world(u.hub);
+                            let omega = craft.prop_omega[k].unwrap_or(0.0).abs();
+                            let radius = model.prop_geom(k, s.blades, s.length).radius;
+                            let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
+                            let axis = (axis - lb.dir_to_world(craft.prop_flap[k])).norm();
+                            (linked && hub.y > 0.0 && omega > 2.0 && radius > 0.0).then(|| (hub, axis, radius, (0.075 * omega * radius).clamp(0.0, 10.5)))
+                        })
+                        .flatten();
+                    // The blades' stir is only felt hovering or taxiing, not in forward flight.
+                    let idle = idle.map(|(hub, axis, radius, v)| (hub, axis, radius, v * (1.0 - mb.vel.len() / 15.0).clamp(0.0, 1.0)));
+                    let v_idle = idle.map_or(0.0, |i| i.3);
+                    if let Some(sl) = slips[k].filter(|sl| (-sl.wake).y < -0.35 && sl.vi > 3.0) {
+                        if let Some(hit) = env::wash_impact(physics_scene, scene, sl.hub, sl.axis, -sl.wake, sl.radius, (7.0 * sl.radius).clamp(15.0, 50.0), own()) {
+                            impacts.push(crate::fx::dust::WashImpact {
+                                pos: hit.pos,
+                                radius: sl.section(hit.dist).1,
+                                // The induced flow only: the airspeed through the disc never reaches the ground.
+                                speed: sl.induced_at(hit.dist).max(v_idle),
+                                height_ratio: hit.dist / (2.0 * sl.radius),
+                                water: hit.water,
+                                rain,
+                                spin: craft.prop_omega[k].map_or(0.0, |w| w.signum()),
+                                drift: v3(mb.vel.x, 0.0, mb.vel.z),
+                            });
+                        }
+                    } else if let Some((hub, axis, radius, v_idle)) = idle.filter(|i| i.3 > 4.2) {
+                        let hit = env::wash_impact(physics_scene, scene, hub, axis, -axis, radius, (3.0 * radius).clamp(6.0, 20.0), own());
+                        if let Some(hit) = hit.filter(|h| h.dist / (2.0 * radius) < 1.5) {
+                            impacts.push(crate::fx::dust::WashImpact { pos: hit.pos, radius, speed: v_idle, height_ratio: hit.dist / (2.0 * radius), water: hit.water, rain, spin: craft.prop_omega[k].map_or(0.0, |w| w.signum()), drift: v3(mb.vel.x, 0.0, mb.vel.z) });
+                        }
+                    }
+                }
+                craft.dust.step(&impacts, mb.wind, craft.dt)
+            } else {
+                craft.dust.clear();
+                Vec::new()
+            };
             // Every 5 s while a tip condenses: the weather and how big the trails are. Logging
             // builds, every 15 s for a vehicle in flight that does not: why not (host vs client).
             static FX_LOG_MS: AtomicU64 = AtomicU64::new(0);
             let ms = crate::game::editor::now_ms();
             let condensing = vortices.iter().any(|v| crate::fx::condensed_radius(v.gamma, v.core, v.rho, v.dp_sat) > 0.0);
-            let busy = condensing || !clouds.is_empty();
+            let busy = condensing || !clouds.is_empty() || !cones.is_empty();
             let status = cfg!(feature = "logging") && vcom.len() > 30.0;
             if (busy || status) && ms.saturating_sub(FX_LOG_MS.load(Ordering::Relaxed)) > if busy { 5000 } else { 15000 } {
                 FX_LOG_MS.store(ms, Ordering::Relaxed);
@@ -1037,9 +1314,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     .iter()
                     .map(|v| format!("G{:.0} core {:.2} R {:.2}", v.gamma, v.core, crate::fx::condensed_radius(v.gamma, v.core, v.rho, v.dp_sat)))
                     .collect();
-                log_line(&format!("effects: vehicle {id}: fog {fog:.2} rain {rain:.2} humidity {rh:.2} at {:.0} m, {:.0} m/s; tips {tips:?}; {} wing panels condensing", own_com.y, vcom.len(), clouds.len()));
+                log_line(&format!("effects: vehicle {id}: fog {fog:.2} rain {rain:.2} humidity {rh:.2} at {:.0} m, {:.0} m/s; tips {tips:?}; {} wing panels condensing; {} Mach cones", own_com.y, vcom.len(), clouds.len(), cones.len()));
             }
-            if !craft.trails.is_empty() || !clouds.is_empty() {
+            if !craft.trails.is_empty() || !clouds.is_empty() || !cones.is_empty() || !dust.is_empty() {
                 let trails = craft
                     .trails
                     .tips
@@ -1055,10 +1332,12 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     .collect();
                 let mb = model.main_body.min(lbs.len() - 1);
                 let pace = bodies.get(mb).map(|&b| (b, lbs[mb].world_to_grid(lbs[mb].com), lbs[mb].com, lbs[mb].vel));
-                fx_out.push(crate::fx::Snapshot { id, now: craft.trails.now, dt: craft.dt, trails, clouds, pace });
+                fx_out.push(crate::fx::Snapshot { id, now: craft.trails.now, dt: craft.dt, trails, clouds, cones, dust, pace });
             }
         } else {
             craft.trails = crate::fx::Trails::default();
+            craft.mach = Default::default();
+            craft.dust.clear();
         }
         // Only vehicles near the camera's focus; without a camera (none drawn yet) all of them.
         let size = model.grid.dims.iter().map(|&n| n as f64 * 0.25).fold(0.0, f64::max);
@@ -1115,7 +1394,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     force: (o.force, plb.world_dir_to_grid(o.force)),
                     wash: slips[*k].map(|sl| {
                         let flux = crate::physics::model::atmosphere(o.at.y).rho * (sl.v0 + sl.vi) * std::f64::consts::PI * sl.radius * sl.radius;
-                        ((sl.axis, plb.world_dir_to_grid(sl.axis)), [sl.radius, sl.v0, sl.vi, o.spin * o.torque.max(0.0) / flux])
+                        (sl, [plb.world_dir_to_grid(sl.axis), plb.world_dir_to_grid(sl.wake)], o.spin * o.torque.max(0.0) / flux)
                     }),
                 });
             }
@@ -1223,10 +1502,11 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     }
     let mut snap = crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner());
     if stepped || fx_eye.is_none() || st.crafts.is_empty() {
-        *snap = fx_out;
+        snap.retain(|s| sleep_keep.contains(&s.id));
     } else {
-        snap.retain(|s| st.crafts.contains_key(&s.id));
+        snap.retain(|s| st.crafts.contains_key(&s.id) && !sleep_fresh.contains(&s.id));
     }
+    snap.extend(fx_out);
     drop(snap);
     // Built poses: the arrows, the watch camera and the trails place things exactly as the game draws them.
     if want_debug || crate::game::watch::watched().is_some() || fx_eye.is_some() {

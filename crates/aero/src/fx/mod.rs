@@ -9,7 +9,9 @@
 //! pressure drop eases and the trail thins out and ends on its own.
 
 /// The effects' shaders (public for tools/wingsim, which draws them outside the game).
+pub mod dust;
 pub mod glsl;
+pub mod mach;
 pub mod wing;
 #[cfg(windows)]
 pub(crate) mod draw;
@@ -26,6 +28,12 @@ pub static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Display switch: condensation as in humid air whatever the weather.
 pub static ANY_WEATHER: AtomicBool = AtomicBool::new(false);
+
+/// Display switch: vapour cones round the fuselage near Mach 1 (`fx::mach`).
+pub static MACH_CLOUDS: AtomicBool = AtomicBool::new(true);
+
+/// Display switch: dust and spray raised by rotor wash (`fx::dust`).
+pub static DUST: AtomicBool = AtomicBool::new(true);
 
 /// The effects take the air as at most this humid: wetter, the condensation looks overdone.
 pub const MAX_RH: f64 = 0.7;
@@ -490,6 +498,10 @@ pub struct Snapshot {
     pub trails: Vec<(Vec<TrailPoint>, Option<Head>)>,
     /// Wing panels condensing over their suction side (`fx::wing`), bodies as the game's.
     pub clouds: Vec<crate::fx::wing::Cloud>,
+    /// Vapour cones round the fuselage (`fx::mach`), bodies as the game's.
+    pub cones: Vec<crate::fx::mach::MachCone>,
+    /// Rotor wash dust and spray (`fx::dust`), world frame.
+    pub dust: Vec<crate::fx::dust::DustPuff>,
     /// The main body's centre of mass this step (game body, grid-local, world) and its velocity:
     /// where it is drawn tells how many steps the drawn frame is behind this snapshot.
     pub pace: Option<(usize, V3, V3, V3)>,
@@ -502,6 +514,9 @@ impl Snapshot {
     pub fn back_up(&mut self, steps: f64) {
         self.now -= steps * self.dt;
         for c in &mut self.clouds {
+            c.flow -= steps * self.dt * c.speed;
+        }
+        for c in &mut self.cones {
             c.flow -= steps * self.dt * c.speed;
         }
     }
@@ -644,7 +659,7 @@ mod tests {
         for i in 0..30 {
             tr.step(1.0 / 60.0, &[TipVortex { at: crate::math::v3(2.5 * i as f64, 0.0, 0.0), ..v }], 1);
         }
-        let snap = Snapshot { id: 1, now: tr.now, dt: 1.0 / 60.0, trails: vec![(tr.tips[0].iter().copied().collect(), None)], clouds: Vec::new(), pace: None };
+        let snap = Snapshot { id: 1, now: tr.now, dt: 1.0 / 60.0, trails: vec![(tr.tips[0].iter().copied().collect(), None)], clouds: Vec::new(), cones: Vec::new(), dust: Vec::new(), pace: None };
         // Seen from above: the ribbon lies flat in x-z, across z.
         let eye = crate::math::v3(30.0, 100.0, 0.0);
         let mesh = ribbon_mesh(&[snap], eye, 1.0, &|_| None);

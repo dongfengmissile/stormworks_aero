@@ -274,8 +274,9 @@ pub(crate) fn draw_force_arrows_pre_ui(canvas: &mut Canvas, size: [f32; 2]) {
                 canvas.text([at[0] + 1.0, at[1] + 1.0], [0.0, 0.0, 0.0, 0.9], &text);
                 canvas.text(at, [1.0, 0.85, 0.6, 1.0], &text);
             }
-            if let Some((axis, [radius, v0, vi, circ])) = p.wash {
-                draw_propwash(canvas, time, &vp, size, crate::physics::model::Slipstream { hub, axis: dir(axis).norm(), radius, v0, vi }, circ);
+            if let Some((sl, [axis, wake], circ)) = p.wash {
+                let sl = crate::physics::model::Slipstream { hub, axis: dir((sl.axis, axis)).norm(), wake: dir((sl.wake, wake)).norm(), ..sl };
+                draw_propwash(canvas, time, &vp, size, sl, circ);
             }
         }
         let lift = v.arrows.iter().fold(V3::ZERO, |s, a| s + a.lift);
@@ -285,7 +286,7 @@ pub(crate) fn draw_force_arrows_pre_ui(canvas: &mut Canvas, size: [f32; 2]) {
     }
 }
 
-/// A propeller's slipstream (`Slipstream::wash_lines`) through the main camera.
+/// A propeller's or rotor's slipstream (`Slipstream::wash_lines`) through the main camera.
 fn draw_propwash(dl: &mut Canvas, time: f64, vp: &[f64; 16], size: [f32; 2], sl: crate::physics::model::Slipstream, circ: f64) {
     let (mut drawn, mut total) = (0u32, 0u32);
     for (a, b, alpha, thick) in sl.wash_lines(circ, time) {
@@ -300,7 +301,7 @@ fn draw_propwash(dl: &mut Canvas, time: f64, vp: &[f64; 16], size: [f32; 2], sl:
     // One line per ~10 s of drawing: tells "not drawn" from "drawn but hard to see".
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if cfg!(feature = "logging") && CALLS.fetch_add(1, Ordering::Relaxed) % 600 == 0 {
-        log_line(&format!("propwash: {drawn} of {total} segments in view, radius {:.2} m, speeds {:.1} + {:.1} m/s", sl.radius, sl.v0, sl.vi));
+        log_line(&format!("propwash: {drawn} of {total} segments in view, radius {:.2} m, speeds {:.1} + {:.1} m/s, in-plane {:.1} m/s", sl.radius, sl.v0, sl.vi, sl.v_in));
     }
 }
 

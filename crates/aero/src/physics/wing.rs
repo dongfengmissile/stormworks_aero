@@ -145,6 +145,25 @@ pub struct Panel {
     pub foil: usize,
 }
 
+impl Panel {
+    /// Distance from a body-frame point to the panel's nearest cell (a voxel cube; `cell_pos`: a
+    /// cell's centre, body frame), exact for swept, tapered and cranked panels. A panel without
+    /// cells is a flat rectangle: MAC along `u`, `b` along `s`, about its centroid.
+    pub fn distance(&self, p: V3, cell_pos: impl Fn(usize) -> V3) -> f64 {
+        let out = |x: f64, len: f64| (x.abs() - 0.5 * len).max(0.0);
+        if !self.cells.is_empty() {
+            let to_cell = |c: usize| {
+                let d = p - cell_pos(c);
+                v3(out(d.x, VOXEL_M), out(d.y, VOXEL_M), out(d.z, VOXEL_M)).len()
+            };
+            return self.cells.iter().map(|&c| to_cell(c)).fold(f64::INFINITY, f64::min);
+        }
+        let d = p - self.centroid;
+        let (c, s, n) = (out(d.dot(self.u), self.mac), out(d.dot(self.s), self.b), d.dot(self.n));
+        (c * c + s * s + n * n).sqrt()
+    }
+}
+
 /// What makes a cell a wing cell, and the panel it groups into.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {

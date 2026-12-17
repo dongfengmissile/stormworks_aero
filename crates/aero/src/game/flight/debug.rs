@@ -105,9 +105,9 @@ pub(crate) struct PropDebug {
     pub body: usize,
     pub hub: (V3, V3),
     pub force: (V3, V3),
-    /// Slipstream of a propeller under power: thrust axis (world, grid) and
-    /// [disc radius m, flight speed, induced speed m/s, swirl r·vθ m²/s signed by the spin].
-    pub wash: Option<((V3, V3), [f64; 4])>,
+    /// Slipstream of a propeller or rotor under power (world), its `axis` and `wake` in the body's
+    /// grid frame, and its swirl r·vθ (m²/s, signed by the spin).
+    pub wash: Option<(crate::physics::model::Slipstream, [V3; 2], f64)>,
 }
 
 /// Set by the overlay while the flight data window or the arrows are shown.

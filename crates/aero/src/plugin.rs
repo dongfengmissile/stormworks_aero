@@ -43,6 +43,7 @@ fn bootstrap() {
             Err(e) => log_line(&e),
         }
         unsafe {
+            crate::game::lua::install();
             crate::markhooks::install(b"aero\0", None);
             crate::markhooks::tag_player_spawns(crate::marks::with_player_tag);
         }

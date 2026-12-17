@@ -168,6 +168,10 @@ pub const OFF_RENDERER_MAIN_TARGETS: usize = 0x2628;
 pub const OFF_TARGET_WIDTH: usize = 0x2C;
 pub const OFF_TARGET_HEIGHT: usize = 0x30;
 pub const OFF_GBUFFER_DEPTH_TEX: usize = 0x60;
+// The G-buffer's colour attachments: a ring of 12-byte entries (texture id first), its size and head.
+pub const OFF_GBUFFER_ATTACH_RING: usize = 0x48;
+pub const OFF_GBUFFER_ATTACH_CAP: usize = 0x50;
+pub const OFF_GBUFFER_ATTACH_HEAD: usize = 0x54;
 pub const OFF_VIEW_FEED: usize = 0x828;
 pub const OFF_VIEW_EDITOR: usize = 0x83B;
 pub const OFF_VIEW_FOG_DENSITY: usize = 0x770;

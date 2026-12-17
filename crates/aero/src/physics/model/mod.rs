@@ -36,7 +36,7 @@ mod tests;
 pub use atmo::{atmosphere, fan_thrust_lapse, ground_effect, jet_thrust_lapse, measure_step, turboshaft_flow_lapse, Atmo, G, SEA_LEVEL_RHO};
 pub use flex::{FlexFollower, FlexRide};
 pub use detect::{bare_role_blocks, drop_bare_roles, part_kind, wing_hues, PartKind, NUMBERED_HUES, PLAIN_HUES};
-pub use slipstream::{blade_pitch, drawn_pitch, stops_implicit, PropLive, PropOut, PropUnit, Slipstream, BLADE_PITCH_RAD, CYCLIC_RAD, ROTOR_PITCH_DOWN, ROTOR_PITCH_UP};
+pub use slipstream::{blade_pitch, blade_pitch_for, drawn_pitch, drawn_pitch_for, stops_implicit, PropLive, PropOut, PropUnit, Slipstream, BLADE_PITCH_RAD, CYCLIC_RAD, ROTOR_PITCH_DOWN, ROTOR_PITCH_UP, TAIL_ROTOR_PITCH};
 pub use stability::Stability;
 
 use atmo::{body_flow, reynolds_per_m};
@@ -96,6 +96,8 @@ pub struct Designations {
     pub tilts: HashMap<[i32; 3], f64>,
     /// Rotor hub type by position (else auto, `prop::Prop::hub_spring`).
     pub hubs: HashMap<[i32; 3], crate::physics::prop::Hub>,
+    /// Tail rotor head by position (else by blade count, `marks::TailStyle::of`).
+    pub tail_styles: HashMap<[i32; 3], crate::marks::TailStyle>,
     /// Rotor blade stiffness by position, x a typical blade's.
     pub stiffness: HashMap<[i32; 3], f64>,
     /// Rotor lag damping by position, x the hub's own (`lag::Params`).
@@ -610,8 +612,10 @@ impl Model {
                 let pos = v3(c.pos[0] as f64, c.pos[1] as f64, c.pos[2] as f64) * VOXEL_M;
                 let det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]);
                 // A tilted mast turns the shaft and the cyclic axes with it, about its base.
-                let (lo, hi) = crate::marks::MAST_TILT_RANGE;
-                let tilt = des.tilts.get(&c.pos).filter(|_| def.rotor()).map_or(0.0, |&d| d.clamp(lo as f64, hi as f64));
+                // A tail rotor's cant is the same lean over a wider range.
+                let is_tail = crate::marks::tail_rotor(&c.def);
+                let range = if def.rotor() { Some(crate::marks::MAST_TILT_RANGE) } else if is_tail { Some(crate::marks::TAIL_CANT_RANGE) } else { None };
+                let tilt = range.and_then(|(lo, hi)| des.tilts.get(&c.pos).map(|&d| d.clamp(lo as f64, hi as f64))).unwrap_or(0.0);
                 // An Aircraft Propeller's thrust line offset turns it the same way about its base;
                 // the vehicle's up and right in the part frame are columns of `r` (orthogonal).
                 let turn = des.prop_styles.get(&c.pos).filter(|s| (s.side, s.down) != (0, 0) && crate::marks::aircraft_propeller(&c.def)).map(|s| {
@@ -632,7 +636,9 @@ impl Model {
                     ez: grid_to_aero(dir(lean(v3(0.0, 0.0, 1.0)))),
                     spin: if det < 0.0 { -1.0 } else { 1.0 },
                     width: des.widths.get(&c.pos).map_or(1.0, |&w| w.clamp(0.25, 2.0)),
-                    airscrew: def.airscrew,
+                    airscrew: def.airscrew && !is_tail,
+                    tail_rotor: is_tail,
+                    tail_style: des.tail_styles.get(&c.pos).copied(),
                     hub_type: des.hubs.get(&c.pos).copied(),
                     stiffness: des.stiffness.get(&c.pos).map_or(1.0, |&s| s.clamp(crate::marks::BLADE_STIFFNESS_RANGE.0 as f64, crate::marks::BLADE_STIFFNESS_RANGE.1 as f64)),
                     lag_damping: des.lag_damping.get(&c.pos).map_or(1.0, |&d| d.clamp(crate::marks::LAG_DAMPING_RANGE.0 as f64, crate::marks::LAG_DAMPING_RANGE.1 as f64)),
@@ -794,8 +800,8 @@ impl Model {
     /// metres, y up. Returns forces at world points and torques, per body.
     /// `ground[i]`: ground-effect factor φ of panel i (1 = none, see `ground_effect`); empty = no ground effect.
     /// `deflect`: live control deflection per panel, radians (empty = none).
-    /// `slips`: propeller slipstreams. A panel's cells inside one meet its faster air (strip theory by
-    /// the share of cells inside), so a tail in the propwash steers before the aeroplane moves.
+    /// `slips`: propeller and rotor slipstreams. A panel's cells inside one meet its faster air (strip
+    /// theory by the share of cells inside), so a tail in the propwash steers before the aeroplane moves.
     pub fn live_forces(&self, bodies: &[LiveBody], main: usize, stall: &mut [f64], ground: &[f64], deflect: &[f64], slips: &[Slipstream]) -> Vec<LiveForce> {
         let Some(mb) = bodies.get(main) else {
             return Vec::new();
@@ -807,8 +813,9 @@ impl Model {
         let v_main = air(mb, com_w);
         let speed = v_main.len();
         let owner: Vec<usize> = self.panels.iter().map(|p| self.panel_body(p).min(bodies.len().saturating_sub(1))).collect();
-        // Per panel: the extra speed along each propeller's axis that gives its mix of free and
-        // slipstream air the right dynamic pressure, q = (1 − φ)·q_free + φ·q_slip.
+        // Per panel: the extra speed along each disc's axis that gives its mix of free and
+        // slipstream air the right dynamic pressure, q = (1 − φ)·q_free + φ·q_slip. Only the axial
+        // part: the in-plane flow of a skewed rotor wake is already in the panel's own air.
         let mut wash = vec![V3::ZERO; self.panels.len()];
         for sl in slips {
             for ((p, &b), w) in self.panels.iter().zip(&owner).zip(&mut wash).filter(|((p, _), _)| !p.cells.is_empty()) {

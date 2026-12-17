@@ -31,6 +31,10 @@ pub struct Prop {
     /// Propeller: twisted to a constant-pitch helix through the 0.75 R angle, rigid hub.
     /// Rotor (false): linearly twisted blades (`ROTOR_TWIST`) that flap.
     pub propeller: bool,
+    /// Tail rotor: untwisted rotor blades, so pitch either way thrusts alike.
+    pub tail_rotor: bool,
+    /// Pitch-flap coupling tan δ₃: a blade flapped up by β loses `delta3 · β` of pitch (0: none).
+    pub delta3: f64,
     /// Rotor hub type (None: auto, `Prop::hub_spring`).
     pub hub_type: Option<Hub>,
     /// Blade bending stiffness, x a typical blade's (`marks::BLADE_STIFFNESS_RANGE`): a hingeless
@@ -304,11 +308,15 @@ fn stall_angle(foil: usize, mach: f64) -> (f64, f64, f64) {
     (-f.camber_aoa(), slope, cl_max(foil, mach) / slope)
 }
 
-/// Section maximum lift at `mach`: falls above Mach 0.3, a third as fast as on a 2-D NACA 0012
-/// (McCroskey) since spinning blades hold their lift: NACA TR 684 measures only a 3-5 % static
-/// thrust-per-power loss at 20° blade angle from tip Mach 0.5 to 0.7.
+/// Section maximum lift at `mach`. Symmetric sections (rotor blades' NACA 0012) lose it from Mach
+/// 0.22 to the leading-edge shock stall, as NASA TP-2828 measures on the NACA 0012 (stall a few
+/// degrees earlier by Mach 0.45). Cambered propeller sections fall above Mach 0.3, a third as fast,
+/// since spinning blades hold their lift: NACA TR 684 measures only a 3-5 % static thrust-per-power
+/// loss at 20° blade angle from tip Mach 0.5 to 0.7.
 fn cl_max(foil: usize, mach: f64) -> f64 {
-    AEROFOILS[foil.min(AEROFOILS.len() - 1)].cl_max * (1.0 - 0.35 * (mach - 0.3).max(0.0)).max(0.5)
+    let f = &AEROFOILS[foil.min(AEROFOILS.len() - 1)];
+    let fall = if f.cl0 == 0.0 { (1.0 - 1.15 * (mach - 0.22).max(0.0)).clamp(0.45, 1.0) } else { (1.0 - 0.35 * (mach - 0.3).max(0.0)).clamp(0.5, 1.0) };
+    f.cl_max * fall
 }
 
 /// Section lift and drag coefficients at any angle (rad, wrapped), Mach and Reynolds number:
@@ -336,9 +344,11 @@ pub fn section(foil: usize, alpha: f64, mach: f64, re: f64) -> (f64, f64) {
     } else {
         2.0 * s * c
     };
-    // Drag: the section's own below the stall, a flat plate's past it, blended over 4°.
+    // Drag: the section's own below the stall, a flat plate's past it, blended over 4°. As the lift
+    // rounds off the flow separates: the lift lost against the attached flow's leaves as pressure drag.
     let w = ((ae.abs() - stall) / (4f64).to_radians()).clamp(0.0, 1.0);
-    let mut cd = cd0 + 0.01 * cl * cl * (1.0 - w) + (2.0 * s * s + cd0) * w;
+    let cd_sep = (attached.abs() - cl.abs()).max(0.0) * ae.abs().sin();
+    let mut cd = cd0 + (0.01 * cl * cl + cd_sep) * (1.0 - w) + (2.0 * s * s + cd0) * w;
     // Drag divergence (Korn), then wave drag past Mach 1.
     let mdd = f.kappa - f.t_c - cl.abs() / 10.0;
     if mach > mdd {
@@ -424,7 +434,7 @@ impl Prop {
     /// along that axis, m/s² (9.81 for an upright shaft). A slow rotor's blades droop to the stops
     /// and sag. Propellers: 0.
     pub fn coning(&self, thrust: f64, omega: f64, g_axial: f64) -> f64 {
-        if self.propeller || self.blades == 0 || !(self.radius > 0.0) {
+        if self.propeller || self.tail_rotor || self.blades == 0 || !(self.radius > 0.0) {
             return 0.0;
         }
         let r = self.radius;
@@ -444,7 +454,7 @@ impl Prop {
     /// hingeless hub; on the others the hub turns them through the rest down to the droop stop,
     /// and they bow `BOW / stiffness` of it and sag past the stop.
     pub fn bend_of(&self, beta: f64) -> f64 {
-        if self.propeller {
+        if self.propeller || self.tail_rotor {
             0.0
         } else if Hub::of(self.hub_type) == Hub::Hingeless {
             beta
@@ -455,7 +465,9 @@ impl Prop {
     }
 
     fn twist(&self, r: f64) -> f64 {
-        if self.propeller {
+        if self.tail_rotor {
+            0.0
+        } else if self.propeller {
             prop_twist(r, self.radius)
         } else {
             rotor_twist(r, self.radius, self.hub)
@@ -468,8 +480,17 @@ impl Prop {
     /// is taken in that plane. Cyclic in hover then only tilts the disc (no torque of its own, NACA
     /// TN 2990 / Johnson), forward flight flaps the disc back, and a turning shaft drags it behind.
     pub fn forces(&self, f: &PropFlow, v: f64) -> PropForce {
+        self.forces_lagged(f, v, None, 0.0).0
+    }
+
+    /// `forces` with the rotor's tip-path plane as a first-order state: from `prev_tilt` (world,
+    /// the tilt the last step returned) it moves toward the quasi-steady tilt over the flapping time
+    /// constant, 16/(γΩ) plus the inflow's lag, and not at once. The moment the air puts on a disc
+    /// still on its way goes into flapping it; the airframe gets the hub spring's and the stops'.
+    /// None or `dt` 0 (and propellers): the quasi-steady disc. Returns the forces and the tilt.
+    pub fn forces_lagged(&self, f: &PropFlow, v: f64, prev_tilt: Option<V3>, dt: f64) -> (PropForce, V3) {
         if self.radius <= self.hub || self.blades == 0 || f.rho <= 0.0 {
-            return PropForce::default();
+            return (PropForce::default(), V3::ZERO);
         }
         let ax = f.axis.norm();
         if self.propeller {
@@ -481,7 +502,7 @@ impl Prop {
                 h = h * 0.3 + o.moment.reject(ax) * 0.7;
                 o = self.blades_in(f, ax, f.cyclic, v, h);
             }
-            return o;
+            return (o, V3::ZERO);
         }
         // The spinning blades' angular momentum turns with the shaft only if the air pushes it round:
         // the disc's moment balance is aero = dH/dt + hub, dH/dt = I·Ω·spin·(ω × axis) (I = N·I_b),
@@ -497,9 +518,11 @@ impl Prop {
         // Blades in the plane tilted by `t`: their flapping speed along their path takes
         // `spin · (t × ax)` off the cyclic pitch (in hover the disc follows the cyclic exactly). The air
         // carries the disc's whole moment, precession and hub spring: that sets the inflow gradient.
+        // A blade at r̂ is flapped up by r̂·t, and δ₃ takes `delta3` of that off its pitch.
         let tilted = |t: V3| {
             let a = (ax - t).norm();
-            let mut o = self.blades_in(f, a, (f.cyclic - t.cross(ax) * f.spin).reject(a), v, precess + hub_moment(t));
+            let cyc_eff = (f.cyclic - t.cross(ax) * f.spin - t * self.delta3).reject(a);
+            let mut o = self.blades_in(f, a, cyc_eff, v, precess + hub_moment(t));
             o.axis = a;
             o
         };
@@ -507,9 +530,7 @@ impl Prop {
         let resid = |o: &PropForce, t: V3| (o.moment - precess - hub_moment(t)).reject(o.axis);
         let rigid = tilted(V3::ZERO);
         let m0 = resid(&rigid, V3::ZERO);
-        if !(m0.len() > 1e-6 * (1.0 + rigid.torque.abs() + rigid.thrust.abs() * self.radius)) {
-            return rigid;
-        }
+        let solve = m0.len() > 1e-6 * (1.0 + rigid.torque.abs() + rigid.thrust.abs() * self.radius);
         // Solve resid(t) = 0 for the tilt in the shaft plane (basis e1, e2) inside the flap stops
         // (`MAX_FLAP`): Newton's method with a finite-difference Jacobian and a backtracking line
         // search, from the best of the rigid disc and two linear guesses. Until 2026-12 this was
@@ -527,8 +548,10 @@ impl Prop {
         // Linear model resid ≈ m0 − spin·k·t − k_hub·(t × ax): a moment m flaps the disc a quarter
         // turn later (k the blades' aerodynamic flap stiffness, lift slope 2π), the hub spring holds
         // it ([[−spin·k, −k_hub], [k_hub, −spin·k]] in (e1, e2)); a stopped rotor's stops are most of it.
-        let det = k * k + k_hub * k_hub;
-        let jinv = [[-f.spin * k / det, k_hub / det], [-k_hub / det, -f.spin * k / det]];
+        // δ3 holds it like a hub spring of `delta3·k`.
+        let kh = k_hub + self.delta3 * k;
+        let det = k * k + kh * kh;
+        let jinv = [[-f.spin * k / det, kh / det], [-kh / det, -f.spin * k / det]];
         let lin = |m: [f64; 2]| [-(jinv[0][0] * m[0] + jinv[0][1] * m[1]), -(jinv[1][0] * m[0] + jinv[1][1] * m[1])];
         let stops = |t: [f64; 2]| {
             let len = norm2(t);
@@ -548,7 +571,7 @@ impl Prop {
         // The disc that follows the cyclic (t × ax = spin·cyclic) and the linear step from the rigid disc.
         let follow = to2(ax.cross(f.cyclic) * f.spin);
         let lin0 = lin(m);
-        for guess in [lin0, follow] {
+        for guess in [lin0, follow].into_iter().filter(|_| solve) {
             let g = stops(guess);
             let (gm, go) = eval(g);
             if norm2(gm) < norm2(m) {
@@ -556,7 +579,7 @@ impl Prop {
             }
         }
         for _ in 0..10 {
-            if norm2(m) < tol {
+            if !solve || norm2(m) < tol {
                 break;
             }
             // Jacobian by forward differences (the linear model's where they degenerate).
@@ -586,14 +609,34 @@ impl Prop {
                 break;
             }
         }
+        let tv_eq = e1 * t[0] + e2 * t[1];
+        if let Some(prev) = prev_tilt.filter(|_| dt > 0.0) {
+            let tau_flap = (16.0 / (LOCK_NUMBER * f.omega.max(1.0)) + 0.03).clamp(0.04, 0.22);
+            let mut tv = (prev + (tv_eq - prev) * (dt / tau_flap).min(1.0)).reject(ax);
+            if tv.len() > MAX_FLAP {
+                tv = tv * (MAX_FLAP / tv.len());
+            }
+            // The blades' 1/rev drag torque at the equilibrium tilt: the flapping lag's transient
+            // would otherwise drive the lead-lag whirl through `lag_harm`.
+            let eq_lag_harm = o.lag_harm;
+            let mut o = tilted(tv);
+            o.lag_harm = eq_lag_harm;
+            let stop = if tv.len() > 0.999 * MAX_FLAP { resid(&o, tv) } else { V3::ZERO };
+            o.moment = ax * o.moment.dot(o.axis) + hub_moment(tv) + stop;
+            o.stop = stop;
+            return (o, tv);
+        }
+        if !solve {
+            return (o, tv_eq);
+        }
         let capped = (t[0] * t[0] + t[1] * t[1]).sqrt() > 0.999 * MAX_FLAP && (m[0] * m[0] + m[1] * m[1]).sqrt() >= tol;
-        let tv = e1 * t[0] + e2 * t[1];
+        let tv = tv_eq;
         // The airframe gets the hub spring's moment; at the flap stops (`MAX_FLAP`) also what they hold.
         let stop = if capped { e1 * m[0] + e2 * m[1] } else { V3::ZERO };
         // The air's torque about the disc reaches the airframe about the shaft.
         o.moment = ax * o.moment.dot(o.axis) + hub_moment(tv) + stop;
         o.stop = stop;
-        o
+        (o, tv)
     }
 
     /// The spinning blades' gyroscopic stiffness, N·m per rad/s of shaft turn (N·I_b·Ω): the
@@ -712,8 +755,10 @@ impl Prop {
         let sign = out.thrust.signum();
         let climb = -f.air.dot(ax) * sign;
         let vx = f.air.reject(ax).len();
-        let (vb, depth) = induced(climb / vh, vx / vh, false);
-        let vt = if vrs { induced(climb / vh, vx / vh, true).0 } else { vb };
+        let (vb, depth_raw) = induced(climb / vh, vx / vh, false);
+        let main_rotor = !self.propeller && !self.tail_rotor;
+        let depth = if main_rotor { depth_raw } else { 0.0 };
+        let vt = if vrs && main_rotor { induced(climb / vh, vx / vh, true).0 } else { vb };
         let base = sign * KAPPA * vb * vh;
         // Momentum inflow: Pitt-Peters' mean mode, apparent mass (8/3)ρR³ (0.637 of the sphere's, as
         // Carpenter & Fridovich NACA TN 3044 measured), over the mass-flow parameter V_eff (2v in hover,
@@ -746,7 +791,7 @@ mod tests {
     use crate::math::v3;
 
     fn prop() -> Prop {
-        Prop { radius: 1.0, hub: 0.15, chord: 0.12, blades: 3, foil: 2, propeller: true, hub_type: None, stiffness: 1.0 }
+        Prop { radius: 1.0, hub: 0.15, chord: 0.12, blades: 3, foil: 2, propeller: true, tail_rotor: false, delta3: 0.0, hub_type: None, stiffness: 1.0 }
     }
     fn flow(omega: f64, pitch_deg: f64, air: V3) -> PropFlow {
         PropFlow { axis: v3(1.0, 0.0, 0.0), spin: 1.0, omega, pitch: pitch_deg.to_radians(), cyclic: V3::ZERO, air, rate: V3::ZERO, rho: 1.225, a: 340.0 }
@@ -769,7 +814,7 @@ mod tests {
         // at 0.75 R, CT, CP). The model blade is 12 % more solid (sigma 0.14 vs 0.125), so CT is
         // compared at x1.12. Thrust levels off past the stall (~17.5°) while power keeps rising.
         const MEASURED: [(f64, f64, f64); 6] = [(10.0, 0.098, 0.025), (15.0, 0.133, 0.052), (20.0, 0.148, 0.098), (25.0, 0.157, 0.148), (30.0, 0.160, 0.195), (35.0, 0.163, 0.245)];
-        let g = Prop { radius: 1.44, hub: 0.2, chord: 0.212, blades: 3, foil: 2, propeller: true, hub_type: None, stiffness: 1.0 };
+        let g = Prop { radius: 1.44, hub: 0.2, chord: 0.212, blades: 3, foil: 2, propeller: true, tail_rotor: false, delta3: 0.0, hub_type: None, stiffness: 1.0 };
         let n = 0.5 * 340.0 / (2.0 * PI * 1.44);
         let d = 2.88f64;
         for (beta, ct_m, cp_m) in MEASURED {
@@ -789,7 +834,7 @@ mod tests {
     fn zero_thrust_speed_matches_naca_tr_640() {
         // NACA TR 640 fig. 9 (same 3-blade 5868-9 in the wind tunnel): V/nD where thrust reaches
         // zero, per blade angle at 0.75 R.
-        let g = Prop { radius: 1.44, hub: 0.2, chord: 0.212, blades: 3, foil: 2, propeller: true, hub_type: None, stiffness: 1.0 };
+        let g = Prop { radius: 1.44, hub: 0.2, chord: 0.212, blades: 3, foil: 2, propeller: true, tail_rotor: false, delta3: 0.0, hub_type: None, stiffness: 1.0 };
         let n = 0.5 * 340.0 / (2.0 * PI * 1.44);
         let d = 2.88f64;
         for (beta, j0_m) in [(15.0f64, 0.82), (25.0, 1.28), (35.0, 1.78), (45.0, 2.65)] {
@@ -877,7 +922,7 @@ mod rotors {
     use crate::math::v3;
 
     fn rotor() -> Prop {
-        Prop { radius: 4.0, hub: 0.3, chord: 0.25, blades: 3, foil: 4, propeller: false, hub_type: None, stiffness: 1.0 }
+        Prop { radius: 4.0, hub: 0.3, chord: 0.25, blades: 3, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: None, stiffness: 1.0 }
     }
     fn flow(omega: f64, pitch_deg: f64, air: V3) -> PropFlow {
         PropFlow { axis: v3(0.0, 0.0, 1.0), spin: 1.0, omega, pitch: pitch_deg.to_radians(), cyclic: V3::ZERO, air, rate: V3::ZERO, rho: 1.225, a: 340.0 }
@@ -953,7 +998,7 @@ mod rotors {
     /// zero): at μ ≈ 0.75 the flapped, half-stalled disc can touch zero without settling.
     #[test]
     fn autorotation() {
-        let r = Prop { radius: 4.0, hub: 0.3, chord: 0.2, blades: 2, foil: 4, propeller: false, hub_type: Some(Hub::Teetering), stiffness: 1.0 };
+        let r = Prop { radius: 4.0, hub: 0.3, chord: 0.2, blades: 2, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: Some(Hub::Teetering), stiffness: 1.0 };
         let at = |omega: f64| {
             let (f, _) = r.trim(
                 &PropFlow {
@@ -1022,7 +1067,7 @@ mod rotors {
         // Prouty: the tip-path plane lags the shaft by 16·q/(γΩ); a teetering rotor passes no moment to
         // the hub. The wake's first-harmonic inflow lowers the effective Lock number to
         // γ* = γ / (1 + σa/(16λ)) (Johnson, Helicopter Theory, quasi-static inflow), so the lag grows.
-        let r = Prop { radius: 4.0, hub: 0.3, chord: 0.2, blades: 2, foil: 4, propeller: false, hub_type: Some(Hub::Teetering), stiffness: 1.0 };
+        let r = Prop { radius: 4.0, hub: 0.3, chord: 0.2, blades: 2, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: Some(Hub::Teetering), stiffness: 1.0 };
         let (omega, q) = (35.0, 0.2);
         let (still, v) = r.trim(&flow(omega, 8.0, V3::ZERO), false);
         let (o, _) = r.trim(&PropFlow { rate: v3(q, 0.0, 0.0), ..flow(omega, 8.0, V3::ZERO) }, false);
@@ -1062,6 +1107,52 @@ mod rotors {
         }
     }
 
+    /// Cyclic reversed in one step: the lagged disc is still tilted the old way, so the blades meet
+    /// twice the cyclic against it and the shaft takes a torque spike the quasi-steady disc (which
+    /// follows the cyclic at once, for free) never shows. A step longer than the flapping time
+    /// constant lands on the quasi-steady disc.
+    #[test]
+    fn reversed_cyclic_spikes_the_torque_while_the_disc_catches_up() {
+        let r = Prop { hub_type: Some(Hub::Hingeless), ..rotor() };
+        let cyc = |c: f64| PropFlow { cyclic: v3(0.0, 0.0, 1.0).cross(v3(1.0, 0.0, 0.0)) * c, ..flow(35.0, 10.0, V3::ZERO) };
+        let (_, v) = r.trim(&cyc(0.1), false);
+        let (_, before) = r.forces_lagged(&cyc(0.1), v, None, 0.0);
+        let steady = r.forces(&cyc(-0.1), v);
+        let (eq, t_eq) = r.forces_lagged(&cyc(-0.1), v, None, 0.0);
+        let (lagged, t) = r.forces_lagged(&cyc(-0.1), v, Some(before), 1.0 / 60.0);
+        println!("tilt before {before:?} lagged {t:?} steady {t_eq:?}; torque steady {:.0} lagged {:.0}, hub moment steady {:?} lagged {:?}", steady.torque, lagged.torque, steady.moment, lagged.moment);
+        assert_eq!(steady.torque, eq.torque);
+        // The tilt is what the normal leans away from (normal = axis − t): leaning +x, t.x < 0.
+        assert!(before.x < -0.05 && t_eq.x > 0.05, "{before:?} {t_eq:?}");
+        assert!(t.x > before.x && t.x < 0.0, "{t:?}");
+        assert!(lagged.torque > 1.1 * steady.torque, "{} vs {}", lagged.torque, steady.torque);
+        // The hub spring still holds the old tilt: its moment points the old way.
+        assert!(lagged.moment.y * steady.moment.y < 0.0, "{:?} vs {:?}", lagged.moment, steady.moment);
+        let (settled, t1) = r.forces_lagged(&cyc(-0.1), v, Some(before), 1.0);
+        assert!((t1 - t_eq).len() < 1e-9 && (settled.torque - steady.torque).abs() < 1e-6 * steady.torque.abs());
+    }
+
+    /// NACA 0012 at Mach 0.45 stalls earlier than at 0.2 (NASA TP-2828), and as its lift rounds off
+    /// before the stall it pays the separated flow's drag; the cambered propeller section keeps its
+    /// Mach 0.3 maximum.
+    #[test]
+    fn naca_0012_stalls_early_at_mach_045() {
+        let (_, _, slow) = stall_angle(4, 0.2);
+        let (_, _, fast) = stall_angle(4, 0.45);
+        println!("stall {:.1} deg at M 0.2, {:.1} deg at M 0.45; cl_max {:.2}", slow.to_degrees(), fast.to_degrees(), cl_max(4, 0.45));
+        assert!(fast < 0.75 * slow && fast.to_degrees() > 8.0, "{} vs {}", fast.to_degrees(), slow.to_degrees());
+        assert!((cl_max(4, 0.45) / cl_max(4, 0.0) - (1.0 - 1.15 * 0.23)).abs() < 1e-12);
+        assert_eq!(cl_max(2, 0.3), cl_max(2, 0.0));
+        // Just short of the stall: more drag than the attached polar's 0.01·cl².
+        let a = 0.95 * fast;
+        let (cl, cd) = section(4, a, 0.45, 3e6);
+        let cd0 = 2.0 * skin_friction(3e6, 0.45) * AEROFOILS[4].form_factor();
+        let (_, slope, _) = stall_angle(4, 0.45);
+        let sep = (slope * a - cl) * a.sin();
+        println!("alpha {:.1} deg: cl {cl:.3} cd {cd:.4} (separation {sep:.4})", a.to_degrees());
+        assert!(sep > 0.01 && (cd - (cd0 + 0.01 * cl * cl + sep)).abs() < 1e-9, "{cd} {sep}");
+    }
+
     /// A stopped or barely turning rotor sits on its stops: a breeze or the cyclic barely tilts it
     /// (it used to flap onto `MAX_FLAP` and flip between the stops), and by a few rad/s the disc
     /// follows the cyclic again.
@@ -1090,6 +1181,34 @@ mod rotors {
         let a1 = 2.0 * mu * (4.0 / 3.0 * 8f64.to_radians() - lam) / (1.0 - mu * mu / 2.0);
         println!("flapback {back:.3} rad, hinged-rotor estimate {a1:.3}");
         assert!(back > 0.4 * a1 && back < 2.5 * a1);
+    }
+
+    /// A tail rotor's untwisted symmetric blades thrust alike either way, and δ₃ holds its disc
+    /// closer to the shaft in edgewise flight.
+    #[test]
+    fn tail_rotor_delta3_reduces_flapping_and_is_symmetric() {
+        let tail = |delta3: f64| Prop { radius: 1.2, hub: 0.15, chord: 0.18, blades: 2, foil: 4, propeller: false, tail_rotor: true, delta3, hub_type: Some(Hub::Teetering), stiffness: 1.0 };
+        let omega = 150.0;
+        let r = tail(1.0);
+        for air in [V3::ZERO, v3(-30.0, 0.0, 0.0)] {
+            let up = r.trim(&flow(omega, 15.0, air), false).0.thrust;
+            let down = r.trim(&flow(omega, -15.0, air), false).0.thrust;
+            println!("air {air:?}: thrust {up:.1} / {down:.1}");
+            assert!(up > 100.0 && (up + down).abs() < 1e-4 * up, "{up} vs {down}");
+        }
+        let flap = |p: &Prop| {
+            let (o, _) = p.trim(&flow(omega, 15.0, v3(-40.0, 0.0, 0.0)), false);
+            o.axis.reject(v3(0.0, 0.0, 1.0)).len()
+        };
+        let (free, coupled) = (flap(&tail(0.0)), flap(&r));
+        println!("edgewise flapping: delta3 0 {free:.4} rad, delta3 1 {coupled:.4} rad");
+        assert!(coupled < 0.8 * free, "{coupled} vs {free}");
+        // Tail rotors do not enter vortex ring state.
+        let desc = flow(omega, 15.0, v3(8.0, 0.0, 0.0));
+        let (df, _) = r.trim(&desc, true);
+        let q = r.inflow(&desc, &df, 0.0, true);
+        assert_eq!(q.ring, 0.0);
+        assert_eq!(q.depth, 0.0);
     }
 
     /// Inflow follows thrust in a fraction of a second (Pitt-Peters: 0.21·R/v in hover; NACA TN 3044

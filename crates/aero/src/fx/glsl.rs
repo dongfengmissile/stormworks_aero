@@ -210,6 +210,146 @@ void main() {
 }
 ");
 
+/// Floats per vertex attribute of a vapour cone's box (`fx::mach::ConeVertex`).
+pub const CONE_ATTRS: [usize; 8] = [4, 3, 3, 3, 3, 4, 4, 2];
+
+pub const CONE_VERTEX: &str = "#version 330
+layout(location = 0) in vec4 pos; // camera-relative, and 1 when the camera is in the box
+layout(location = 1) in vec3 centre;
+layout(location = 2) in vec3 ax_f;
+layout(location = 3) in vec3 ax_1;
+layout(location = 4) in vec3 ax_2;
+layout(location = 5) in vec4 geom;
+layout(location = 6) in vec4 look;
+layout(location = 7) in vec2 flow;
+uniform mat4 view_proj;
+out vec3 v_rel;
+out float v_w;
+flat out vec3 f_c, f_f, f_1, f_2;
+flat out vec4 f_geom, f_look;
+flat out vec2 f_flow;
+void main() {
+    gl_Position = view_proj * vec4(pos.xyz, 1.0);
+    v_w = gl_Position.w;
+    v_rel = pos.xyz;
+    f_c = centre; f_f = ax_f; f_1 = ax_1; f_2 = ax_2;
+    f_geom = geom; f_look = look; f_flow = flow;
+}
+";
+
+// A vapour cone (`fx::mach`): the camera ray marched through its box, in the cone's frame (x, y
+// across the axis, z forward along the flight path from the shock's foot on the axis).
+pub const CONE_FRAGMENT: &str = concat!("#version 330
+in vec3 v_rel;
+in float v_w;
+flat in vec3 f_c, f_f, f_1, f_2; // shock base centre (camera-relative), flight path and cross axes
+flat in vec4 f_geom; // r_inner, r_outer, length (m), shock sweep (m aft per m out)
+flat in vec4 f_look; // leading edge exponent, evaporation length (m), extinction per unit excess (1/m), strength
+flat in vec2 f_flow; // air flowed past (m), seed
+uniform sampler2D gdepth;
+uniform vec2 target_size;
+uniform float fog_density;
+out vec4 color_out;
+", noise_glsl!(), scene_w_glsl!(), light_glsl!(), "
+// Three 2D noises across each other: smooth in 3D, and fed points round the axis (not angles), no seam.
+float n3(vec3 p) {
+    return (noise(p.xy) + noise(p.yz + 17.3) + noise(p.zx + 41.7)) * (1.0 / 3.0);
+}
+
+// The air crosses the cold zone in milliseconds: droplet growth, not the excess vapour, bounds how
+// much condenses. Extinction saturates at `cap` (at most 1/m, less across a wide cone so a grazing
+// look through it stays at an optical depth of about 4), so humid air at sea level reads as a dense
+// veil rather than a white wall, and cold thin air (little to condense) stays faint.
+float grown(float e, float cap) {
+    return e / (1.0 + e / cap);
+}
+
+// World up in the cone's cross axes, and how far it leans out of their plane.
+vec2 g_up;
+float g_upk;
+
+// Extinction at p (cone frame), 1/m, and the optical depth of the cone above it.
+vec2 density(vec3 p) {
+    float ri = f_geom.x, ro = f_geom.y, len = f_geom.z, sw = f_geom.w;
+    float r = length(p.xy);
+    if (r > ro || r < 0.5 * ri) return vec2(0.0);
+    // Where round the axis, as a point on the unit circle: no seam where the angle wraps.
+    vec2 cs = p.xy / max(r, 1e-4);
+    float seed = f_flow.y;
+    // Fixed to the air streaming aft past the standing shock.
+    float za = p.z + f_flow.x;
+    // Past Mach 1 a clean cone; below it ragged and billowing.
+    float crisp = smoothstep(0.12, 0.6, sw);
+    // The shock's foot: swept back to the Mach angle, wavering a little round the axis.
+    float zs = -sw * r + mix(0.08, 0.03, crisp) * ro * (n3(vec3(cs * 2.5 + seed, r * 0.6 + f_flow.x * 0.004)) - 0.5);
+    if (p.z < zs - 3.0 * f_look.y || p.z > zs + 1.3 * len) return vec2(0.0);
+    float u = clamp((r - ri) / max(ro - ri, 0.1), 0.0, 1.0);
+    float billow = mix(0.25, 0.08, crisp) * (2.0 * n3(vec3(cs * 3.0 + seed, za * 0.5)) - 1.0);
+    float zf = zs + len * pow(max(1.0 - u, 0.0), f_look.x) * (1.0 + billow);
+    if (p.z > zf) return vec2(0.0);
+    // Sharp behind the shock (the droplets evaporate in its heat), soft towards the leading edge.
+    float rear = p.z < zs ? exp(-(zs - p.z) / max(f_look.y, 0.01)) : 1.0;
+    float lead = smoothstep(0.0, 0.5, (zf - p.z) / max(zf - zs, 1e-3));
+    // Drop past saturation: falls off outward from the body, to none at r_outer.
+    float ex = min(ro * ro / max(r * r, ri * ri) - 1.0, 3.0) * smoothstep(0.5 * ri, ri, r);
+    // Radial streaks and lumps riding the flow; the noise only thins it.
+    float rays = n3(vec3(cs * 7.0 + seed, za * 0.15));
+    float lumps = n3(vec3(p.xy * 1.2, za * 1.2));
+    float tex = mix(mix(0.35, 1.0, 0.5 * (rays + lumps)), mix(0.6, 1.0, rays), crisp);
+    float k = f_look.z * f_look.w;
+    float cap = min(1.0, 3.0 / ro);
+    float e = grown(k * ex * rear * lead * tex, cap);
+    // Shade: the chord straight up out of the cone's radius, through mist of about unit excess.
+    float b = dot(p.xy, g_up);
+    float up = (-b + sqrt(max(ro * ro - (r * r - b * b), 0.0))) / g_upk;
+    // Few droplets show just past the threshold: it fades in rather than switching on.
+    return vec2(e * e / (e + 0.25 * cap), 0.5 * grown(k, cap) * up);
+}
+
+void main() {
+    float tf = length(v_rel);
+    vec3 dir = v_rel / tf;
+    float w_per_m = v_w / tf; // view depth per metre along the ray
+    float scene_t = scene_w() / w_per_m;
+    // The ray in the cone's frame through the box (as `fx::mach::cone_mesh`), up to the scene.
+    vec3 o = -vec3(dot(f_c, f_1), dot(f_c, f_2), dot(f_c, f_f));
+    vec3 d = vec3(dot(dir, f_1), dot(dir, f_2), dot(dir, f_f));
+    float ro = f_geom.y;
+    float margin = 3.0 * f_look.y + 0.05 * ro;
+    vec3 lo = vec3(-ro, -ro, -f_geom.w * ro - margin), hi = vec3(ro, ro, 1.35 * f_geom.z + margin);
+    vec3 sd = vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
+    vec3 ta = (lo - o) / sd, tb = (hi - o) / sd;
+    vec3 tn = min(ta, tb), tx = max(ta, tb);
+    float t0 = max(max(max(tn.x, tn.y), tn.z), 0.0);
+    float t1 = min(min(min(tx.x, tx.y), tx.z), scene_t);
+    if (t1 <= t0) discard;
+    vec2 up = vec2(f_1.y, f_2.y);
+    g_upk = max(length(up), 0.2);
+    g_up = length(up) > 1e-4 ? normalize(up) : vec2(0.0, 1.0);
+    float N = clamp(ceil((t1 - t0) / max(0.06 * ro, 0.08)), 8.0, 32.0);
+    float dt = (t1 - t0) / N;
+    float j = hash(gl_FragCoord.xy);
+    // Front to back; mist with more mist over it is in its shade.
+    vec3 col = vec3(0.0);
+    float trans = 1.0;
+    for (int i = 0; i < 32; i++) {
+        if (float(i) >= N) break;
+        float t = t0 + (float(i) + j) * dt;
+        vec2 s = density(o + d * t);
+        if (s.x <= 0.0) continue;
+        // Close in front of the scene it fades: no hard line where it meets the fuselage.
+        float a = (1.0 - exp(-s.x * dt)) * clamp((scene_t - t) / 0.3, 0.0, 1.0);
+        float lit = exp(-0.1 * s.y);
+        col += trans * a * 0.9 * droplet_light(mix(0.5, 1.0, lit), mix(0.35, 1.0, lit));
+        trans *= 1.0 - a;
+        if (trans < 0.01) break;
+    }
+    if (trans > 0.999) discard;
+    float fog = 1.0 / exp(v_w * fog_density);
+    color_out = vec4(col, 1.0 - trans) * fog;
+}
+");
+
 pub const VERTEX: &str = "#version 330
 layout(location = 0) in vec3 pos;
 layout(location = 1) in vec4 thread;
@@ -511,12 +651,305 @@ void main() {
 }
 ");
 
+/// The ground's material round a camera-relative point, from the G-buffer's colour there (taps
+/// hidden, off the ground's height or on steep faces skipped). Needs `view_proj`, `gdepth`,
+/// `gcolor`, `gnormal` and `has_gnormal`.
+macro_rules! ground_classify_glsl {
+    () => {
+"float decode_w(float d) {
+    return (exp2(d * log2(202.0)) - 1.0) / 0.01;
+}
+
+// The ground's colour (linear) as dust: its tint and how much it raises (0: none); `snow` how
+// much of that is snow, `no_snow` the same without it.
+vec4 classify_ground(vec3 g_lin, out float snow, out vec4 no_snow) {
+    vec3 c = pow(max(g_lin, vec3(0.0)), vec3(1.0 / 2.2));
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    float chroma = cmax - cmin;
+    float sat = chroma / max(cmax, 0.001);
+    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    snow = smoothstep(0.915, 0.938, lum) * (1.0 - smoothstep(0.03, 0.08, chroma));
+    float grass = smoothstep(-0.01, 0.03, c.g - c.r) * smoothstep(0.12, 0.22, c.g - c.b);
+    // Sand and dirt only: pale or greyish concrete, saturated paint and red rock (no green over blue) stay clean.
+    float earth = (1.0 - grass) * (1.0 - snow)
+        * smoothstep(0.09, 0.18, c.r - c.b)
+        * smoothstep(0.35, 0.44, sat) * (1.0 - smoothstep(0.66, 0.78, sat))
+        * smoothstep(0.01, 0.05, c.r - c.g)
+        * smoothstep(0.05, 0.09, c.g - c.b);
+    float sand = smoothstep(0.38, 0.60, lum);
+    float earth_amt = earth * mix(0.65, 1.0, sand);
+    vec3 earth_tint = mix(c, vec3(1.0), 0.10);
+    vec3 rest = grass * 0.20 * vec3(0.48, 0.44, 0.32) + earth_amt * earth_tint;
+    float rest_amt = grass * 0.20 + earth_amt;
+    no_snow = vec4(rest_amt > 0.0 ? rest / rest_amt : vec3(0.5), clamp(rest_amt, 0.0, 1.0));
+    float amt = snow + rest_amt;
+    vec3 tint = amt > 0.0 ? (snow * vec3(0.95, 0.97, 1.0) + rest) / amt : vec3(0.5);
+    return vec4(tint, clamp(amt, 0.0, 1.0));
+}
+
+// The material (tint, amount) round `at` from taps `start`..`end` across the ground; `valid`: how
+// many of them saw it. Taps 0..5: the point and close round it; 5..13: a ring past the vehicle's
+// footprint (not under its fuselage or skids), so open terrain is still seen from the cockpit.
+vec4 sample_ground(vec3 at, int start, int end, out int valid) {
+    const vec3 taps[13] = vec3[13](vec3(0.0), vec3(2.5, 0.0, 0.0), vec3(-2.5, 0.0, 0.0), vec3(0.0, 0.0, 2.5), vec3(0.0, 0.0, -2.5),
+        vec3(4.5, 0.0, 0.0), vec3(-4.5, 0.0, 0.0), vec3(0.0, 0.0, 4.5), vec3(0.0, 0.0, -4.5),
+        vec3(8.0, 0.0, 0.0), vec3(-8.0, 0.0, 0.0), vec3(0.0, 0.0, 8.0), vec3(0.0, 0.0, -8.0));
+    valid = 0;
+    int snow_taps = 0;
+    int dry_zero_taps = 0;
+    vec3 tint_sum = vec3(0.0);
+    float amt_sum = 0.0;
+    vec3 tint_no_snow = vec3(0.0);
+    float amt_no_snow = 0.0;
+    for (int i = 0; i < 13; i++) {
+        if (i < start) continue;
+        if (i >= end) break;
+        vec3 sp = at + taps[i];
+        vec4 sp_clip = view_proj * vec4(sp, 1.0);
+        if (sp_clip.w <= 0.2) continue;
+        vec2 suv = sp_clip.xy / sp_clip.w * 0.5 + 0.5;
+        if (suv.x < 0.01 || suv.x > 0.99 || suv.y < 0.01 || suv.y > 0.99) continue;
+        // Something else in front of the ground there (or the ground well off this point): the
+        // scene's point on that ray more than a little above or below the tap's height, so the
+        // vehicle's own nose, skids and dashboard are rejected however steep the view.
+        float sd = decode_w(textureLod(gdepth, suv, 0.0).r);
+        if (sd <= 0.2) continue;
+        float dy = sp.y * (sd / sp_clip.w - 1.0);
+        if (abs(dy) >= 0.45) continue;
+        // Walls and steep faces are not ground.
+        if (has_gnormal == 1) {
+            vec3 gn = textureLod(gnormal, suv, 0.0).xyz;
+            float gl = length(gn);
+            if (gl > 0.01 && (gn.y / gl) < 0.72) continue;
+        }
+        float snow;
+        vec4 ns;
+        vec4 m = classify_ground(textureLod(gcolor, suv, 0.0).rgb, snow, ns);
+        valid++;
+        if (snow > 0.5) snow_taps++;
+        if (m.a < 0.05) dry_zero_taps++;
+        tint_sum += m.rgb * m.a;
+        amt_sum += m.a;
+        tint_no_snow += ns.rgb * ns.a;
+        amt_no_snow += ns.a;
+    }
+    if (valid == 0) return vec4(0.5, 0.5, 0.5, 0.0);
+    // White next to bare ground is paint (runway markings), not snow.
+    if (snow_taps < valid && dry_zero_taps > 0) {
+        tint_sum = tint_no_snow;
+        amt_sum = amt_no_snow;
+    }
+    return vec4(amt_sum > 0.0 ? tint_sum / amt_sum : vec3(0.5), amt_sum / float(valid));
+}
+"
+    };
+}
+
+/// Floats per vertex attribute of a rotor wash dust puff's billboard (`fx::dust::dust_mesh_split`).
+pub const DUST_ATTRS: [usize; 5] = [3, 3, 4, 4, 3];
+
+// A rotor wash dust puff (`fx::dust`): the ground's material under its origin sets its tint and how
+// much dust it holds. Tarmac, concrete and rock hold none. With that ground off screen (the camera
+// under the dust, looking up): the vehicle's last material seen (`DUST_CACHE_VERTEX`). Off water the
+// slot is -1 (thin mist) or -2 (foam flat on the surface).
+pub const DUST_VERTEX: &str = concat!("#version 330
+layout(location = 0) in vec3 pos;       // camera-relative billboard corner
+layout(location = 1) in vec3 origin;    // camera-relative ground point the puff rose from
+layout(location = 2) in vec4 uv_life;   // corner (-1..1), age (0..1), strength
+layout(location = 3) in vec4 meta;      // size (m), water (1) or dry (0), seed, material cache slot (-1 mist, -2 foam)
+layout(location = 4) in vec3 cloud_pos; // world-space noise coordinates of the corner
+uniform mat4 view_proj;
+uniform sampler2D gdepth;
+uniform sampler2D gcolor;
+uniform sampler2D mat_cache;
+uniform int has_gcolor;
+uniform sampler2D gnormal;
+uniform int has_gnormal;
+uniform float fog_density;
+out vec3 v_world;
+out vec3 v_view;
+out vec2 v_uv;
+out vec2 v_radial;
+out float v_height;
+out float v_w;
+out float v_fog;
+flat out float v_age;
+flat out float v_size;
+flat out float v_alpha_scale; // fade in and out × strength × material amount
+flat out float v_erode;
+flat out vec3 v_albedo;       // linear
+flat out float v_foam; // 0, or 1 + the foam's seed
+
+", ground_classify_glsl!(), "
+void main() {
+    gl_Position = view_proj * vec4(pos, 1.0);
+    v_w = gl_Position.w;
+    v_world = cloud_pos;
+    v_view = pos;
+    v_uv = uv_life.xy;
+    v_fog = exp(-max(gl_Position.w, 0.0) * fog_density);
+    v_age = uv_life.z;
+    v_size = meta.x;
+    // Where on the cloud: how high over its ground (0..1) and which way out from under the hub.
+    v_height = clamp((pos.y - origin.y) / max(meta.x * 1.6, 2.5), 0.0, 1.0);
+    vec2 rad = pos.xz - origin.xz;
+    v_radial = length(rad) > 0.1 ? normalize(rad) : vec2(0.0);
+    vec3 tint = vec3(0.5);
+    float mat_amt = 0.0;
+    v_foam = 0.0;
+    if (meta.w < -1.5) {
+        tint = vec3(0.90, 0.95, 1.0); // linear
+        mat_amt = 0.85;
+        v_foam = 1.0 + meta.z;
+    } else if (meta.w < -0.5) {
+        tint = vec3(0.90, 0.95, 0.99);
+        mat_amt = 0.09;
+    } else if (has_gcolor == 1) {
+        // The point itself only; the cache covers it when off screen or covered.
+        int valid;
+        vec4 m = sample_ground(origin, 0, 1, valid);
+        if (valid == 0) m = texelFetch(mat_cache, ivec2(clamp(int(meta.w + 0.5), 0, 15), 0), 0);
+        tint = m.rgb;
+        mat_amt = m.a;
+    }
+    // The same for the whole puff: worked out here, not per pixel.
+    float fade = smoothstep(0.0, 0.14, uv_life.z) * (1.0 - smoothstep(0.45, 1.0, uv_life.z));
+    v_alpha_scale = fade * uv_life.w * mat_amt;
+    v_erode = meta.w < -1.5 ? mix(0.18, 0.42, uv_life.z) : mix(0.02, 0.28, uv_life.z * uv_life.z);
+    // The ground's tint is its display-space colour; lit as linear albedo.
+    v_albedo = meta.w < -1.5 ? tint : pow(max(tint, vec3(0.0)), vec3(2.2));
+    // Nothing to draw (bare ground, not yet faded in or gone): every corner outside the clip
+    // volume, so the quad is clipped whole and runs no fragments.
+    if (v_alpha_scale <= 0.002) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+}
+");
+
+/// Floats per point of the dust's ground material cache (`fx::dust::dust_cache_probes`).
+pub const DUST_CACHE_ATTRS: [usize; 1] = [4];
+
+// One vehicle's ground material, on a ring round its dust's mean origin, into its texel of the 16x1
+// cache (`DUST_VERTEX` falls back to it).
+pub const DUST_CACHE_VERTEX: &str = concat!("#version 330
+layout(location = 0) in vec4 probe; // camera-relative ground point, cache slot (0..15)
+uniform mat4 view_proj;
+uniform sampler2D gdepth;
+uniform sampler2D gcolor;
+uniform int has_gcolor;
+uniform sampler2D gnormal;
+uniform int has_gnormal;
+out vec4 v_mat;
+out float v_valid;
+
+", ground_classify_glsl!(), "
+void main() {
+    gl_Position = vec4(((probe.w + 0.5) / 16.0) * 2.0 - 1.0, 0.0, 0.0, 1.0);
+    gl_PointSize = 1.0;
+    int valid = 0;
+    v_mat = has_gcolor == 1 ? sample_ground(probe.xyz, 5, 13, valid) : vec4(0.0);
+    // Bare ground only over most of the ring: a stray tap must not wipe the material seen.
+    v_valid = v_mat.a < 0.05 && valid < 3 ? 0.0 : float(valid);
+}
+");
+
+// No ground seen this frame: the texel keeps the last material seen.
+pub const DUST_CACHE_FRAGMENT: &str = "#version 330
+in vec4 v_mat;
+in float v_valid;
+out vec4 frag_color;
+void main() {
+    if (v_valid < 0.5) discard;
+    frag_color = v_mat;
+}
+";
+
+// A soft billboard of dust: seamless 3D world-space noise (no pattern swimming as it turns to the
+// camera) eats into a radial falloff, eroding as it ages. Lit as one macro cloud: a dense darker
+// base, bright sunlit billows up top, a lit sun side and a shaded far side, glowing looking into
+// the sun. Faded where it meets the scene, so no hard line at the ground.
+pub const DUST_FRAGMENT: &str = concat!("#version 330
+in vec3 v_world;
+in vec3 v_view;
+in vec2 v_uv;
+in vec2 v_radial;
+in float v_height;
+in float v_w;
+in float v_fog;
+flat in float v_age;
+flat in float v_size;
+flat in float v_alpha_scale;
+flat in float v_erode;
+flat in vec3 v_albedo;
+flat in float v_foam;
+uniform sampler2D gdepth;
+uniform sampler2D noise_tex; // two tileable 64x64 value noises, R and G
+uniform vec2 target_size;
+uniform vec3 sun_dir; // the way the light travels
+uniform vec3 sun_rgb;
+uniform vec3 moon_dir;
+uniform vec3 moon_rgb;
+out vec4 color_out;
+", light_glsl!(), scene_w_glsl!(), "
+// Three 2D noises across each other: smooth in 3D, no seam. Filtered by the texture unit, a
+// lattice cell per unit.
+float n3_tex(vec3 p) {
+    return (texture(noise_tex, p.xy * (1.0 / 64.0)).r + texture(noise_tex, p.yz * (1.0 / 64.0) + 0.37).g + texture(noise_tex, p.zx * (1.0 / 64.0) + 0.71).r) * (1.0 / 3.0);
+}
+
+void main() {
+    float r2 = dot(v_uv, v_uv);
+    if (r2 >= 1.0) discard;
+    if (v_foam > 0.5) {
+        // Sea foam: lace of froth along the noise's mid-level lines with holes between, fixed to
+        // the patch as it spreads, thinning to its rim and breaking up as it ages.
+        vec3 q = vec3(v_uv * v_size * 1.4, 0.6 * v_age) + (v_foam - 1.0) * 61.7;
+        float lace = 1.0 - abs(2.0 * n3_tex(q) - 1.0);
+        lace *= lace * lace;
+        float froth = 0.65 * lace + 0.35 * n3_tex(q * 2.9 + 5.3);
+        float radial = 1.0 - smoothstep(0.30, 1.0, sqrt(r2));
+        float foam = smoothstep(v_erode, v_erode + 0.22, froth * (0.55 + 0.45 * radial)) * radial;
+        // Holes skip the scene depth read.
+        if (foam <= 0.002) discard;
+        // It lies 0.08 m over the water, so no soft fade against it. No hardware depth test in
+        // this pass: the scene depth hides it behind the vehicle and land, with slack for its
+        // height over the water.
+        float depth_mask = smoothstep(-0.02, 0.04, scene_w() - v_w);
+        if (depth_mask <= 0.002) discard;
+        // Flat, facing up: the sun from above and the sky over it.
+        vec3 lit = v_albedo * (amb_high + sun_rgb * max(0.0, -sun_dir.y) + moon_rgb * max(0.0, -moon_dir.y));
+        float a = clamp(foam * v_alpha_scale, 0.0, 0.65) * depth_mask * v_fog;
+        if (a <= 0.002) discard;
+        color_out = vec4(lit * a, a);
+        return;
+    }
+    // Rising as it ages.
+    vec3 p3 = v_world * 0.32 + vec3(0.0, -v_age * 0.65, 0.0);
+    float n = 0.62 * n3_tex(p3) + 0.38 * n3_tex(p3 * 2.15 + 17.3);
+    float base = (1.0 - r2) * (1.0 - r2);
+    float cloud = smoothstep(v_erode, v_erode + 0.55, base * (0.45 + 1.15 * n));
+    // Eroded away: skip the scene depth read.
+    if (cloud <= 0.002) discard;
+    float sun_side = 0.5 + 0.5 * dot(v_radial, -sun_dir.xz);
+    float h_lit = mix(0.58, 1.0, v_height);
+    float ridge = mix(0.76, 1.12, n);
+    float hg = pow(max(0.0, dot(normalize(v_view), -sun_dir)), 4.0) * 0.25 * (1.0 - 0.5 * cloud);
+    vec3 amb = mix(amb_low, amb_high, 0.30 + 0.55 * v_height) * h_lit;
+    vec3 direct = sun_rgb * ((0.55 + 0.45 * sun_side) * h_lit * ridge + hg) + moon_rgb * (0.65 * h_lit);
+    vec3 lit = v_albedo * (amb + direct);
+    float soft = clamp((scene_w() - v_w) / max(0.55 * v_size, 0.5), 0.0, 1.0);
+    // Several puffs overlap: each stays thin.
+    float a = clamp(1.55 * cloud * v_alpha_scale * soft, 0.0, 0.45) * v_fog;
+    if (a <= 0.002) discard;
+    color_out = vec4(lit * a, a);
+}
+");
+
 #[cfg(test)]
 mod tests {
     /// The shaders compile (skipped without glslangValidator).
     #[test]
     fn shaders_compile() {
-        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT), ("d.vert", super::DISC_VERTEX), ("d.frag", super::DISC_FRAGMENT)] {
+        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT), ("d.vert", super::DISC_VERTEX), ("d.frag", super::DISC_FRAGMENT), ("m.vert", super::CONE_VERTEX), ("m.frag", super::CONE_FRAGMENT), ("u.vert", super::DUST_VERTEX), ("u.frag", super::DUST_FRAGMENT), ("k.vert", super::DUST_CACHE_VERTEX), ("k.frag", super::DUST_CACHE_FRAGMENT)] {
             let path = std::env::temp_dir().join(format!("aero_fx_{name}"));
             std::fs::write(&path, src).unwrap();
             let Ok(out) = std::process::Command::new("glslangValidator").arg(&path).output() else { return };

@@ -307,3 +307,78 @@ fn rays_meet_triangles_from_either_side() {
     assert!(m::ray_triangle([0.75, 0.75, 2.0], [0.0, 0.0, -1.0], t).is_none(), "outside");
     assert!(m::ray_triangle([0.25, 0.5, 2.0], [0.0, 0.0, 1.0], t).is_none(), "behind the origin");
 }
+
+/// A tail rotor on a one-block base.
+fn tail_fit(blades: usize) -> Fit {
+    Fit { height: 0.32, floor: 0.125, ceiling: 0.5, cut: 0.15, chord: 0.06, thick: 0.012, radius: 1.2, root: 0.05, blades, scale: 1.0, mounts: None, width: 1.0, pivot: 0.125, mast: 0.0, port: None }
+}
+
+/// Every tail head builds and poses over its collective range, flapping and on a canted mast:
+/// its links hold their length, the unflapped blades sit at the collective, its blades build.
+#[test]
+fn tail_heads_build_and_hold_their_links() {
+    use crate::marks::TailStyle;
+    let sub0 = bladebend::Sub { first: 0, count: 0, flags: [0; 2], aabb: [0.0; 6], tail: Vec::new() };
+    for &style in TailStyle::ALL {
+        for n in [2, 3, 4, 6] {
+            for mast in [0.0, 25f64.to_radians()] {
+                let kit = build(Look::Tail(style), Fit { mast, ..tail_fit(n) });
+                for (name, m) in &kit.meshes {
+                    assert!(m.tris() > 0, "{style:?}: {name} has no triangles");
+                    assert!(m.pos.iter().flatten().all(|x| x.is_finite()), "{style:?}: {name} not finite");
+                }
+                let b = blade::make(&kit, 0.06, &sub0).unwrap_or_else(|| panic!("{style:?}: no blade"));
+                assert!(!b.indices.is_empty() && b.verts.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+                let want = style.locked_blades().map_or(n, |b| b as usize);
+                let up = kit.fit.lean(mast).d(Y);
+                for deg in [-25.0, 0.0, 25.0] {
+                    let collective = f64::to_radians(deg);
+                    for disc in [Y, unit_or([0.1, 1.0, -0.06], Y)] {
+                        for step in 0..12 {
+                            let inp = Input { azimuth: 0.53 * step as f64, collective, disc, cone: if disc == Y { 0.0 } else { 0.03 }, ..Input::default() };
+                            let (placed, check) = pose(&kit, &inp);
+                            let tag = format!("{style:?} {n} blades, mast {mast:.2}, collective {deg}°");
+                            assert!(placed.iter().all(|p| p.xf.t.iter().all(|x| x.is_finite())), "{tag}");
+                            assert!(check.link_error < 0.015, "{tag}: link error {}", check.link_error);
+                            let blades: Vec<_> = placed.iter().filter(|p| matches!(p.piece, Piece::Blade(_))).collect();
+                            assert_eq!(blades.len(), want, "{tag}");
+                            assert!(blades.iter().all(|p| p.turns));
+                            if disc == Y {
+                                for p in blades {
+                                    let pitch = dot(unit_or(p.xf.d(Z), Z), up).asin();
+                                    // The scissor's lower tier hangs on longer links from the same spider: a
+                                    // little off at full pitch.
+                                    let tol = if style == TailStyle::Scissor { 0.5f64.to_radians() } else { 1e-4 };
+                                    assert!((pitch - collective).abs() < tol, "{tag}: blade at {:.3}°", pitch.to_degrees());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// At full cant either way, every tail head's shaft foot sinks well into the base, its raised
+/// edge too, on a base whose top is level with the lean's pivot or above it.
+#[test]
+fn tail_shaft_reaches_into_the_base_at_full_cant() {
+    use crate::marks::TailStyle;
+    let (lo, hi) = crate::marks::TAIL_CANT_RANGE;
+    for &style in TailStyle::ALL {
+        for base in [tail_fit(2), Fit { floor: 0.236, pivot: 0.211, ..tail_fit(2) }] {
+            for deg in [lo as f64, hi as f64] {
+                let fit = Fit { mast: deg.to_radians(), ..base };
+                let kit = build(Look::Tail(style), fit);
+                let shaft = kit.meshes.iter().position(|m| m.0 == "tail_shaft").unwrap();
+                let m = &kit.meshes[shaft].1;
+                let foot = m.bounds().0[1];
+                let (placed, _) = pose(&kit, &Input::default());
+                let xf = placed.iter().find(|p| matches!(p.piece, Piece::Mesh(i) if i == shaft)).unwrap().xf;
+                let raised = m.pos.iter().filter(|p| (p[1] as f64 - foot).abs() < 1e-6).map(|p| xf.p(p.map(|c| c as f64))[1]).fold(f64::MIN, f64::max);
+                assert!(raised < fit.floor - 0.25 * fit.unit(), "{style:?} at {deg}°, floor {}: foot's raised edge at {raised:.4}", fit.floor);
+            }
+        }
+    }
+}

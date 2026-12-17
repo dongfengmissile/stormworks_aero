@@ -9,7 +9,7 @@
 use super::m::*;
 use super::shape::Rgba;
 use super::{Fit, Kit, Look};
-use crate::marks::BladeShape;
+use crate::marks::{BladeShape, TailStyle};
 use crate::rotor::bladebend::{self, Mesh, Sub, Vert};
 
 /// Where a head holds its blade, part metres along the span: the root starts at `x0` inside the
@@ -102,11 +102,11 @@ impl Plan {
         let room = 1.2 * blades as f64 * c / std::f64::consts::TAU;
         let full = match look {
             // UH-1: the trailing edge runs straight to a square shoulder at the grip's jaws.
-            Look::Teetering => (g.x1 + 0.1 * c).max(room),
+            Look::Teetering | Look::Tail(TailStyle::Teetering | TailStyle::Scissor) => (g.x1 + 0.1 * c).max(room),
             // Puma / S-61: full chord as soon as the root leaves the fork.
-            Look::Hinged | Look::KamovLower | Look::KamovUpper => (g.x1 + 0.25 * c).max(room),
+            Look::Hinged | Look::KamovLower | Look::KamovUpper | Look::Tail(TailStyle::Articulated) => (g.x1 + 0.25 * c).max(room),
             // Bo 105: the root strap widens into the aerofoil over almost two chords.
-            Look::Hingeless => (g.x1 + 1.8 * c).max(room),
+            Look::Hingeless | Look::Tail(TailStyle::Crossbeam) => (g.x1 + 1.8 * c).max(room),
             // Propeller: the round shank flares into the blade over half a chord; the paddle's
             // wide root comes out of the spinner at once.
             Look::Propeller(st) => g.x1 + if st.blade == BladeShape::Paddle { 0.15 } else { 0.5 } * c,
@@ -120,13 +120,13 @@ impl Plan {
         let h_foil = 0.5 * TC * c;
         let mut s = match self.look {
             Look::Propeller(st) => return self.prop_at(st.blade, r),
-            Look::Teetering => Sec {
+            Look::Teetering | Look::Tail(TailStyle::Teetering | TailStyle::Scissor) => Sec {
                 le: za - 0.1 * c * (1.0 - ramp(g.x0, g.x0 + 0.25 * c, r)),
                 te: -g.half_w + (zt + g.half_w) * ramp(g.x1, self.full, r),
                 h: g.half_t + (h_foil - g.half_t) * ramp(g.x1, g.x1 + 0.3 * c, r),
                 foil: 1.0,
             },
-            Look::Hinged | Look::KamovLower | Look::KamovUpper => {
+            Look::Hinged | Look::KamovLower | Look::KamovUpper | Look::Tail(TailStyle::Articulated) => {
                 let out = ramp(g.x1, g.x1 + 0.25 * c, r);
                 Sec {
                     le: g.half_w + (za - g.half_w) * out,
@@ -135,7 +135,7 @@ impl Plan {
                     foil: out,
                 }
             }
-            Look::Hingeless => Sec {
+            Look::Hingeless | Look::Tail(TailStyle::Crossbeam) => Sec {
                 le: g.half_w + (za - g.half_w) * ramp(g.x1, g.x1 + 0.6 * c, r),
                 te: -g.half_w + (zt + g.half_w) * ramp(g.x1, self.full, r),
                 h: g.half_t + (h_foil - g.half_t) * ramp(g.x1, g.x1 + 1.2 * c, r),
@@ -152,9 +152,9 @@ impl Plan {
     fn breaks(&self) -> Vec<f64> {
         let (g, c) = (self.g, self.c);
         match self.look {
-            Look::Teetering => vec![g.x0 + 0.25 * c, g.x1, g.x1 + 0.3 * c, self.full],
-            Look::Hinged | Look::KamovLower | Look::KamovUpper => vec![g.x1, g.x1 + 0.25 * c, self.full],
-            Look::Hingeless => vec![g.x1, g.x1 + 0.6 * c, g.x1 + 1.2 * c, self.full],
+            Look::Teetering | Look::Tail(TailStyle::Teetering | TailStyle::Scissor) => vec![g.x0 + 0.25 * c, g.x1, g.x1 + 0.3 * c, self.full],
+            Look::Hinged | Look::KamovLower | Look::KamovUpper | Look::Tail(TailStyle::Articulated) => vec![g.x1, g.x1 + 0.25 * c, self.full],
+            Look::Hingeless | Look::Tail(TailStyle::Crossbeam) => vec![g.x1, g.x1 + 0.6 * c, g.x1 + 1.2 * c, self.full],
             Look::Propeller(st) => {
                 // The tip's rounding in a few facets.
                 let tip = self.radius - planform(st.blade, 1.0).2 * (self.radius - g.x0);
@@ -217,6 +217,8 @@ pub fn make(kit: &Kit, chord: f64, sub0: &Sub) -> Option<Mesh> {
     // Propellers: the flight model's helical twist, the shank turned as the blade's root.
     let twist = |r: f64| match kit.look {
         Look::Propeller(_) => crate::physics::prop::prop_twist(r.max(plan.full), r_tip),
+        // Tail rotors: untwisted, the grip turns by the collective alone (`tail`).
+        Look::Tail(_) => 0.0,
         _ => crate::physics::prop::rotor_twist(r.max(fit.cut), r_tip, fit.root) - fit.grip_pitch(),
     };
     let bands = BANDS.map(|(a, b)| (a * r_tip, b * r_tip));

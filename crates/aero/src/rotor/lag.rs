@@ -30,8 +30,9 @@ use std::ops::{Add, Mul, Sub};
 /// (rotating frame), the hydraulic dampers. shortcut: an estimate; it holds the regressive whirl
 /// on an airframe of 50 times the blades' mass with 5 % damping of its own (`tests`).
 const DAMPING_ARTICULATED: f64 = 0.25;
-/// Hingeless (soft in plane, Bo 105): structural and aerodynamic damping only, a few percent.
-const DAMPING_HINGELESS: f64 = 0.03;
+/// Hingeless (soft in plane, Bo 105): structural damping plus the in-flight aerodynamic
+/// flap-lag damping, about ten percent.
+const DAMPING_HINGELESS: f64 = 0.10;
 /// Hingeless lag frequency ratio squared (Bo 105: ν_ζ ≈ 0.65).
 const NU2_HINGELESS: f64 = 0.42;
 /// Lag stops, rad, each blade's lag from its place.
@@ -40,6 +41,10 @@ const STOP: f64 = 0.2;
 const STEADY: (f64, f64) = (-0.05, 0.14);
 /// Below this rotor speed (rad/s) the blades rest on their dampers: no lag motion.
 const OMEGA_MIN: f64 = 3.0;
+/// Low-pass time constant (s) of the air's and Coriolis forcing `f`: quick cyclic and flapping
+/// transients do not ring the lag whirls, while the steady 1/rev swing of forward flight and the
+/// hub's coupling (ground resonance) pass unfiltered.
+const TAU_FORCING: f64 = 0.5;
 
 /// One rotor's lag: blade count, ν² (lag frequency over Ω, squared), damping ratio, the blade's
 /// inertia I (kg·m²) and first moment S (kg·m) about its lag hinge, and its mass (kg).
@@ -54,11 +59,12 @@ pub struct Params {
 }
 
 impl Params {
-    /// The lag of rotor `p` with `damping` × its hub's own lag damping. None: propellers, and
-    /// teetering heads (stiff in plane, ν_ζ > 1: no lag hinge, no ground resonance).
+    /// The lag of rotor `p` with `damping` × its hub's own lag damping. None: propellers, tail
+    /// rotors (too small and stiff to whirl), and teetering heads (stiff in plane, ν_ζ > 1: no lag
+    /// hinge, no ground resonance).
     pub fn of(p: &Prop, damping: f64) -> Option<Params> {
         let r = p.radius;
-        if p.propeller || p.blades == 0 || !(r > 0.0) || !(p.chord > 0.0) {
+        if p.propeller || p.tail_rotor || p.blades == 0 || !(r > 0.0) || !(p.chord > 0.0) {
             return None;
         }
         // A uniform blade from the hinge out, of the flight model's Lock-number mass
@@ -146,6 +152,31 @@ impl Mul<f64> for C {
     }
 }
 
+/// The airframe's inverse mass at the hub, `inv_m(u, v)`: the hub's velocity change along `u` per
+/// unit impulse along `v` (world), from the craft's `mass` (kg) and `inertia` (`Model::inertia`,
+/// aero body frame), with the hub at `r` from the centre of mass (world) and `to_aero` turning a
+/// world axial vector into the aero frame.
+pub fn hub_inv_mass(mass: f64, inertia: [f64; 6], r: V3, to_aero: impl Fn(V3) -> V3) -> impl Fn(V3, V3) -> f64 {
+    let [ix, iy, iz, ixy, iyz, ixz] = inertia;
+    let (c00, c01, c02) = (iy * iz - iyz * iyz, ixz * iyz - ixy * iz, ixy * iyz - ixz * iy);
+    let (c11, c12, c22) = (ix * iz - ixz * ixz, ixy * ixz - ix * iyz, ix * iy - ixy * ixy);
+    let det = ix * c00 + ixy * c01 + ixz * c02;
+    // Singular or not positive: the principal moments alone.
+    let i_inv = if det.is_finite() && det > 1e-12 * ix * iy * iz {
+        [[c00 / det, c01 / det, c02 / det], [c01 / det, c11 / det, c12 / det], [c02 / det, c12 / det, c22 / det]]
+    } else {
+        [[1.0 / ix.max(1.0), 0.0, 0.0], [0.0, 1.0 / iy.max(1.0), 0.0], [0.0, 0.0, 1.0 / iz.max(1.0)]]
+    };
+    let inv_m_lin = 1.0 / mass.max(1.0);
+    move |u: V3, v: V3| -> f64 {
+        let tu = to_aero(r.cross(u));
+        let tv = to_aero(r.cross(v));
+        let row = |k: usize| i_inv[k][0] * tv.x + i_inv[k][1] * tv.y + i_inv[k][2] * tv.z;
+        let i_inv_tv = crate::math::v3(row(0), row(1), row(2));
+        u.dot(v) * inv_m_lin + tu.dot(i_inv_tv)
+    }
+}
+
 /// A rotor's cyclic lag, carried from tick to tick (world vectors in the disc plane).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct State {
@@ -153,6 +184,8 @@ pub struct State {
     pub z: V3,
     /// W = Ż + (S/I)·J·v.
     w: V3,
+    /// The forcing, low-passed (`TAU_FORCING`).
+    f: V3,
     live: bool,
 }
 
@@ -160,8 +193,12 @@ impl State {
     /// Advance by `dt` (s) and return the force the blades put on the hub (N, world, in the disc
     /// plane). `spin`: unit vector along the rotor's angular velocity (its plane is the disc's);
     /// `omega` rad/s; `v`: the hub's velocity (m/s, world), held over the step; `f`: the forcing
-    /// (`Params::forcing`), held; `steady`: the steady lag (the stops take what is left).
-    pub fn step(&mut self, p: &Params, spin: V3, omega: f64, v: V3, f: V3, steady: f64, dt: f64) -> V3 {
+    /// (`Params::forcing`), held; `steady`: the steady lag (the stops take what is left); `inv_m`:
+    /// the airframe's inverse mass at the hub (`hub_inv_mass`), so the hub's sway under the
+    /// blades' push this tick is taken in the step, not a tick late (stable at 60 Hz on light
+    /// airframes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, p: &Params, spin: V3, omega: f64, v: V3, f: V3, steady: f64, dt: f64, inv_m: impl Fn(V3, V3) -> f64) -> V3 {
         if !p.whirls() || !(omega >= OMEGA_MIN) || !(dt > 0.0) || !(spin.len() > 0.5) {
             *self = State::default();
             return V3::ZERO;
@@ -169,23 +206,37 @@ impl State {
         let ax = spin.norm();
         let e1 = (if ax.x.abs() < 0.9 { crate::math::v3(1.0, 0.0, 0.0) } else { crate::math::v3(0.0, 1.0, 0.0) }).reject(ax).norm();
         let e2 = ax.cross(e1);
+        let m11 = inv_m(e1, e1).max(0.0);
+        let m22 = inv_m(e2, e2).max(0.0);
+        let m12_raw = 0.5 * (inv_m(e1, e2) + inv_m(e2, e1));
+        let m12_lim = (m11 * m22).sqrt();
+        let m12 = if m12_raw.is_finite() { m12_raw.clamp(-m12_lim, m12_lim) } else { 0.0 };
         let c = |a: V3| C::new(a.dot(e1), a.dot(e2));
         let sigma = p.s / p.i;
         let iv = C::I * c(v) * sigma;
-        let f = c(f);
+        let f_filt = if self.live { self.f + (f - self.f) * (dt / TAU_FORCING).min(1.0) } else { f };
+        let f = c(f_filt);
         let (mut z, mut w) = if self.live { (c(self.z), c(self.w)) } else { (C::default(), iv) };
         let nu = p.nu2.max(0.0).sqrt();
         let damp = 2.0 * p.zeta * nu * omega;
         let a = C::new(damp, -2.0 * omega);
         let k = C::new((p.nu2 - 1.0) * omega * omega, -damp * omega);
+        // The hub's velocity change from the blades' impulse since the tick began: (N/2)·S·J·ΔW,
+        // through the airframe's inverse mass in the disc plane.
+        let imp_scale = p.blades as f64 * 0.5 * p.s;
+        let m_add = imp_scale * sigma;
+        let w0 = w;
         let rhs = |z: C, w: C| {
-            let zd = w - iv;
+            let imp = C::I * (w - w0) * imp_scale;
+            let dv = C::new(m11 * imp.re + m12 * imp.im, m12 * imp.re + m22 * imp.im);
+            let zd = w - iv - C::I * dv * sigma;
             (zd, f - a * zd - k * z)
         };
-        // RK4, a few steps per turn of the fastest whirl.
-        let n = (((1.0 + nu) * omega + damp) * dt / 0.3).ceil().clamp(1.0, 256.0) as usize;
+        // RK4, a few steps per turn of the fastest whirl, stiffened by the hub's coupling.
+        let max_inv_m = 0.5 * (m11 + m22 + (m11 - m22).hypot(2.0 * m12));
+        let freq_scale = (1.0 + m_add * max_inv_m).sqrt();
+        let n = (((1.0 + nu) * omega + damp) * freq_scale * dt / 0.3).ceil().clamp(1.0, 256.0) as usize;
         let h = dt / n as f64;
-        let w0 = w;
         for _ in 0..n {
             let (k1z, k1w) = rhs(z, w);
             let (k2z, k2w) = rhs(z + k1z * (0.5 * h), w + k1w * (0.5 * h));
@@ -201,18 +252,22 @@ impl State {
         if len > room {
             let u = z * (1.0 / len);
             z = u * room;
-            let zd = w - iv;
+            let imp = C::I * (w - w0) * imp_scale;
+            let dv = C::new(m11 * imp.re + m12 * imp.im, m12 * imp.re + m22 * imp.im);
+            let zd = w - iv - C::I * dv * sigma;
             let out = zd.re * u.re + zd.im * u.im;
             if out > 0.0 {
-                w = w - u * out;
+                // The hub gives way to the knock too: the outward speed shared with its mass.
+                let m_perp = m11 * u.im * u.im - 2.0 * m12 * u.re * u.im + m22 * u.re * u.re;
+                w = w - u * (out / (1.0 + m_add * m_perp.max(0.0)));
             }
         }
         if !(z.abs().is_finite() && w.abs().is_finite()) {
             *self = State::default();
             return V3::ZERO;
         }
-        *self = State { z: e1 * z.re + e2 * z.im, w: e1 * w.re + e2 * w.im, live: true };
-        let force = C::I * (w - w0) * (p.blades as f64 * 0.5 * p.s / dt);
+        *self = State { z: e1 * z.re + e2 * z.im, w: e1 * w.re + e2 * w.im, f: f_filt, live: true };
+        let force = C::I * (w - w0) * (imp_scale / dt);
         // At most the whirl of blades on their stops (and a knock as they reach them).
         let cap = 2.0 * p.blades as f64 * p.s * STOP * omega * omega;
         let force = if force.abs() > cap { force * (cap / force.abs()) } else { force };
@@ -226,7 +281,7 @@ mod tests {
     use crate::math::v3;
 
     fn rotor(hub: Hub, blades: u32) -> Prop {
-        Prop { radius: 4.0, hub: 0.3, chord: 0.25, blades, foil: 4, propeller: false, hub_type: Some(hub), stiffness: 1.0 }
+        Prop { radius: 4.0, hub: 0.3, chord: 0.25, blades, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: Some(hub), stiffness: 1.0 }
     }
 
     const UP: V3 = v3(0.0, 1.0, 0.0);
@@ -240,10 +295,10 @@ mod tests {
         let omega = 30.0;
         let z0 = 0.05;
         // Z along x with Ż = 0 (W = Ż with the hub still).
-        let mut s = State { z: v3(z0, 0.0, 0.0), w: V3::ZERO, live: true };
+        let mut s = State { z: v3(z0, 0.0, 0.0), w: V3::ZERO, f: V3::ZERO, live: true };
         let dt = 1.0 / 60.0;
         for tick in 1..=120 {
-            s.step(&p, UP, omega, V3::ZERO, V3::ZERO, 0.0, dt);
+            s.step(&p, UP, omega, V3::ZERO, V3::ZERO, 0.0, dt, |_, _| 0.0);
             let t = tick as f64 * dt;
             // z(t) = A·e^{i(1+ν)Ωt} + B·e^{i(1−ν)Ωt}, A + B = z0, (1+ν)A + (1−ν)B = 0.
             let (a, b) = (-(1.0 - nu) / (2.0 * nu) * z0, (1.0 + nu) / (2.0 * nu) * z0);
@@ -263,7 +318,7 @@ mod tests {
         let f = v3(2.0, 0.0, 0.0);
         let mut s = State::default();
         for _ in 0..60 * 60 {
-            s.step(&p, UP, omega, V3::ZERO, f, 0.0, 1.0 / 60.0);
+            s.step(&p, UP, omega, V3::ZERO, f, 0.0, 1.0 / 60.0, |_, _| 0.0);
         }
         let damp = 2.0 * p.zeta * p.nu2.sqrt() * omega;
         let k = C::new((p.nu2 - 1.0) * omega * omega, -damp * omega);
@@ -285,7 +340,7 @@ mod tests {
         let (mut first, mut last) = (0.0f64, 0.0f64);
         let n = (secs / tick).round() as usize;
         for i in 0..n {
-            let f = s.step(p, UP, omega, v, V3::ZERO, 0.0, tick);
+            let f = s.step(p, UP, omega, v, V3::ZERO, 0.0, tick, |u, v| u.dot(v) / m);
             for _ in 0..3 {
                 let h = tick / 3.0;
                 v += (f - x * k - v * c) * (h / m);
@@ -339,6 +394,48 @@ mod tests {
         }
     }
 
+    /// A small helicopter in free flight (700 kg, rotor 1.2 m above the centre of mass), the
+    /// blades' push held over each 60 Hz tick: a kick to the roll rate sets the blades whirling,
+    /// and with the hub's own give taken in the step the whirl dies away and the roll rate settles,
+    /// where a hub pushed a tick late (the blades' share of the light airframe's sway) blows up.
+    #[test]
+    fn small_helicopter_free_flight_is_stable_at_60hz() {
+        let (mass, i_roll, i_pitch, h_mast) = (700.0, 150.0, 450.0, 1.2);
+        // x forward (roll), y up (the shaft), z across (pitch); the aero frame is the world's.
+        let inertia = [i_roll, 400.0, i_pitch, 0.0, 0.0, 0.0];
+        let r = v3(0.0, h_mast, 0.0);
+        let dt = 1.0 / 60.0;
+        for hub in [Hub::Hinged, Hub::Hingeless] {
+            let prop = Prop { radius: 3.5, hub: 0.25, chord: 0.22, blades: 4, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: Some(hub), stiffness: 1.0 };
+            let p = Params::of(&prop, 1.0).unwrap();
+            for omega in [60.0, 100.0] {
+                // The blades settled on a still hub, then the airframe kicked into a roll.
+                let mut s = State { z: V3::ZERO, w: V3::ZERO, f: V3::ZERO, live: true };
+                let (mut vel, mut rate) = (V3::ZERO, v3(0.05, 0.0, 0.0));
+                let (mut first, mut last) = ((f64::MAX, f64::MIN), (f64::MAX, f64::MIN));
+                let ticks = 20 * 60;
+                for t in 0..ticks {
+                    let f = s.step(&p, UP, omega, vel + rate.cross(r), V3::ZERO, 0.0, dt, hub_inv_mass(mass, inertia, r, |v| v));
+                    vel += f * (dt / mass);
+                    let tq = r.cross(f);
+                    rate += v3(tq.x / inertia[0], tq.y / inertia[1], tq.z / inertia[2]) * dt;
+                    assert!(rate.len().is_finite() && rate.len() < 0.5, "{hub:?} Ω {omega}: roll rate {rate:?} at tick {t}");
+                    // The roll rate's range over the first and last two seconds.
+                    let span = |(lo, hi): (f64, f64)| (lo.min(rate.x), hi.max(rate.x));
+                    if t < 2 * 60 {
+                        first = span(first);
+                    } else if t >= ticks - 2 * 60 {
+                        last = span(last);
+                    }
+                }
+                let (first, last) = (first.1 - first.0, last.1 - last.0);
+                println!("{hub:?} Ω {omega}: roll rate {:.4} rad/s, swing {first:.2e} -> {last:.2e}", rate.x);
+                assert!(rate.x > 0.0 && rate.x < 0.06, "{hub:?} Ω {omega}: {rate:?}");
+                assert!(last < 0.2 * first + 1e-6, "{hub:?} Ω {omega}: swing {first} -> {last}");
+            }
+        }
+    }
+
     /// In hover the cyclic lag is nil; in forward flight the blades' drag round the disc and their
     /// flapping swing them about a degree once a turn (real rotors: about ±1°).
     #[test]
@@ -357,7 +454,7 @@ mod tests {
                 let lag0 = p.steady(o.torque, omega);
                 let mut s = State::default();
                 for _ in 0..600 {
-                    s.step(&p, UP, omega, V3::ZERO, force, lag0, 1.0 / 60.0);
+                    s.step(&p, UP, omega, V3::ZERO, force, lag0, 1.0 / 60.0, |_, _| 0.0);
                 }
                 let amp = s.z.len().to_degrees();
                 println!(
@@ -377,13 +474,50 @@ mod tests {
         }
     }
 
+    /// A small helicopter (635 kg) holding its attitude with rate-damping cyclic: the disc's
+    /// tilt lags the command, the blades' 1/rev drag and Coriolis from the flapping drive the
+    /// cyclic lag, and its push on the hub must die away with the roll rate (no limit cycle).
+    #[test]
+    fn cyclic_gyro_loop_is_stable_for_hinged_and_hingeless() {
+        let (mass, i_roll, i_pitch, h, thrust) = (635.0, 250.0, 600.0, 1.0, 6500.0);
+        let (r_rot, chord, omega, kd, cone) = (4.31f64, 0.31, 42.0, 0.5, 0.05);
+        let inertia = [i_roll, 500.0, i_pitch, 0.0, 0.0, 0.0];
+        let r = v3(0.0, h, 0.0);
+        let dt = 1.0 / 60.0;
+        let tau_flap = 0.1;
+        // The air's 1/rev drag torque per rad of the disc's tilt off its command.
+        let k_harm = 0.5 * 1.225 * omega * omega * chord * TAU * 0.05 * (r_rot.powi(4) / 4.0);
+        for hub in [Hub::Hinged, Hub::Hingeless] {
+            let prop = Prop { radius: r_rot, hub: 0.3, chord, blades: 4, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: Some(hub), stiffness: 1.0 };
+            let p = Params::of(&prop, 1.0).unwrap();
+            let mut s = State::default();
+            let (mut vel, mut rate, mut t_flap, mut push) = (V3::ZERO, v3(0.1, 0.0, 0.0), V3::ZERO, V3::ZERO);
+            for tick in 0..360 {
+                // Tilt the disc to put a moment against the rate: h·T·(UP × t) = −h·T·kd·rate.
+                let t_cmd = UP.cross(rate) * kd;
+                t_flap += (t_cmd - t_flap) * (dt / tau_flap);
+                let f_harm = (t_cmd - t_flap) * (k_harm / p.i);
+                let f_cor = UP.cross(t_flap) * (2.0 * omega * omega * cone);
+                push = s.step(&p, UP, omega, vel + rate.cross(r), f_harm + f_cor, 0.0, dt, hub_inv_mass(mass, inertia, r, |v| v));
+                vel += push * (dt / mass);
+                let tq = r.cross(t_flap * thrust + push);
+                rate += v3(tq.x / inertia[0], tq.y / inertia[1], tq.z / inertia[2]) * dt;
+                assert!(rate.len().is_finite() && rate.len() < 0.5, "{hub:?}: rate {rate:?} at tick {tick}");
+            }
+            println!("{hub:?}: rate {:.2e} rad/s, push {:.2} N", rate.len(), push.len());
+            assert!(rate.len() < 0.01, "{hub:?}: rate {rate:?}");
+            assert!(push.len() < 50.0, "{hub:?}: push {push:?}");
+        }
+    }
+
     #[test]
     fn teetering_and_propellers_have_no_lag() {
         assert!(Params::of(&rotor(Hub::Teetering, 2), 1.0).is_none());
         assert!(Params::of(&Prop { propeller: true, ..rotor(Hub::Hinged, 3) }, 1.0).is_none());
+        assert!(Params::of(&Prop { tail_rotor: true, ..rotor(Hub::Hinged, 3) }, 1.0).is_none());
         // Two blades: steady lag, no whirl.
         let p = Params::of(&rotor(Hub::Hinged, 2), 1.0).unwrap();
         let mut s = State::default();
-        assert_eq!(s.step(&p, UP, 30.0, v3(1.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), 0.0, 1.0 / 60.0), V3::ZERO);
+        assert_eq!(s.step(&p, UP, 30.0, v3(1.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), 0.0, 1.0 / 60.0, |_, _| 0.0), V3::ZERO);
     }
 }

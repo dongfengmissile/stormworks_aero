@@ -691,8 +691,9 @@ unsafe fn tilted(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) -
         return draw();
     }
     let def = read_usize_at(c + 0x58);
-    if !readable(def + OFF_DEF_PROP_FLAGS, 4) || read_u32_at(def + OFF_DEF_PROP_FLAGS) & 4 != 0 {
-        return draw(); // not a rotor (`PropDef::rotor`)
+    // Rotors (`PropDef::rotor`) and the tail rotor (its cant).
+    if !readable(def + OFF_DEF_PROP_FLAGS, 4) || !(read_u32_at(def + OFF_DEF_PROP_FLAGS) & 4 == 0 || crate::game::editor::def_name(def).is_some_and(|n| crate::marks::tail_rotor(&n))) {
+        return draw();
     }
     // Drawn upright until the definition's files are read (a frame or two).
     let (Some(info), Some([_, sy, sz])) = (prop_info(def), mirror_signs(def)) else { return draw() };
@@ -1015,7 +1016,7 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
     let colours = if a8 & 0xFF != 0 { [a10 as u32; 3] } else { [read_u32_at(c + 0x60), read_u32_at(c + 0x64), read_u32_at(c + 0x68)] };
     let def = read_usize_at(c + 0x58);
     let base = read_usize_at(def);
-    if let Some(shape) = crate::fx::draw::INSTALLED.load(Ordering::Relaxed).then(|| disc_shape(def)).flatten() {
+    if let Some(shape) = crate::fx::draw::INSTALLED.load(Ordering::Relaxed).then(|| crate::rotor::hubdraw::active_disc().or_else(|| disc_shape(def))).flatten() {
         // A see-through disc (`fx::draw`), fading in over the sharp blades, then alone.
         let (total, mask) = blade_mask(c);
         let active = mask.count_ones();

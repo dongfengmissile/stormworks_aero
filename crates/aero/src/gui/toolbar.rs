@@ -513,8 +513,12 @@ static WIDTH: SliderRow = SliderRow::new();
 static TILT: SliderRow = SliderRow::new();
 /// Rotor hub type: `Hub::ALL` in order.
 static HUB: DropdownRow = DropdownRow::new();
-/// Blade count of a teetering rotor: only 2 (replaces the game's 2..8 row).
+/// Blade count of a teetering rotor or a tail rotor head that fixes it: only that count
+/// (replaces the game's 2..8 row).
 static BLADES: DropdownRow = DropdownRow::new();
+/// Tail rotor head (`marks::TailStyle::ALL` in order) and cant, degrees (`marks::TAIL_CANT_RANGE`).
+static TAIL_STYLE: DropdownRow = DropdownRow::new();
+static TAIL_CANT: SliderRow = SliderRow::new();
 /// Rotor blade stiffness, % of a typical blade's.
 static STIFF: SliderRow = SliderRow::new();
 /// Rotor lag damping, % of the hub's own (not on teetering heads).
@@ -545,33 +549,40 @@ pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, 
     if had {
         *(flags as *mut u32) &= !DEF_FLAG_LENGTH_ROW;
     }
-    // A teetering rotor has two blades: the game's 2..8 row is left out the same way (its test
-    // byte cleared) and `add_prop_rows` adds one with only 2.
+    // A teetering rotor has two blades, a tail rotor head may fix its count: the game's 2..8 row
+    // is left out the same way (its test byte cleared) and `add_prop_rows` adds one with only that.
     let addrs = stormworks_core::addrs::get();
-    let teeter = teetering(comp) && addrs.blade_row_test.is_some();
-    let test = if teeter { read_usize_at(comp + 0x58) } else { 0 };
+    let lock = locked_blades(comp).filter(|_| addrs.blade_row_test.is_some());
+    let test = if lock.is_some() { read_usize_at(comp + 0x58) } else { 0 };
     let test = if test >= PTR_MIN && readable(test, 8) { read_usize_at(test) + crate::offsets::OFF_DEF_MESH1 } else { 0 };
     let shown = test >= PTR_MIN && readable(test, 1) && *(test as *const u8) != 0;
-    if teeter {
-        *((comp + crate::offsets::OFF_PROP_BLADES) as *mut u32) = 2;
+    if let Some(n) = lock {
+        *((comp + crate::offsets::OFF_PROP_BLADES) as *mut u32) = n;
     }
     if shown {
         *(test as *mut u8) = 0;
     }
-    // Aircraft Propeller: Collective is the blade pitch, so the game's Blade Pitch row (a fixed
-    // offset added to it) goes, and selecting the part sets that offset to 0. The water bit hides
-    // the row; with flags & 4 the game's Blade Count row still shows (`flags&2 && flags&4`).
+    // Aircraft Propeller and tail rotor: Collective is the blade pitch, so the game's Blade Pitch
+    // row (a fixed offset added to it) goes, and selecting the part sets that offset to 0. The
+    // water bit hides the row; with flags & 4 the game's Blade Count row still shows (`flags&2 && flags&4`).
     let def_flags = if flags >= PTR_MIN && readable(flags, 4) { read_u32_at(flags) } else { 0 };
     let prop = def_flags & (DEF_FLAG_WATER | 4) == 4
-        && crate::game::editor::def_name(read_usize_at(comp + 0x58)).is_some_and(|n| crate::marks::aircraft_propeller(&n))
+        && crate::game::editor::def_name(read_usize_at(comp + 0x58)).is_some_and(|n| crate::marks::aircraft_propeller(&n) || crate::marks::tail_rotor(&n))
         && addrs.pitch_row_test.is_some()
         && readable(comp + crate::offsets::OFF_PROP_PITCH, 4);
+    let hide_count = prop && lock.is_some();
     if prop {
         *((comp + crate::offsets::OFF_PROP_PITCH) as *mut i32) = 0;
         *(flags as *mut u32) |= DEF_FLAG_WATER;
+        if hide_count {
+            *(flags as *mut u32) &= !4;
+        }
     }
     orig(comp, ctx, panel);
     if prop {
+        if hide_count {
+            *(flags as *mut u32) |= 4;
+        }
         *(flags as *mut u32) &= !DEF_FLAG_WATER;
     }
     if shown {
@@ -597,8 +608,8 @@ unsafe fn add_prop_rows(comp: usize, ctx: usize, panel: usize) {
         return;
     }
     let mark = crate::marks::get(comp).unwrap_or_default();
-    if teetering(comp) {
-        BLADES.add(comp, ctx, panel, "Blade Count", &[(2, "2 Blades")], 2);
+    if let Some(n) = locked_blades(comp) {
+        BLADES.add(comp, ctx, panel, "Blade Count", &[(n, format!("{n} Blades").as_str())], n);
     }
     if readable(comp + crate::offsets::OFF_PROP_LENGTH, 4) {
         let l = f32::from_bits(read_u32_at(comp + crate::offsets::OFF_PROP_LENGTH));
@@ -610,6 +621,14 @@ unsafe fn add_prop_rows(comp: usize, ctx: usize, panel: usize) {
     WIDTH.add(comp, ctx, panel, "Blade Width", "%.0f%%", (w * 100.0).round(), (lo * 100.0, hi * 100.0, 5.0));
     if crate::game::editor::def_name(def).is_some_and(|n| crate::marks::aircraft_propeller(&n)) {
         add_propeller_rows(comp, ctx, panel, mark.prop.unwrap_or_default());
+    }
+    if crate::game::editor::def_name(def).is_some_and(|n| crate::marks::tail_rotor(&n)) {
+        use crate::marks::TailStyle;
+        let opts: Vec<(u32, &str)> = TailStyle::ALL.iter().enumerate().map(|(i, s)| (i as u32, s.label())).collect();
+        let style = TailStyle::of(mark.tail, prop_blades(comp));
+        TAIL_STYLE.add(comp, ctx, panel, "Tail Rotor Style", &opts, style.index() as u32);
+        let (lo, hi) = crate::marks::TAIL_CANT_RANGE;
+        TAIL_CANT.add(comp, ctx, panel, "Cant Angle", "%.0f deg", mark.mast_tilt.unwrap_or(0.0).round(), (lo, hi, 1.0));
     }
     // Rotors (cyclic and collective: `PropDef::rotor`), not propellers or tail rotors; a coaxial
     // head stacks on the shaft, so it has no tilt.
@@ -680,6 +699,32 @@ unsafe fn teetering(comp: usize) -> bool {
     flags & 2 == 0 && flags & 4 == 0 && crate::physics::prop::Hub::of(mark.hub) == crate::physics::prop::Hub::Teetering
 }
 
+/// A part's blade count setting (0 if unreadable).
+unsafe fn prop_blades(comp: usize) -> u32 {
+    if readable(comp + crate::offsets::OFF_PROP_BLADES, 4) {
+        read_u32_at(comp + crate::offsets::OFF_PROP_BLADES)
+    } else {
+        0
+    }
+}
+
+/// The blade count a tail rotor's head fixes (`marks::TailStyle::locked_blades`).
+unsafe fn tail_locked_blades(comp: usize) -> Option<u32> {
+    if comp < PTR_MIN || !readable(comp + 0x58, 8) || !crate::game::editor::def_name(read_usize_at(comp + 0x58)).is_some_and(|n| crate::marks::tail_rotor(&n)) {
+        return None;
+    }
+    crate::marks::TailStyle::of(crate::marks::get(comp).and_then(|m| m.tail), prop_blades(comp)).locked_blades()
+}
+
+/// The only blade count the part's head takes: 2 on a teetering rotor, or its tail rotor head's.
+unsafe fn locked_blades(comp: usize) -> Option<u32> {
+    if teetering(comp) {
+        Some(2)
+    } else {
+        tail_locked_blades(comp)
+    }
+}
+
 /// A coaxial rotor part with a top power connection (`rotor_coaxial_*` but the `_end` parts):
 /// `def.flags & 0x40000000`, knowledge/vehicle-model.md "Top power connection".
 unsafe fn top_connection(def: usize) -> bool {
@@ -700,12 +745,29 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
         m.blade_width = (w != 1.0).then_some(w);
         crate::marks::set(comp, Some(m), true);
     }
-    if let Some((comp, v)) = TILT.moved(editor) {
-        let (lo, hi) = crate::marks::MAST_TILT_RANGE;
-        let d = v.round().clamp(lo, hi);
+    // A tail rotor's cant is its mast tilt, over a wider range.
+    for (row, (lo, hi)) in [(&TILT, crate::marks::MAST_TILT_RANGE), (&TAIL_CANT, crate::marks::TAIL_CANT_RANGE)] {
+        if let Some((comp, v)) = row.moved(editor) {
+            let d = v.round().clamp(lo, hi);
+            let mut m = crate::marks::get(comp).unwrap_or_default();
+            m.mast_tilt = (d != 0.0).then_some(d);
+            crate::marks::set(comp, Some(m), true);
+        }
+    }
+    if let Some((comp, v)) = TAIL_STYLE.moved(editor) {
+        use crate::marks::TailStyle;
         let mut m = crate::marks::get(comp).unwrap_or_default();
-        m.mast_tilt = (d != 0.0).then_some(d);
+        let was = TailStyle::of(m.tail, prop_blades(comp)).locked_blades();
+        let style = TailStyle::ALL[(v as usize).min(TailStyle::ALL.len() - 1)];
+        m.tail = Some(style);
         crate::marks::set(comp, Some(m), true);
+        if let Some(n) = style.locked_blades().filter(|_| readable(comp + crate::offsets::OFF_PROP_BLADES, 4)) {
+            *((comp + crate::offsets::OFF_PROP_BLADES) as *mut u32) = n;
+        }
+        // The Blade Count row is the head's fixed count or the game's 2..8 one: build the panel again.
+        if style.locked_blades() != was && !stormworks_core::toolbar::rebuild_panel(editor, comp) {
+            crate::logging::log_line("part panel: not rebuilt (unknown game build); select the part again to see Blade Count change");
+        }
     }
     if let Some((comp, v)) = HUB.moved(editor) {
         use crate::physics::prop::Hub;
@@ -750,9 +812,9 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
             set_style(comp, |p| p.down = tenths(v));
         }
     }
-    if let Some((comp, _)) = BLADES.moved(editor) {
+    if let Some((comp, v)) = BLADES.moved(editor) {
         if readable(comp + crate::offsets::OFF_PROP_BLADES, 4) {
-            *((comp + crate::offsets::OFF_PROP_BLADES) as *mut u32) = 2;
+            *((comp + crate::offsets::OFF_PROP_BLADES) as *mut u32) = v.clamp(2, 8);
         }
     }
     if let Some((comp, v)) = STIFF.moved(editor) {

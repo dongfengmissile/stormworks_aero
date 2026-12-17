@@ -85,6 +85,8 @@ struct Head {
     rides: Vec<bool>,
     /// The blade at each bend level: (tip angle, rad; mesh).
     levels: Vec<(f64, Obj)>,
+    /// Disc colour profile built from the custom blade mesh so blurred discs use its paint slots.
+    disc: Option<Arc<crate::rotor::blur::DiscShape>>,
     ready: AtomicBool,
     /// When it was loaded and on which thread; whether a slow upload was reported.
     born: Instant,
@@ -345,19 +347,22 @@ pub(crate) unsafe fn replace_default_meshes(def: usize, evq: usize) {
     }
     let name = crate::game::editor::def_name(def).unwrap_or_default();
     let prop = crate::marks::aircraft_propeller(&name);
+    let tail = crate::marks::tail_rotor(&name);
     let flags = read_u32_at(def + OFF_DEF_PROP_FLAGS);
-    if flags & 6 != 0 && !prop {
+    if flags & 6 != 0 && !prop && !tail {
         return;
     }
     let Some(info) = crate::rotor::blur::prop_info_sync(def) else { return };
-    if info.heavy || (info.airscrew && !prop) {
+    if info.heavy || (info.airscrew && !prop && !tail) {
         return;
     }
     // Cache the original game meshes in `PARTS` before reloading `mesh_0`/`mesh_1` in place.
     let Some(part) = part_of(def, &info) else { return };
-    let blades = 3usize;
+    let blades = if tail { 2usize } else { 3 };
     let look = if prop {
         Look::Propeller(crate::marks::PropStyle::default().look())
+    } else if tail {
+        Look::Tail(crate::marks::TailStyle::of(None, blades as u32))
     } else {
         Look::of(None, blades as u32)
     };
@@ -482,10 +487,11 @@ unsafe fn build(key: Key, part: &Part, length: f64, width: f64, tilt: f64, evq: 
         };
         pieces.push(Some(o));
     }
+    let disc = blade_disc(&blade, kit.fit.width);
     let span = bladebend::span_of(&blade)?;
     let mut levels = Vec::new();
-    // Propeller blades are rigid: the unbent one only.
-    let (lo, hi) = if prop { (0.0, 0.0) } else { (LEVEL_LO, LEVEL_HI) };
+    // Propeller and tail rotor blades are rigid: the unbent one only.
+    let (lo, hi) = if matches!(key.look, Look::Propeller(_) | Look::Tail(_)) { (0.0, 0.0) } else { (LEVEL_LO, LEVEL_HI) };
     let mut deg = lo;
     while deg <= hi + 1e-9 {
         let lift = bladebend::lift_for(span, deg.to_radians());
@@ -503,7 +509,42 @@ unsafe fn build(key: Key, part: &Part, length: f64, width: f64, tilt: f64, evq: 
         levels.len(),
         thread_id()
     ));
-    Some(Arc::new(Head { base: key.def, evq, kit, pieces, rides, levels, ready: AtomicBool::new(false), born: Instant::now(), thread: thread_id(), late: AtomicBool::new(false) }))
+    Some(Arc::new(Head { base: key.def, evq, kit, pieces, rides, levels, disc, ready: AtomicBool::new(false), born: Instant::now(), thread: thread_id(), late: AtomicBool::new(false) }))
+}
+
+/// Build the blur disc profile from the custom blade mesh (with `Blade Width` applied to chord and
+/// thickness, and outward winding matching vertex normals so `disc_profile` sees the right faces).
+fn blade_disc(mesh: &bladebend::Mesh, width: f64) -> Option<Arc<crate::rotor::blur::DiscShape>> {
+    let w = width.max(1e-3);
+    let mut tris = Vec::with_capacity(mesh.indices.len() / 3);
+    let mut cols = Vec::with_capacity(mesh.indices.len() / 3);
+    let mut tip = 0.0f64;
+    for t in mesh.indices.chunks_exact(3) {
+        let [v0, v1, v2] = [t[0] as usize, t[1] as usize, t[2] as usize].map(|i| &mesh.verts[i]);
+        let mut p = [v0, v1, v2].map(|v| crate::math::v3(v.pos[0] as f64, v.pos[1] as f64 * w, v.pos[2] as f64 * w));
+        let mut c = [v0.rgba, v1.rgba, v2.rgba];
+        let g = (p[1] - p[0]).cross(p[2] - p[0]);
+        let vn = crate::math::v3(
+            (v0.normal[0] + v1.normal[0] + v2.normal[0]) as f64,
+            (v0.normal[1] + v1.normal[1] + v2.normal[1]) as f64 / w,
+            (v0.normal[2] + v1.normal[2] + v2.normal[2]) as f64 / w,
+        );
+        if g.dot(vn) < 0.0 {
+            p.swap(1, 2);
+            c.swap(1, 2);
+        }
+        let n = (p[1] - p[0]).cross(p[2] - p[0]).norm();
+        if n.len() < 0.5 {
+            continue;
+        }
+        for q in &p {
+            tip = tip.max(q.x.hypot(q.z));
+        }
+        tris.push((p, n));
+        cols.push(c);
+    }
+    let bands = stormworks_core::defs::disc_profile(&tris, &cols)?;
+    Some(Arc::new((tip, bands)))
 }
 
 /// One part's draw with its head.
@@ -597,6 +638,11 @@ fn world(xf: &Xf, part: &[f64; 16]) -> [f64; 16] {
         let (i, j) = (k / 4, k % 4);
         (0..4).map(|n| m[4 * i + n] * part[4 * n + j]).sum()
     })
+}
+
+/// Disc colour profile of the head currently drawing (`blur::draw_part`).
+pub(crate) fn active_disc() -> Option<Arc<crate::rotor::blur::DiscShape>> {
+    DRAWING.with(|x| x.borrow().as_ref().and_then(|d| d.head.disc.clone()))
 }
 
 /// Run a part's draw with its head, if it has one and the plugin flies it. `still`: the Select
@@ -695,14 +741,15 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
         return Err(Quiet);
     }
     // A rotor (`PropDef::rotor`) with rotor blades, not folded, not a heavy rotor's dome; or the
-    // Aircraft Propeller (only that part: other propellers keep the game's look).
+    // Aircraft Propeller (only that part: other propellers keep the game's look); or the tail rotor.
     let prop = crate::game::editor::def_name(variant).is_some_and(|n| crate::marks::aircraft_propeller(&n));
-    if read_u32_at(variant + OFF_DEF_PROP_FLAGS) & 6 != 0 && !prop {
+    let tail = crate::game::editor::def_name(variant).is_some_and(|n| crate::marks::tail_rotor(&n));
+    if read_u32_at(variant + OFF_DEF_PROP_FLAGS) & 6 != 0 && !prop && !tail {
         return Err(Quiet);
     }
     let marks = crate::marks::get(c);
     let info = crate::rotor::blur::prop_info(variant).ok_or(Quiet)?;
-    if info.heavy || (info.airscrew && !prop) {
+    if info.heavy || (info.airscrew && !prop && !tail) {
         return Err(Quiet);
     }
     if !loader_ok() {
@@ -734,16 +781,24 @@ unsafe fn drawing(c: usize, ma: usize, mb: usize) -> Result<Drawing, Why> {
     }
     let n = read_u32_at(c + OFF_PROP_BLADES).clamp(1, 8);
     let style = marks.as_ref().and_then(|m| m.prop).unwrap_or_default();
-    let look = if prop { Look::Propeller(style.look()) } else { Look::of(marks.as_ref().and_then(|m| m.hub), n) };
+    let look = if prop {
+        Look::Propeller(style.look())
+    } else if tail {
+        Look::Tail(crate::marks::TailStyle::of(marks.as_ref().and_then(|m| m.tail), n))
+    } else {
+        Look::of(marks.as_ref().and_then(|m| m.hub), n)
+    };
     let f = |o: usize| f32::from_bits(read_u32_at(c + o)) as f64;
     let (length, width) = (f(OFF_PROP_LENGTH), marks.as_ref().and_then(|m| m.blade_width).map_or(1.0, |w| w as f64));
-    let tilt = if prop { 0.0 } else { marks.as_ref().and_then(|m| m.mast_tilt).map_or(0.0, |t| t as f64) };
+    // The flight model's clamps (`model`): a rotor's mast tilt, a tail rotor's cant.
+    let (lo, hi) = if tail { crate::marks::TAIL_CANT_RANGE } else { crate::marks::MAST_TILT_RANGE };
+    let tilt = if prop { 0.0 } else { marks.as_ref().and_then(|m| m.mast_tilt).map_or(0.0, |t| t.clamp(lo, hi) as f64) };
     if !length.is_finite() {
         return Err(Log("blade length unreadable"));
     }
     let q = |x: f64| (x * 100.0).round() as i32;
     // A drive shaft up to the top connection: the coaxial lower head's, a pass-through propeller's.
-    let port = if prop { style.pass() && crate::rotor::propport::hooks::live() } else { crate::rotor::coaxport::keeps_top(marks.as_ref().and_then(|m| m.hub)) };
+    let port = if prop { style.pass() && crate::rotor::propport::hooks::live() } else { !tail && crate::rotor::coaxport::keeps_top(marks.as_ref().and_then(|m| m.hub)) };
     let key = Key { def: base, look, blades: n, length: q(length), width: q(width), tilt: q(tilt), port };
     let evq = read_usize_at(base + OFF_DEF_MESH1 + OBJ_EVQ);
     let last_ready = || -> Option<Arc<Head>> {
@@ -870,7 +925,7 @@ unsafe fn inputs(c: usize, kit: &Kit, pa: &[f64; 16], tilt: f64, s: [f64; 3]) ->
     let sign = crate::rotor::blur::pitch_sign_now();
     // A shaft turning backwards flies the mirror-image rotor: its stops mirrored (`model::drawn_pitch`).
     let back = crate::game::flight::prop_shaft_speed(c) < 0.0;
-    let collective = sign * crate::physics::model::drawn_pitch(raw, false, back);
+    let collective = sign * crate::physics::model::drawn_pitch_for(raw, false, matches!(kit.look, Look::Tail(_)), back);
     // k = w · r, r = (cos ψ, sin ψ) for a blade at azimuth ψ (`blur::mesh1_detour`'s basis: the
     // part's x and the spin axis × x, read off the game's blade matrices before its mirror); the
     // kit's pitch is collective + cyclic · (dir.x, dir.z). A game blade pointing where a mirrored

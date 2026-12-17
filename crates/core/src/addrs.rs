@@ -150,6 +150,13 @@ pub struct Resolved {
     pub sfx_bank_play: Option<usize>,
     pub sound_handle_release: Option<usize>,
 
+    // Component-mod Lua API (the `aero` table)
+    pub component_lua_registrar: Option<usize>,
+    pub lua_arg_slot: Option<usize>,
+    pub lua_string_alloc: Option<usize>,
+    pub lua_string_fill: Option<usize>,
+    pub lua_register_table: Option<usize>,
+
     // Derived globals
     pub game_settings: Option<usize>,
     pub net_is_multiplayer: Option<usize>,
@@ -176,7 +183,9 @@ pub struct Resolved {
     /// Advanced wheel tick's suspension / ground-contact force calls (threshold and clamped wrappers).
     pub wheel_threshold_returns: Vec<usize>,
     pub wheel_clamped_returns: Vec<usize>,
+    /// Pre-glass and post-glass `gl_set_depth_test_mask` calls in the scene renderer.
     pub fx_call_site: Option<usize>,
+    pub fx_call_site_post: Option<usize>,
     pub pass_a: Option<(usize, usize, usize)>,
     pub pass_b: Option<(usize, usize, usize)>,
     pub ret_mesh0: Option<usize>,
@@ -206,6 +215,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("camera_step", "48 8B C4 F3 0F 11 50 18 53 57 41 56 48 81 EC E0 00 00 00"),
     ("camera_sync", "4C 8B DC 55 56 57 41 54 49 8D 6B A1 48 81 EC C8 00 00 00"),
     ("capsule_tooltip", "48 89 4C 24 08 48 83 EC 18 0F 28 E3 48 8B D1 C7 44 24 28 00 00 00 00"),
+    ("component_lua_registrar", "48 89 5C 24 10 48 89 74 24 18 55 57 41 56 48 8D AC 24 50 FC FF FF 48 81 EC B0 04 00 00 48 8B 05"),
     ("chunk_draw", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8B 41 40"),
     ("chunk_pass_a_fn", "48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D A8 48 FE FF FF 48 81 EC 78 02 00 00 0F 29 70 A8 0F 29 78 98 44 0F 29 40 88 44 0F 29 88 78 FF FF FF 44 0F 29 90 68 FF FF FF"),
     ("chunk_pass_b_fn", "48 8B C4 48 89 58 20 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 F8 FE FF FF 48 81 EC D0 01 00 00 0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98"),
@@ -227,6 +237,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("find_port", "44 89 44 24 18 55 56 57 48 83 EC 30 41 8D 41 FE 41 8B F9"),
     ("force_emitter_draw", "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 08 F9 FF FF"),
     ("fx_call_fn", "41 80 BC 24 D9 00 00 00 00 74 ?? BA 06 00 00 00 49 8B CE"),
+    ("fx_call_site", "B2 01 49 8B CE E8 ?? ?? ?? ?? 45 33 C0 B2 01 49 8B CE E8 ?? ?? ?? ?? B2 01 49 8B CE E8 ?? ?? ?? ?? BA 01 00 00 00 49 8B CE E8"),
     ("game_settings_ctor", "40 53 48 83 EC 20 48 8D 1D ?? ?? ?? ?? 48 89 5C 24 38"),
     ("gl_set_depth_test_mask", "40 53 48 83 EC 20 41 0F B6 D8 B9 71 0B 00 00 84 D2 74 ??"),
     ("group_select", "48 89 5C 24 20 41 56 48 83 EC 20 48 89 6C 24 30 4D 8B F0"),
@@ -236,6 +247,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("icon_add_region", "48 89 5C 24 18 48 89 54 24 10 55 56 57 41 56 41 57 48 83 EC 20 45 8B F1 41 8B E8"),
     ("icon_find", "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 48 89 54 24 10 57 41 54 41 55 41 56 41 57 48 83 EC 20 48 8B FA 33 DB 8B A9 70 01 00 00"),
     ("key_event", "48 8B C4 4C 89 48 20 4C 89 40 18 48 89 50 10 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 98"),
+    ("lua_arg_slot", "4C 8B 49 20 4C 8B C1 85 D2 7E 18 48 63 C2 48 C1 E0 04 49 03 01 48 3B 41 10 72 07 48 8D 05 ?? ?? ?? ?? C3 B9 D8 B9 F0 FF"),
     ("make_action", "48 89 5C 24 08 48 89 74 24 10 57 48 81 EC 80 00 00 00 0F 29 74 24 70 0F 29 7C 24 60"),
     ("make_toggle", "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 57 48 81 EC 90 00 00 00 0F 29 70 E8 0F 29 78 D8"),
     ("matrix_interp", "4C 8B DC 53 56 57 48 81 EC F0 00 00 00 41 0F 29 73 D8"),
@@ -345,6 +357,8 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     let vt_wheel = pe.find_vtable(b".?AUc_scene_vehicle_component_wheel_advanced@@", 0);
     r.wheel_tick = record("wheel_tick", vt_wheel.and_then(|v| pe.vtable_slot(v, 105)));
     r.connector_vtable = record("connector_vtable", pe.find_vtable(b".?AUc_scene_vehicle_component_connector@@", 0));
+    // The screen Lua initializer registers its tables with the same string and table helpers.
+    let lua_screen_init = pe.find_vtable(b".?AUc_microprocessor_lua_script@@", 0).and_then(|v| pe.vtable_slot(v, 3));
 
     // 2. Single-pass masked AOB batch scan across `.text`
     let parsed: Vec<Vec<Option<u8>>> = AOB_SPECS.iter().map(|(_, s)| parse_sig(s)).collect();
@@ -394,6 +408,7 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.camera_sync = uniq("camera_sync", &mut record);
     r.capsule_tooltip = uniq("capsule_tooltip", &mut record);
     r.chunk_draw = uniq("chunk_draw", &mut record);
+    r.component_lua_registrar = uniq("component_lua_registrar", &mut record);
     let chunk_pass_a_fn = uniq("chunk_pass_a_fn", &mut record);
     let chunk_pass_b_fn = uniq("chunk_pass_b_fn", &mut record);
     r.clone_state = uniq("clone_state", &mut record);
@@ -427,11 +442,24 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.gl_set_depth_test_mask = uniq("gl_set_depth_test_mask", &mut record);
     r.group_select = uniq("group_select", &mut record);
     r.gstr_reserve = uniq("gstr_reserve", &mut record);
+    // The game string reserve is also the Lua table-name allocator.
+    r.lua_string_alloc = record("lua_string_alloc", r.gstr_reserve);
+    // In the screen Lua initializer the fill and register calls follow the name allocation.
+    let after_alloc = |k: usize| {
+        let (si, sa) = (lua_screen_init?, r.lua_string_alloc?);
+        let calls = pe.find_calls(si, 0x600);
+        let pos = calls.iter().position(|&(_, t)| t == sa)?;
+        calls.get(pos + k).map(|&(_, t)| t)
+    };
+    let (fill, register) = (after_alloc(1), after_alloc(2));
+    r.lua_string_fill = record("lua_string_fill", fill);
+    r.lua_register_table = record("lua_register_table", register);
     r.help_popup_add = uniq("help_popup_add", &mut record);
     r.help_popup_set_shown = uniq("help_popup_set_shown", &mut record);
     r.icon_add_region = uniq("icon_add_region", &mut record);
     r.icon_find = uniq("icon_find", &mut record);
     r.key_event = uniq("key_event", &mut record);
+    r.lua_arg_slot = uniq("lua_arg_slot", &mut record);
     r.make_action = uniq("make_action", &mut record);
     r.make_toggle = uniq("make_toggle", &mut record);
     r.matrix_interp = uniq("matrix_interp", &mut record);
@@ -619,12 +647,18 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     }
 
     // 6. Derived mid-function hook/patch sites
-    let fx_site = fx_call_fn.zip(r.gl_set_depth_test_mask).and_then(|(f, gl)| {
-        let p = parse_sig("45 33 C0 B2 01 49 8B CE E8");
-        let h: Vec<usize> = pe.find_in_range(f, 0x200, &p).into_iter().filter(|&at| pe.rip_target(at + 9) == Some(gl)).collect();
-        h.first().copied()
+    // The scene renderer's `gl_set_depth_test_mask` call right before the glass pass.
+    let fx_site = r.gl_set_depth_test_mask.and_then(|gl| {
+        let h = &hits[idx_of("fx_call_site")];
+        (h.len() == 1 && pe.rip_target(h[0] + 19) == Some(gl)).then(|| h[0] + 10)
     });
     r.fx_call_site = record("fx_call_site", fx_site);
+    // The same call right after the glass pass.
+    let fx_site_post = fx_call_fn.zip(r.gl_set_depth_test_mask).and_then(|(f, gl)| {
+        let p = parse_sig("45 33 C0 B2 01 49 8B CE E8");
+        pe.find_in_range(f, 0x200, &p).into_iter().find(|&at| pe.rip_target(at + 9) == Some(gl))
+    });
+    r.fx_call_site_post = record("fx_call_site_post", fx_site_post);
 
     let pass_a = chunk_pass_a_fn.and_then(|f| {
         let p = parse_sig("83 7E 38 00 0F 84");
@@ -762,7 +796,8 @@ mod tests {
         assert_eq!(r.game_air_force_returns, vec![0x444cb0, 0x49df4e]);
         assert_eq!(r.threshold_thrust_returns, vec![(0x3b643e, 1), (0x3b834e, 1), (0x3a4289, 4), (0x457fdc, 16)]);
         assert_eq!(r.clamped_thrust_returns, vec![(0x49b84c, 2), (0x49c210, 2), (0x49e09c, 2), (0x4573f0, 8), (0x455119, 16)]);
-        assert_eq!(r.fx_call_site, Some(0x73e382));
+        assert_eq!(r.fx_call_site, Some(0x73ce6a));
+        assert_eq!(r.fx_call_site_post, Some(0x73e382));
         assert_eq!(r.pass_a, Some((0x507c7b, 0x508737, 0x507c85)));
         assert_eq!(r.pass_b, Some((0x50691f, 0x5073ff, 0x506927)));
         assert_eq!(r.ret_mesh0, Some(0x839977));
@@ -776,5 +811,10 @@ mod tests {
         assert_eq!(r.connector_vtable, Some(0xc099b8));
         assert_eq!(r.wheel_threshold_returns, vec![0x40f58e, 0x40f7c2, 0x410297]);
         assert_eq!(r.wheel_clamped_returns, vec![0x40f655, 0x40f88c, 0x410335]);
+        assert_eq!(r.component_lua_registrar, Some(0x390880));
+        assert_eq!(r.lua_arg_slot, Some(0x9de20));
+        assert_eq!(r.lua_string_alloc, Some(0x184cc0));
+        assert_eq!(r.lua_string_fill, Some(0xa50460));
+        assert_eq!(r.lua_register_table, Some(0x244f80));
     }
 }

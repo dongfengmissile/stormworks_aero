@@ -48,7 +48,7 @@ mod file {
     pub(crate) static WING_SELECT_KEY: Bind = Bind::new("Shift");
 
     /// What the mod manager shows: the "All vehicles" settings and every key.
-    fn list() -> [Setting; 19] {
+    fn list() -> [Setting; 21] {
         let labels = [
             ("Plugin flight model", "Use custom aerodynamics instead of stock air physics. Water physics are unchanged."),
             ("Propeller and rotor model", "Simulate propellers and rotors with blade-element theory and propwash."),
@@ -57,12 +57,14 @@ mod file {
             ("Rotor blur", "Render motion blur on fast-spinning blades."),
             ("Jet exhaust smoke", "Enable exhaust smoke on jet engines."),
             ("Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect)."),
-            ("Aerodynamic effects", "Enable wingtip vortices and wing condensation in humid air."),
+            ("Aerodynamic effects", "Enable wingtip vortices, wing condensation, and Mach clouds in humid air."),
             ("Condensation in any weather", "Show condensation effects regardless of humidity."),
             ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
             ("G-force effects", "Seated players grey out, black out and pass out under high g, with red-out under negative g, and take damage at extreme g."),
             ("Wing flexibility & flutter", "Bend and twist wings under lift, G-loads, touchdown bounce, and flutter."),
             ("Wing flex affects flight", "Wing bending, twisting, and flutter affect lift, roll control, and handling."),
+            ("Mach clouds", "Show transonic vapor cones around aircraft near the speed of sound."),
+            ("Rotor wash dust", "Show dust, snow and spray kicked up by rotor downwash near the ground."),
         ];
         let f = flags();
         let flag = |i: usize| Setting { id: f[i].0, label: labels[i].0, tip: labels[i].1, value: Value::Flag(f[i].1) };
@@ -80,6 +82,8 @@ mod file {
             flag(5),
             flag(7),
             flag(8),
+            flag(13),
+            flag(14),
             Setting {
                 id: "analysis_window",
                 label: "Analysis window",
@@ -152,7 +156,7 @@ mod file {
         swml::get(&list(), id)
     }
 
-    fn flags() -> [(&'static str, &'static AtomicBool); 13] {
+    fn flags() -> [(&'static str, &'static AtomicBool); 15] {
         [
             ("flight_model", &crate::game::flight::ENABLED),
             ("propeller_model", &crate::game::flight::PROPS),
@@ -167,6 +171,8 @@ mod file {
             ("g_force", &crate::game::flight::G_FORCE),
             ("wing_flex", &crate::game::flight::WING_FLEX),
             ("wing_flex_aero", &crate::game::flight::WING_FLEX_AERO),
+            ("aero_effects_mach_clouds", &crate::fx::MACH_CLOUDS),
+            ("aero_effects_rotor_dust", &crate::fx::DUST),
         ]
     }
 
