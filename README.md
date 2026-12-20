@@ -20,13 +20,22 @@ Workbench tools for checking and animating jointed assemblies. Was originally pa
 
 ## Install
 
+### SWML
+
+1. Install the [Stormworks Mod Loader (SWML)](https://swml.kivts.net/install).
+2. In the SWML launcher, use **Add mod…** to import `stormworks_aero_swml.zip` and/or `stormworks_mechanisms_swml.zip` from Releases.
+3. Enable the mods and launch Stormworks from SWML. Restart the game after adding or updating a mod.
+
+### Proxy loader
+
 1. Install the [proxy mod loader](https://github.com/dongfengmissile/stormworks_proxy_mod_loader): place its `dbghelp.dll` next to `stormworks64.exe`. On Linux (Proton), set the game's Steam launch options to:
    ```
    WINEDLLOVERRIDES="dbghelp=n,b" %command%
    ```
 2. Download `StormworksAero.dll` and/or `StormworksMechanisms.dll` from Releases (or build them below) and copy them into `<Stormworks>/Mods/`.
 
-Settings and keybindings are managed in the mod loader menu (`F6`). Logs are written to `<Stormworks>/UserData/logs/aero.log` and `mechanisms.log`.
+
+With either loader, plugin logs are written to `<Stormworks>/UserData/logs/aero.log` and `<Stormworks>/UserData/logs/mechanisms.log`.
 
 ## Build
 
@@ -41,6 +50,13 @@ Or with verbose diagnostic logging enabled:
 
 ```sh
 cargo build --target x86_64-pc-windows-gnu --features logging --workspace --lib
+```
+
+For SWML (requires Python 3):
+
+```sh
+cargo build --target x86_64-pc-windows-gnu --profile swml --features swml-native --workspace --lib
+python3 swml/package.py target/x86_64-pc-windows-gnu/swml target/swml-packages
 ```
 
 ## Credits & License

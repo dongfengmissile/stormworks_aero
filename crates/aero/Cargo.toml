@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 logging = ["stormworks_core/logging"]
+swml-native = []
 
 [dependencies]
 stormworks_core = { path = "../core", features = ["swml"] }

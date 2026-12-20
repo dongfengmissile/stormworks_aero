@@ -111,6 +111,8 @@ pub struct Setting {
 /// read or written.
 pub static MANAGED: AtomicBool = AtomicBool::new(false);
 
+pub mod native;
+
 /// `<bool|key|hold> <id> <default> <label> | <tooltip>` per setting; a flag's default is its
 /// current value.
 pub fn describe(list: &[Setting]) -> String {

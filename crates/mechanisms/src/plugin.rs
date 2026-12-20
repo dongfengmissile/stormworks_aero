@@ -4,6 +4,7 @@ use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
+#[cfg(any(not(feature = "swml-native"), feature = "logging"))]
 use std::thread;
 
 use stormworks_core::plugin::{appdata, disabled, exe_dir};
@@ -54,9 +55,9 @@ pub unsafe extern "C" fn swml_set(id: *const c_char, value: *const c_char) {
 /// The game's folder and `%APPDATA%/Stormworks`.
 pub(crate) static PATHS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
 
-fn bootstrap() {
+fn bootstrap() -> bool {
     let booted = stormworks_core::unload::Booted;
-    let Some(dir) = stormworks_core::plugin::start("mechanisms", GAME_BUILD_LABEL, PLUGIN_BUILD_LABEL) else { return };
+    let Some(dir) = stormworks_core::plugin::start("mechanisms", GAME_BUILD_LABEL, PLUGIN_BUILD_LABEL) else { return false };
     let game = exe_dir().unwrap_or_else(|| dir.clone());
     let _ = PATHS.set((game, appdata()));
     // The other plugins wait until our hooks are in (crate::hook).
@@ -84,28 +85,31 @@ fn bootstrap() {
     }
     drop(installing);
     drop(booted);
-
-    // Verbose builds: the hang watch looks every second, a heartbeat every ten.
     #[cfg(feature = "logging")]
-    {
-        let mut watch = crate::hang::Watch::new();
-        for second in 1u64.. {
-            thread::sleep(std::time::Duration::from_secs(1));
-            if stormworks_core::unload::STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            watch.check();
-            if second % 10 == 0 {
-                log_line(&format!(
-                    "heartbeat: {} MB, {} frames | editor ticks={} active={} snapshots={} mode={}",
-                    crate::hang::rss_mb(),
-                    crate::hang::FRAMES.load(Ordering::Relaxed),
-                    crate::editor::TICKS.load(Ordering::Relaxed),
-                    crate::editor::editor_active(),
-                    crate::editor::SNAPSHOTS.load(Ordering::Relaxed),
-                    crate::toolbar::mech_active(),
-                ));
-            }
+    let _ = thread::Builder::new().name("stormworks-mechanisms-watch".into()).spawn(watch);
+    true
+}
+
+#[cfg(feature = "logging")]
+fn watch() {
+    // Verbose builds: the hang watch looks every second, a heartbeat every ten.
+    let mut watch = crate::hang::Watch::new();
+    for second in 1u64.. {
+        thread::sleep(std::time::Duration::from_secs(1));
+        if stormworks_core::unload::STOP.load(Ordering::Relaxed) {
+            break;
+        }
+        watch.check();
+        if second % 10 == 0 {
+            log_line(&format!(
+                "heartbeat: {} MB, {} frames | editor ticks={} active={} snapshots={} mode={}",
+                crate::hang::rss_mb(),
+                crate::hang::FRAMES.load(Ordering::Relaxed),
+                crate::editor::TICKS.load(Ordering::Relaxed),
+                crate::editor::editor_active(),
+                crate::editor::SNAPSHOTS.load(Ordering::Relaxed),
+                crate::toolbar::mech_active(),
+            ));
         }
     }
 }
@@ -145,6 +149,17 @@ pub extern "C" fn swml_unload() -> bool {
     stormworks_core::unload::unload(|| {}, || {})
 }
 
+/// # Safety
+/// Called once by SWML with its API table and this mod's handle.
+#[cfg(feature = "swml-native")]
+#[no_mangle]
+pub unsafe extern "C" fn swml_mod_init(
+    api: *const stormworks_core::swml::native::Api,
+    module: *mut c_void,
+) -> std::ffi::c_int {
+    stormworks_core::swml::native::init(api, module, bootstrap)
+}
+
 #[no_mangle]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
@@ -157,6 +172,7 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_
             let _ = DisableThreadLibraryCalls(module);
         }
         SELF_MODULE.store(module as usize, Ordering::SeqCst);
+        #[cfg(not(feature = "swml-native"))]
         let _ = thread::Builder::new().name("stormworks-mechanisms-bootstrap".into()).spawn(|| {
             bootstrap();
         });

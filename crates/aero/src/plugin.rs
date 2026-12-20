@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+#[cfg(any(not(feature = "swml-native"), feature = "logging"))]
 use std::thread;
 
 use stormworks_core::plugin::{appdata, disabled, exe_dir};
@@ -26,10 +27,10 @@ pub(crate) fn paint_disabled() -> bool {
     PAINT_OFF.load(Ordering::SeqCst)
 }
 
-fn bootstrap() {
+fn bootstrap() -> bool {
     let booted = stormworks_core::unload::Booted;
     let Some(plugin_dir) = stormworks_core::plugin::start("aero", GAME_BUILD_LABEL, PLUGIN_BUILD_LABEL) else {
-        return;
+        return false;
     };
 
     // The other plugins wait until our hooks are in (crate::hook).
@@ -78,12 +79,16 @@ fn bootstrap() {
     }
     drop(installing);
     drop(booted);
+    #[cfg(feature = "logging")]
+    let _ = thread::Builder::new().name("stormworks-aero-watch".into()).spawn(watch);
+    true
+}
 
+#[cfg(feature = "logging")]
+fn watch() {
     // Verbose builds: per-10-second counters, so "never called" and "rejected" are distinguishable;
     // the hang watch looks every second.
-    #[cfg(feature = "logging")]
     let mut watch = crate::hang::Watch::new();
-    #[cfg(feature = "logging")]
     for second in 1u64.. {
         thread::sleep(std::time::Duration::from_secs(1));
         if stormworks_core::unload::STOP.load(Ordering::Relaxed) {
@@ -152,6 +157,17 @@ pub extern "C" fn swml_unload() -> bool {
     )
 }
 
+/// # Safety
+/// Called once by SWML with its API table and this mod's handle.
+#[cfg(feature = "swml-native")]
+#[no_mangle]
+pub unsafe extern "C" fn swml_mod_init(
+    api: *const stormworks_core::swml::native::Api,
+    module: *mut c_void,
+) -> std::ffi::c_int {
+    stormworks_core::swml::native::init(api, module, bootstrap)
+}
+
 #[no_mangle]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
@@ -164,6 +180,7 @@ pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_
             let _ = DisableThreadLibraryCalls(module);
         }
         SELF_MODULE.store(module as usize, Ordering::SeqCst);
+        #[cfg(not(feature = "swml-native"))]
         let _ = thread::Builder::new().name("stormworks-aero-bootstrap".into()).spawn(|| {
             bootstrap();
         });

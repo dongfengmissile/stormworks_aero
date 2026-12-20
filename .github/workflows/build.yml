@@ -31,6 +31,9 @@ jobs:
             directory: release
             suffix: ""
             features: ""
+          - profile: swml
+            directory: swml
+            features: swml-native
     env:
       # The overlay compiles Dear ImGui (C++) and links libstdc++ / winpthreads statically
       # (.cargo/config.toml): use the posix-thread mingw toolchain with lld (--icf=safe).
@@ -91,6 +94,7 @@ jobs:
       # Release assets need unique names: the debug DLLs get a _debug suffix.
       # MinGW embeds DWARF debug info inside the DLL; split it out into a separate symbol artifact
       - name: Collect the DLLs
+        if: matrix.profile != 'swml'
         env:
           BUILD_DIRECTORY: ${{ matrix.directory }}
           SUFFIX: ${{ matrix.suffix }}
@@ -108,11 +112,20 @@ jobs:
           done
           ls -lh dist/ symbols/
 
-      - name: Upload the DLLs
+      - name: Package native SWML mods
+        if: matrix.profile == 'swml'
+        run: |
+          dll_dir=target/x86_64-pc-windows-gnu/swml
+          for name in StormworksAero StormworksMechanisms; do
+            x86_64-w64-mingw32-objdump -p "$dll_dir/$name.dll" | grep -E '[[:space:]]swml_mod_init$'
+          done
+          python3 swml/package.py "$dll_dir" dist
+
+      - name: Upload the packages
         uses: actions/upload-artifact@v7
         with:
           name: packaged-${{ matrix.directory }}-${{ github.sha }}
-          path: dist/*.dll
+          path: dist/*
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
@@ -161,13 +174,13 @@ jobs:
             exit 0
           fi
 
-          printf 'Automatic Windows GNU builds of commit %s.\n\nWorkflow: %s\n\nRelease: minimal logging. Debug (_debug): diagnostic logging enabled.\n' \
+          printf 'Automatic Windows GNU builds of commit %s.\n\nWorkflow: %s\n\nRelease: minimal logging. Debug (_debug): diagnostic logging enabled. SWML (_swml.zip): import with Add mod.\n' \
             "$BUILD_SHA" "$BUILD_URL" > notes.md
 
           if gh release view latest-build >/dev/null 2>&1; then
             gh api --method PATCH "repos/$GH_REPO/git/refs/tags/latest-build" \
               -f sha="$BUILD_SHA" -F force=true
-            gh release upload latest-build dist/*.dll --clobber
+            gh release upload latest-build dist/* --clobber
             # The ZIPs of older builds.
             for old in stormworks_aero.zip stormworks_aero_debug.zip; do
               gh release delete-asset latest-build "$old" --yes 2>/dev/null || true
@@ -175,7 +188,7 @@ jobs:
             gh release edit latest-build --title "Latest development build" \
               --prerelease --latest=false --notes-file notes.md
           else
-            gh release create latest-build dist/*.dll --target "$BUILD_SHA" \
+            gh release create latest-build dist/* --target "$BUILD_SHA" \
               --title "Latest development build" --prerelease --latest=false \
               --notes-file notes.md
           fi

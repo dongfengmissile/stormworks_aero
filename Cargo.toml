@@ -18,3 +18,7 @@ opt-level = 2
 strip = true
 lto = true
 codegen-units = 1
+
+# Keep the loader-specific DLLs separate from the loose proxy-loader DLLs.
+[profile.swml]
+inherits = "release"
