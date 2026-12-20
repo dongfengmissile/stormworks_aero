@@ -5,7 +5,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
 
 use super::{
     bloom_ptr_idx, find_component_wing, mul_row4, tls_flex_snap, wing_local_flex_mat, AlignedMat4, FLEX_ACTIVE, FLEX_BODY_BITS,
@@ -25,7 +24,7 @@ const OFF_COMP_VTBL_COMP_DRAW: usize = 0x460;
 const OFF_COMP_VTBL_EXTRA_DRAW: usize = 0x468;
 
 type BodyDrawDynamic = unsafe extern "system" fn(usize, usize, *const [f64; 16], *const [f64; 16], usize, usize, usize, usize, usize, usize) -> usize;
-static ORIGINAL_BODY_DRAW: OnceLock<BodyDrawDynamic> = OnceLock::new();
+static ORIGINAL_BODY_DRAW: stormworks_core::hook::Original<BodyDrawDynamic> = stormworks_core::hook::Original::new();
 type BodyDrawPipes = unsafe extern "system" fn(usize, usize, *const [f64; 16], *const [f64; 16]);
 
 /// `body_draw_dynamic(body, queue, mat_cur_f64, mat_prev_f64, a5, a6, a7, a8, a9, a10)`; the detour
@@ -60,7 +59,7 @@ unsafe extern "system" fn body_draw_dynamic_detour(
     a9: usize,
     a10: usize,
 ) -> usize {
-    let Some(&orig) = ORIGINAL_BODY_DRAW.get() else { return 0 };
+    let Some(orig) = ORIGINAL_BODY_DRAW.get() else { return 0 };
     if stormworks_core::unload::STOP.load(Ordering::Relaxed) || body < PTR_MIN || mat_cur.is_null() || mat_prev.is_null() {
         return orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10);
     }

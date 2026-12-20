@@ -9,13 +9,13 @@ use crate::math::V3;
 use crate::memory::readable;
 
 pub(crate) type SetCursorDisabled = unsafe extern "system" fn(usize, usize) -> usize;
-pub(crate) static ORIGINAL_SET_CURSOR: OnceLock<SetCursorDisabled> = OnceLock::new();
+pub(crate) static ORIGINAL_SET_CURSOR: stormworks_core::hook::Original<SetCursorDisabled> = stormworks_core::hook::Original::new();
 /// The overlay wants a free cursor (the F8 list is open).
 pub(crate) static FREE_CURSOR: AtomicBool = AtomicBool::new(false);
 
 /// While `FREE_CURSOR`, the game's per-frame "hide and lock" becomes "normal cursor".
 pub(crate) unsafe extern "system" fn set_cursor_detour(w: usize, disabled: usize) -> usize {
-    let Some(&orig) = ORIGINAL_SET_CURSOR.get() else { return 0 };
+    let Some(orig) = ORIGINAL_SET_CURSOR.get() else { return 0 };
     orig(w, if FREE_CURSOR.load(Ordering::Relaxed) { 0 } else { disabled })
 }
 
@@ -33,7 +33,7 @@ pub(crate) type MouseLookAllowed = unsafe extern "system" fn(usize, usize, usize
 pub(crate) static ORIGINAL_SYNC: OnceLock<CameraSync> = OnceLock::new();
 const OFF_SIM_SCENE_ANCHOR_POS: usize = 0xAC0 + 0x60;
 pub(crate) type BuildFrame = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
-pub(crate) static ORIGINAL_BUILD_FRAME: OnceLock<BuildFrame> = OnceLock::new();
+pub(crate) static ORIGINAL_BUILD_FRAME: stormworks_core::hook::Original<BuildFrame> = stormworks_core::hook::Original::new();
 pub(crate) static ORIGINAL_LOOK: OnceLock<MouseLookAllowed> = OnceLock::new();
 pub(crate) type CameraStep = unsafe extern "system" fn(usize, usize, f32, usize) -> usize;
 pub(crate) type CameraStatus = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
@@ -198,7 +198,7 @@ pub(crate) unsafe extern "system" fn sync_detour(c: usize, block: usize, a3: usi
 /// detail however far the player is; the player's own anchor is put back right after (tile
 /// streaming and the listener read it outside this call).
 pub(crate) unsafe extern "system" fn build_frame_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> usize {
-    let Some(&orig) = ORIGINAL_BUILD_FRAME.get() else { return 0 };
+    let Some(orig) = ORIGINAL_BUILD_FRAME.get() else { return 0 };
     // The g-force vision edits the view this call publishes.
     let _building = crate::pilot::gload::BuildFrame::enter(s);
     let at = (s + OFF_SIM_SCENE_ANCHOR_POS) as *mut [f64; 3];

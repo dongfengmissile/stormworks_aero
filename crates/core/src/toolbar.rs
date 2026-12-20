@@ -685,7 +685,7 @@ pub fn take_out() {
 }
 
 type ToolbarInit = unsafe extern "system" fn(usize, usize);
-static ORIGINAL_INIT: OnceLock<ToolbarInit> = OnceLock::new();
+static ORIGINAL_INIT: crate::hook::Original<ToolbarInit> = crate::hook::Original::new();
 
 unsafe extern "system" fn toolbar_init_detour(toolbar: usize, ctx: usize) {
     let Some(orig) = ORIGINAL_INIT.get() else {
@@ -699,7 +699,7 @@ unsafe extern "system" fn toolbar_init_detour(toolbar: usize, ctx: usize) {
 }
 
 type EditorEvent = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> u8;
-static ORIGINAL_EVENT: OnceLock<EditorEvent> = OnceLock::new();
+static ORIGINAL_EVENT: crate::hook::Original<EditorEvent> = crate::hook::Original::new();
 
 unsafe extern "system" fn editor_event_detour(editor: usize, a2: usize, a3: usize, a4: usize, a5: usize, id: usize) -> u8 {
     let Some(orig) = ORIGINAL_EVENT.get() else {
@@ -713,7 +713,7 @@ unsafe extern "system" fn editor_event_detour(editor: usize, a2: usize, a3: usiz
 }
 
 type MouseButton = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> u8;
-static ORIGINAL_MOUSE: OnceLock<MouseButton> = OnceLock::new();
+static ORIGINAL_MOUSE: crate::hook::Original<MouseButton> = crate::hook::Original::new();
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn mouse_button_detour(editor: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, button: usize, action: usize) -> u8 {
@@ -782,41 +782,11 @@ pub unsafe fn on_tick(editor: usize) {
 pub unsafe fn install(plugin: Plugin) -> Result<(), String> {
     let base = MODULE_BASE.load(Ordering::SeqCst);
     let a = crate::addrs::get();
-    let targets: [(&str, Option<usize>, *mut std::ffi::c_void); 3] = [
-        ("toolbar init", a.toolbar_init, toolbar_init_detour as *mut std::ffi::c_void),
-        ("editor event", a.editor_event, editor_event_detour as *mut std::ffi::c_void),
-        ("editor mouse button", a.editor_mouse_button, mouse_button_detour as *mut std::ffi::c_void),
-    ];
-    let mut rvas = [0usize; 3];
-    for (i, &(name, rva, _)) in targets.iter().enumerate() {
-        let Some(rva) = rva else {
-            return Err(format!("{name}: address not resolved; no toolbar buttons"));
-        };
-        if !crate::hook::verify(base + rva, &[]) {
-            return Err(format!("{name}: invalid address {:#x}; no toolbar buttons", base + rva));
-        }
-        rvas[i] = rva;
-    }
-    let mut origs = [std::ptr::null_mut(); 3];
-    for (i, (name, _, detour)) in targets.iter().enumerate() {
-        match minhook::MinHook::create_hook((base + rvas[i]) as *mut std::ffi::c_void, *detour) {
-            Ok(o) => origs[i] = o,
-            Err(e) => {
-                for &prev_rva in &rvas[..i] {
-                    let _ = minhook::MinHook::remove_hook((base + prev_rva) as *mut std::ffi::c_void);
-                }
-                return Err(format!("create {name} hook: {e:?}; no toolbar buttons"));
-            }
-        }
-    }
-    let _ = ORIGINAL_INIT.set(std::mem::transmute::<*mut std::ffi::c_void, ToolbarInit>(origs[0]));
-    let _ = ORIGINAL_EVENT.set(std::mem::transmute::<*mut std::ffi::c_void, EditorEvent>(origs[1]));
-    let _ = ORIGINAL_MOUSE.set(std::mem::transmute::<*mut std::ffi::c_void, MouseButton>(origs[2]));
-    for (i, (name, _, _)) in targets.iter().enumerate() {
-        if let Err(e) = minhook::MinHook::enable_hook((base + rvas[i]) as *mut std::ffi::c_void) {
-            log_line(&format!("enable {name} hook: {e:?}"));
-        }
-    }
+    crate::hook::install_group(base, &[
+        ("toolbar init", a.toolbar_init, toolbar_init_detour as *mut std::ffi::c_void, ORIGINAL_INIT.slot()),
+        ("editor event", a.editor_event, editor_event_detour as *mut std::ffi::c_void, ORIGINAL_EVENT.slot()),
+        ("editor mouse button", a.editor_mouse_button, mouse_button_detour as *mut std::ffi::c_void, ORIGINAL_MOUSE.slot()),
+    ]).map_err(|e| format!("{e}; no toolbar buttons"))?;
     let _ = PLUGIN.set(plugin);
     log_line("toolbar hooks installed");
     Ok(())

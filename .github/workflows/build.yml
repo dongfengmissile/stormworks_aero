@@ -174,7 +174,7 @@ jobs:
             exit 0
           fi
 
-          printf 'Automatic Windows GNU builds of commit %s.\n\nWorkflow: %s\n\nRelease: minimal logging. Debug (_debug): diagnostic logging enabled. SWML (_swml.zip): import with Add mod.\n' \
+          printf 'Automatic Windows GNU builds of commit %s.\n\nWorkflow: %s\n\nRelease: minimal logging. Debug (_debug): diagnostic logging enabled. SWML alpha (_swml.zip): import with Add mod.\n' \
             "$BUILD_SHA" "$BUILD_URL" > notes.md
 
           if gh release view latest-build >/dev/null 2>&1; then

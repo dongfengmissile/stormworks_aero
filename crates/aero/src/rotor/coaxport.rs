@@ -25,7 +25,7 @@ use crate::physics::prop::Hub;
 const PASS_A_HEAD: [u8; 6] = [0x83, 0x7E, 0x38, 0x00, 0x0F, 0x84];
 const PASS_B_BYTES: [u8; 8] = [0x48, 0x8B, 0x34, 0xD0, 0x44, 0x8B, 0x46, 0x08];
 type SurfaceAt = unsafe extern "system" fn(usize, usize, u32) -> usize;
-static ORIGINAL_SURFACE_AT: std::sync::OnceLock<SurfaceAt> = std::sync::OnceLock::new();
+static ORIGINAL_SURFACE_AT: stormworks_core::hook::Original<SurfaceAt> = stormworks_core::hook::Original::new();
 
 /// A hidden face has no surface for the workbench, so its power node can't be hovered or used.
 unsafe extern "system" fn surface_at_detour(comp: usize, cell: usize, dir: u32) -> usize {
@@ -134,7 +134,7 @@ pub(crate) fn with_editor_comp<R>(comp: usize, f: impl FnOnce() -> R) -> R {
 }
 
 type DrawDefSurfaces = unsafe extern "system" fn(usize, usize, usize, usize, u8, u32, u32, u32, u8) -> usize;
-static ORIGINAL_DRAW_SURFACES: std::sync::OnceLock<DrawDefSurfaces> = std::sync::OnceLock::new();
+static ORIGINAL_DRAW_SURFACES: stormworks_core::hook::Original<DrawDefSurfaces> = stormworks_core::hook::Original::new();
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn draw_def_surfaces_detour(variant: usize, a2: usize, a3: usize, a4: usize, a5: u8, c1: u32, c2: u32, c3: u32, a9: u8) -> usize {

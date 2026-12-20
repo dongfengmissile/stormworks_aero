@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-use minhook::MinHook;
+use crate::hook::{install_group, Original};
 
 use crate::editor::{ptr_ok, ring};
 use crate::logging::log_line;
@@ -53,17 +53,17 @@ type Fn6 = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -
 type SerStringField = unsafe extern "system" fn(usize, usize, *const u8, *const GStr, *const GStr) -> usize;
 type AttrFind = unsafe extern "system" fn(usize, *const u8) -> usize;
 
-static O_BODY_SER_XML: OnceLock<Fn5> = OnceLock::new();
-static O_DEF_REF_SER: OnceLock<Fn5> = OnceLock::new();
-static O_CREATE_BY_CLASS: OnceLock<Fn2> = OnceLock::new();
-static O_BODY_SER_BIN: OnceLock<Fn5> = OnceLock::new();
-static O_FACTORY: OnceLock<Fn3> = OnceLock::new();
-static O_CLONE_STATE: OnceLock<Fn4> = OnceLock::new();
-static O_UNDO_FROM_COMP: OnceLock<Fn3> = OnceLock::new();
-static O_UNDO_COPY: OnceLock<Fn2> = OnceLock::new();
-static O_UNDO_APPLY: OnceLock<Fn6> = OnceLock::new();
-static O_VEHICLE_SER: OnceLock<Fn4> = OnceLock::new();
-static O_PLAYER_SPAWN: OnceLock<Fn5> = OnceLock::new();
+static O_BODY_SER_XML: Original<Fn5> = Original::new();
+static O_DEF_REF_SER: Original<Fn5> = Original::new();
+static O_CREATE_BY_CLASS: Original<Fn2> = Original::new();
+static O_BODY_SER_BIN: Original<Fn5> = Original::new();
+static O_FACTORY: Original<Fn3> = Original::new();
+static O_CLONE_STATE: Original<Fn4> = Original::new();
+static O_UNDO_FROM_COMP: Original<Fn3> = Original::new();
+static O_UNDO_COPY: Original<Fn2> = Original::new();
+static O_UNDO_APPLY: Original<Fn6> = Original::new();
+static O_VEHICLE_SER: Original<Fn4> = Original::new();
+static O_PLAYER_SPAWN: Original<Fn5> = Original::new();
 /// The plugin's mark text with its player tag added (`tag_player_spawns`).
 static PLAYER_TAG: OnceLock<fn(&str) -> String> = OnceLock::new();
 static SER_STRING_FIELD: OnceLock<SerStringField> = OnceLock::new();
@@ -533,26 +533,6 @@ unsafe extern "system" fn undo_apply_detour(a1: usize, a2: usize, a3: usize, a4:
     r
 }
 
-unsafe fn hook(base: usize, name: &str, rva: Option<usize>, detour: *mut c_void) -> Result<(usize, *mut c_void), String> {
-    let Some(rva) = rva else {
-        return Err(format!("{name}: address not resolved"));
-    };
-    let at = base + rva;
-    if !crate::hook::verify(at, &[]) {
-        return Err(format!("{name}: invalid address {at:#x}"));
-    }
-    let orig = MinHook::create_hook(at as *mut c_void, detour).map_err(|e| format!("create {name} hook: {e:?}"))?;
-    Ok((rva, orig))
-}
-
-unsafe fn enable(base: usize, rvas: &[usize]) {
-    for &rva in rvas {
-        if let Err(e) = MinHook::enable_hook((base + rva) as *mut c_void) {
-            log_line(&format!("enable mark hook {:#x}: {e:?}", base + rva));
-        }
-    }
-}
-
 /// All of the save/load/copy hooks or none: writing without reading (or the reverse) would drop
 /// marks from vehicle files. Undo is a separate group (without it, undoing a delete loses marks).
 pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&str) -> String)>) {
@@ -564,37 +544,19 @@ pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&st
         log_line("ser_string_field or xml attr find not resolved; designations are not stored in vehicle files");
         return;
     };
-    let core: [(&str, Option<usize>, *mut c_void); 6] = [
-        ("body_serialize_components", addrs.body_ser_xml, body_ser_xml_detour as *mut c_void),
-        ("component_def_ref_serialize", addrs.def_ref_ser, def_ref_ser_detour as *mut c_void),
-        ("body_create_component_by_class", addrs.create_by_class, create_by_class_detour as *mut c_void),
-        ("body_serialize_components_binary", addrs.body_ser_bin, body_ser_bin_detour as *mut c_void),
-        ("veh_component_factory", addrs.factory, factory_detour as *mut c_void),
-        ("component_clone_state", addrs.clone_state, clone_state_detour as *mut c_void),
-    ];
-    let mut hooked = Vec::new();
-    for (name, rva, d) in core {
-        match hook(base, name, rva, d) {
-            Ok(x) => hooked.push(x),
-            Err(e) => {
-                for &(rva, _) in &hooked {
-                    let _ = MinHook::remove_hook((base + rva) as *mut c_void);
-                }
-                log_line(&format!("{e}; designations are not stored in vehicle files"));
-                return;
-            }
-        }
-    }
     let _ = SER_STRING_FIELD.set(std::mem::transmute::<usize, SerStringField>(base + rva_ser_str));
     let _ = ATTR_FIND.set(std::mem::transmute::<usize, AttrFind>(base + rva_attr_find));
-    let _ = O_BODY_SER_XML.set(std::mem::transmute::<*mut c_void, Fn5>(hooked[0].1));
-    let _ = O_DEF_REF_SER.set(std::mem::transmute::<*mut c_void, Fn5>(hooked[1].1));
-    let _ = O_CREATE_BY_CLASS.set(std::mem::transmute::<*mut c_void, Fn2>(hooked[2].1));
-    let _ = O_BODY_SER_BIN.set(std::mem::transmute::<*mut c_void, Fn5>(hooked[3].1));
-    let _ = O_FACTORY.set(std::mem::transmute::<*mut c_void, Fn3>(hooked[4].1));
-    let _ = O_CLONE_STATE.set(std::mem::transmute::<*mut c_void, Fn4>(hooked[5].1));
-    let rvas: Vec<usize> = hooked.iter().map(|&(r, _)| r).collect();
-    enable(base, &rvas);
+    if let Err(e) = install_group(base, &[
+        ("body_serialize_components", addrs.body_ser_xml, body_ser_xml_detour as *mut c_void, O_BODY_SER_XML.slot()),
+        ("component_def_ref_serialize", addrs.def_ref_ser, def_ref_ser_detour as *mut c_void, O_DEF_REF_SER.slot()),
+        ("body_create_component_by_class", addrs.create_by_class, create_by_class_detour as *mut c_void, O_CREATE_BY_CLASS.slot()),
+        ("body_serialize_components_binary", addrs.body_ser_bin, body_ser_bin_detour as *mut c_void, O_BODY_SER_BIN.slot()),
+        ("veh_component_factory", addrs.factory, factory_detour as *mut c_void, O_FACTORY.slot()),
+        ("component_clone_state", addrs.clone_state, clone_state_detour as *mut c_void, O_CLONE_STATE.slot()),
+    ]) {
+        log_line(&format!("{e}; designations are not stored in vehicle files"));
+        return;
+    }
     HOOKED.store(true, Ordering::Relaxed);
     log_line("mark hooks installed (designations stored in vehicle files)");
 
@@ -603,27 +565,12 @@ pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&st
         Err(e) => log_line(&format!("{e}; a multiplayer host does not get a client's designations")),
     }
 
-    let undo: [(&str, Option<usize>, *mut c_void); 3] = [
-        ("undo_record_from_component", addrs.undo_from_comp, undo_from_comp_detour as *mut c_void),
-        ("undo_record_copy", addrs.undo_copy, undo_copy_detour as *mut c_void),
-        ("undo_record_apply_component", addrs.undo_apply, undo_apply_detour as *mut c_void),
-    ];
-    let mut hooked = Vec::new();
-    for (name, rva, d) in undo {
-        match hook(base, name, rva, d) {
-            Ok(x) => hooked.push(x),
-            Err(e) => {
-                for &(rva, _) in &hooked {
-                    let _ = MinHook::remove_hook((base + rva) as *mut c_void);
-                }
-                log_line(&format!("{e}; undoing a delete loses the part's designations"));
-                return;
-            }
-        }
+    if let Err(e) = install_group(base, &[
+        ("undo_record_from_component", addrs.undo_from_comp, undo_from_comp_detour as *mut c_void, O_UNDO_FROM_COMP.slot()),
+        ("undo_record_copy", addrs.undo_copy, undo_copy_detour as *mut c_void, O_UNDO_COPY.slot()),
+        ("undo_record_apply_component", addrs.undo_apply, undo_apply_detour as *mut c_void, O_UNDO_APPLY.slot()),
+    ]) {
+        log_line(&format!("{e}; undoing a delete loses the part's designations"));
+        return;
     }
-    let _ = O_UNDO_FROM_COMP.set(std::mem::transmute::<*mut c_void, Fn3>(hooked[0].1));
-    let _ = O_UNDO_COPY.set(std::mem::transmute::<*mut c_void, Fn2>(hooked[1].1));
-    let _ = O_UNDO_APPLY.set(std::mem::transmute::<*mut c_void, Fn6>(hooked[2].1));
-    let rvas: Vec<usize> = hooked.iter().map(|&(r, _)| r).collect();
-    enable(base, &rvas);
 }

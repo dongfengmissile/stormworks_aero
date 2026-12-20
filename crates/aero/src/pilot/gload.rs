@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use stormworks_core::hostsync::{gload_frame, parse_gload, GState, Role, Transport};
 
@@ -387,13 +387,13 @@ unsafe fn host_tick(host: &mut Host, scene: usize, local_id: Option<u32>, hostin
 // --- Hooks ---
 
 type ApplySeatInput = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
-static O_APPLY_SEAT_INPUT: OnceLock<ApplySeatInput> = OnceLock::new();
+static O_APPLY_SEAT_INPUT: stormworks_core::hook::Original<ApplySeatInput> = stormworks_core::hook::Original::new();
 
 /// `player_apply_input_to_seat(player, seat)`, every machine, for every seated player. Out cold:
 /// no buttons (so no trim change, hotkey or trigger) and no axes, and the seat's smoothed axes
 /// cleared, so its outputs are the trim alone. Recovering: the live axes scaled down.
 unsafe extern "system" fn apply_seat_input_detour(player: usize, seat: usize, a3: usize, a4: usize) -> usize {
-    let Some(&orig) = O_APPLY_SEAT_INPUT.get() else { return 0 };
+    let Some(orig) = O_APPLY_SEAT_INPUT.get() else { return 0 };
     let state = if seat != 0 && ptr_ok(seat, OFF_SEAT_RAW + 32) { char_id_of(player).and_then(applied) } else { None };
     let Some(s) = state.filter(|s| s.out || s.control < 0.999) else { return orig(player, seat, a3, a4) };
     if !s.out {
@@ -418,12 +418,12 @@ unsafe extern "system" fn apply_seat_input_detour(player: usize, seat: usize, a3
 }
 
 type DetachFromSeat = unsafe extern "system" fn(usize, usize, usize, u32, usize) -> usize;
-static O_DETACH: OnceLock<DetachFromSeat> = OnceLock::new();
+static O_DETACH: stormworks_core::hook::Original<DetachFromSeat> = stormworks_core::hook::Original::new();
 
 /// `sim_apply_detach_character_from_seat(.., peer, char_id, ..)`, every machine: an unconscious
 /// pilot does not leave the seat.
 unsafe extern "system" fn detach_detour(a1: usize, a2: usize, peer: usize, char_id: u32, a5: usize) -> usize {
-    let Some(&orig) = O_DETACH.get() else { return 0 };
+    let Some(orig) = O_DETACH.get() else { return 0 };
     if applied(char_id).is_some_and(|s| s.out) {
         return 0;
     }
@@ -431,7 +431,7 @@ unsafe extern "system" fn detach_detour(a1: usize, a2: usize, peer: usize, char_
 }
 
 type KeyEvent = unsafe extern "system" fn(usize, usize, usize, usize, usize, i32, i32) -> usize;
-static O_KEY_EVENT: OnceLock<KeyEvent> = OnceLock::new();
+static O_KEY_EVENT: stormworks_core::hook::Original<KeyEvent> = stormworks_core::hook::Original::new();
 
 /// `sim_on_key_event` action id for `action_map` (`c_event_logic_to_game_toggle_map`).
 const ACTION_TOGGLE_MAP: i32 = 0x6F;
@@ -439,7 +439,7 @@ const ACTION_TOGGLE_MAP: i32 = 0x6F;
 /// `sim_on_key_event(.., action, state)`: this machine's player presses nothing while out cold,
 /// except toggling the map.
 unsafe extern "system" fn key_event_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, action: i32, state: i32) -> usize {
-    let Some(&orig) = O_KEY_EVENT.get() else { return 0 };
+    let Some(orig) = O_KEY_EVENT.get() else { return 0 };
     if state != 0 && action != ACTION_TOGGLE_MAP && LOCAL_OUT.load(Ordering::Relaxed) && now_ms().saturating_sub(LOCAL_OUT_MS.load(Ordering::Relaxed)) <= STALE_MS {
         return 0;
     }
@@ -447,13 +447,13 @@ unsafe extern "system" fn key_event_detour(s: usize, a2: usize, a3: usize, a4: u
 }
 
 type PlayerHealth = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize) -> usize;
-static O_PLAYER_HEALTH: OnceLock<PlayerHealth> = OnceLock::new();
+static O_PLAYER_HEALTH: stormworks_core::hook::Original<PlayerHealth> = stormworks_core::hook::Original::new();
 
 /// `character_tick_player_health(.., player, ..)`, once per player per tick: host and single
 /// player add the g damage as a health rate (the game zeroes it after each tick, and syncs the
 /// result to clients). Only runs with the game's player damage on.
 unsafe extern "system" fn player_health_detour(a1: usize, a2: usize, a3: usize, a4: usize, player: usize, a6: usize, a7: usize) -> usize {
-    let Some(&orig) = O_PLAYER_HEALTH.get() else { return 0 };
+    let Some(orig) = O_PLAYER_HEALTH.get() else { return 0 };
     if !crate::game::flight::net_client() && ptr_ok(player + OFF_PLAYER_DAMAGE_RATE, 4) {
         if let Some(s) = char_id_of(player).and_then(applied).filter(|s| s.damage > 0.0) {
             // The game's one other writer (a -1200 hp/s kill) must not be softened.
@@ -482,12 +482,12 @@ impl Drop for BuildFrame {
 }
 
 type ViewPublish = unsafe extern "system" fn(usize, usize) -> usize;
-static O_VIEW_PUBLISH: OnceLock<ViewPublish> = OnceLock::new();
+static O_VIEW_PUBLISH: stormworks_core::hook::Original<ViewPublish> = stormworks_core::hook::Original::new();
 
 /// `view_slot_reset_destroy_old(slot, view)`: build_frame publishing this tick's view to the
 /// render thread. Our vision goes into its vignette and desaturation first.
 unsafe extern "system" fn view_publish_detour(slot: usize, view: usize) -> usize {
-    let Some(&orig) = O_VIEW_PUBLISH.get() else { return 0 };
+    let Some(orig) = O_VIEW_PUBLISH.get() else { return 0 };
     let s = BUILDING.load(Ordering::Relaxed);
     if s != 0 && slot == s + OFF_SIM_VIEW_SLOT && view != 0 && ptr_ok(view + OFF_VIEW_VIGNETTE_RGBA, 4) {
         edit_view(view);

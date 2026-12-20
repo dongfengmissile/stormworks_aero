@@ -6,8 +6,7 @@
 use crate::hostsync::{Role, Transport};
 use crate::logging::log_line;
 use crate::state::MODULE_BASE;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
 /// `ISteamNetworkingMessages` vtable slots (Steamworks SDK).
@@ -81,7 +80,9 @@ fn iface() -> Option<usize> {
 }
 
 unsafe fn slot(i: usize, n: usize) -> usize {
-    *((*(i as *const usize)) as *const usize).add(n)
+    // Network Fixes can swap the whole table after Steam initializes.
+    let table = AtomicPtr::from_ptr(i as *mut *mut usize).load(Ordering::Acquire);
+    *table.add(n)
 }
 
 /// The game has a live session with `peer`.
@@ -90,7 +91,7 @@ pub fn connected(peer: u64) -> bool {
     unsafe { std::mem::transmute::<usize, SessionInfo>(slot(i, SLOT_SESSION_INFO))(i, &Identity::steam(peer), 0, 0) == STATE_CONNECTED }
 }
 
-/// One of the plugin's channels. Pick a number the game does not use (it uses 0..=3, knowledge/multiplayer.md).
+/// One of the plugin's channels, separate from the game's 0..=7 and 15 and the loader's channels.
 pub struct Channel(pub i32);
 
 impl Channel {
@@ -104,6 +105,10 @@ impl Channel {
 }
 
 impl Transport for Channel {
+    fn connected(&self, peer: u64) -> bool {
+        connected(peer)
+    }
+
     fn send(&mut self, to: u64, data: &[u8]) -> bool {
         let Some(i) = iface() else { return false };
         if !connected(to) {
@@ -169,7 +174,7 @@ pub fn role() -> Role {
 /// The game's net object, from its last `net_client_connect`.
 static NET: AtomicUsize = AtomicUsize::new(0);
 type Connect = unsafe extern "system" fn(usize, u64) -> usize;
-static O_CONNECT: OnceLock<Connect> = OnceLock::new();
+static O_CONNECT: crate::hook::Original<Connect> = crate::hook::Original::new();
 
 unsafe extern "system" fn connect_detour(net: usize, host: u64) -> usize {
     let _ = std::panic::catch_unwind(|| {

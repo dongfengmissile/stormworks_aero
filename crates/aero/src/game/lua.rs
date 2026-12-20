@@ -72,7 +72,7 @@ mod game {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex, OnceLock};
+    use std::sync::{LazyLock, Mutex};
 
     use super::*;
     use crate::game::editor::ptr_ok;
@@ -290,7 +290,7 @@ mod game {
     }
 
     type Registrar = unsafe extern "C" fn(usize);
-    static ORIGINAL_REGISTRAR: OnceLock<Registrar> = OnceLock::new();
+    static ORIGINAL_REGISTRAR: stormworks_core::hook::Original<Registrar> = stormworks_core::hook::Original::new();
 
     unsafe extern "C" fn registrar_detour(context: usize) {
         if let Some(original) = ORIGINAL_REGISTRAR.get() {

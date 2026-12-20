@@ -138,7 +138,7 @@ unsafe fn pre_ui(ui_root: usize) {
 }
 
 type UiRootDraw = unsafe extern "system" fn(usize, usize);
-static ORIGINAL: OnceLock<UiRootDraw> = OnceLock::new();
+static ORIGINAL: crate::hook::Original<UiRootDraw> = crate::hook::Original::new();
 
 unsafe extern "system" fn ui_root_draw_detour(ui_root: usize, gl_ctx: usize) {
     let Some(orig) = ORIGINAL.get() else { return };

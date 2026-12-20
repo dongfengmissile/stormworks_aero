@@ -42,7 +42,7 @@ pub type ChunkDraw = unsafe extern "system" fn(
     usize,      // unused
     u8,         // wireframe pass
 );
-pub static ORIGINAL: OnceLock<ChunkDraw> = OnceLock::new();
+pub static ORIGINAL: crate::hook::Original<ChunkDraw> = crate::hook::Original::new();
 /// Optional pre-draw chunk mesh/matrix transform registered by a plugin (e.g. aero wing flex).
 /// Returns `(mesh, first, count, m, mp, mn, skip_workbench_paint)`.
 pub type ChunkTransform = unsafe fn(
@@ -143,8 +143,8 @@ pub fn publish_flight_tint(t: HashMap<usize, u32>) {
 
 /// A moving-mesh class draw (`rocket_draw`, `rudder_draw`).
 pub type ClassDraw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
-pub static ORIGINAL_ROCKET_DRAW: OnceLock<ClassDraw> = OnceLock::new();
-pub static ORIGINAL_RUDDER_DRAW: OnceLock<ClassDraw> = OnceLock::new();
+pub static ORIGINAL_ROCKET_DRAW: crate::hook::Original<ClassDraw> = crate::hook::Original::new();
+pub static ORIGINAL_RUDDER_DRAW: crate::hook::Original<ClassDraw> = crate::hook::Original::new();
 
 /// Tint for this component's draw now (game thread), if any.
 fn tint_of(comp: usize) -> Option<u32> {
@@ -156,7 +156,7 @@ fn tint_of(comp: usize) -> Option<u32> {
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn class_draw(
-    orig: Option<&ClassDraw>,
+    orig: Option<ClassDraw>,
     c: usize,
     q: usize,
     ma: usize,
@@ -222,7 +222,7 @@ static IBO_BITS: [[AtomicU64; 64]; 2] = [const { [const { AtomicU64::new(0) }; 6
 
 type DrawElements = unsafe extern "system" fn(u32, i32, u32, *const c_void);
 type MultiDrawElements = unsafe extern "system" fn(u32, *const i32, u32, *const *const c_void, i32);
-pub static ORIGINAL_DRAW_ELEMENTS: OnceLock<DrawElements> = OnceLock::new();
+pub static ORIGINAL_DRAW_ELEMENTS: crate::hook::Original<DrawElements> = crate::hook::Original::new();
 /// Off once a batched draw did not reach `glDrawElements`: each run is then drawn on its own.
 static BATCH_OK: AtomicBool = AtomicBool::new(true);
 
@@ -230,7 +230,7 @@ static BATCH_OK: AtomicBool = AtomicBool::new(true);
 /// draw call (its state and uniforms set) draws all of them in one `glMultiDrawElements`, from
 /// the same base offset the game used for its own first index.
 pub unsafe extern "system" fn draw_elements_detour(mode: u32, count: i32, ty: u32, indices: *const c_void) {
-    let Some(&orig) = ORIGINAL_DRAW_ELEMENTS.get() else { return };
+    let Some(orig) = ORIGINAL_DRAW_ELEMENTS.get() else { return };
     let (firsts, counts, n) = MULTI.with(|m| m.get());
     let multi = if n == 0 { None } else { gl().and_then(|g| g.multi_draw_elements) };
     let Some(multi) = multi else {
@@ -534,7 +534,7 @@ pub unsafe extern "system" fn chunk_draw_detour(
     a15: usize,
     wire: u8,
 ) {
-    let Some(&orig) = ORIGINAL.get() else { return };
+    let Some(orig) = ORIGINAL.get() else { return };
     // A tinted moving mesh (`class_draw`): its colour, forced over the texture.
     if c1 == c2 && c2 == c3 && c1 & 0xFF00_0000 == TINT_MARK {
         let c = c1 | 0xFF00_0000;

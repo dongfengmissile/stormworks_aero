@@ -3,7 +3,6 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
 
 use crate::hook::install_rva;
 use crate::logging::log_line;
@@ -14,7 +13,7 @@ use crate::state::MODULE_BASE;
 use crate::toolbar::{JOINT_CHILD_HALF, OFF_DEF_CONSTRAINT_TYPE};
 
 type EditorUpdate = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize);
-static ORIGINAL_EDITOR_UPDATE: OnceLock<EditorUpdate> = OnceLock::new();
+static ORIGINAL_EDITOR_UPDATE: stormworks_core::hook::Original<EditorUpdate> = stormworks_core::hook::Original::new();
 
 unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) {
     if let Some(original) = ORIGINAL_EDITOR_UPDATE.get() {
@@ -32,9 +31,9 @@ unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, 
 
 /// `(comp, physics_scene, parent body, child body, parent_origin, child_origin)`.
 type CreateConstraint = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize);
-static ORIGINAL_CREATE_CONSTRAINT: OnceLock<CreateConstraint> = OnceLock::new();
+static ORIGINAL_CREATE_CONSTRAINT: stormworks_core::hook::Original<CreateConstraint> = stormworks_core::hook::Original::new();
 type PhysicsTick = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize);
-static ORIGINAL_PHYSICS_TICK: OnceLock<PhysicsTick> = OnceLock::new();
+static ORIGINAL_PHYSICS_TICK: stormworks_core::hook::Original<PhysicsTick> = stormworks_core::hook::Original::new();
 /// `(physics_scene, constraint handle, low rad, high rad)`.
 type HingeLimits = unsafe extern "system" fn(usize, usize, f32, f32);
 

@@ -3,7 +3,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
 
 use super::{bloom_ptr_idx, find_component_wing, mul_row4, tls_flex_snap, wing_local_flex_mat, FLEX_ACTIVE, FLEX_PHYS_BITS, FLEX_WHEEL_DYNAMIC, FLEX_WORLD_GEN};
 use crate::logging::log_line;
@@ -39,7 +38,7 @@ type WheelTick = unsafe extern "system" fn(
     usize,
     usize,
 ) -> usize;
-static ORIGINAL_WHEEL_TICK: OnceLock<WheelTick> = OnceLock::new();
+static ORIGINAL_WHEEL_TICK: stormworks_core::hook::Original<WheelTick> = stormworks_core::hook::Original::new();
 
 pub(super) unsafe fn install(base: usize) {
     match crate::hook::install_rva("wheel raycast flex", base, stormworks_core::addrs::get().wheel_tick, wheel_tick_detour as *mut std::ffi::c_void, &ORIGINAL_WHEEL_TICK) {
@@ -105,7 +104,7 @@ unsafe extern "system" fn wheel_tick_detour(
     a24: usize,
     a25: usize,
 ) -> usize {
-    let Some(&orig) = ORIGINAL_WHEEL_TICK.get() else { return 0 };
+    let Some(orig) = ORIGINAL_WHEEL_TICK.get() else { return 0 };
     if stormworks_core::unload::STOP.load(Ordering::Relaxed)
         || !FLEX_ACTIVE[0].load(Ordering::Relaxed)
         || !FLEX_WHEEL_DYNAMIC.load(Ordering::Relaxed)

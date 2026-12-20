@@ -13,7 +13,7 @@ use crate::state::MODULE_BASE;
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
 
 type EditorUpdate = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize);
-static ORIGINAL_EDITOR_UPDATE: OnceLock<EditorUpdate> = OnceLock::new();
+static ORIGINAL_EDITOR_UPDATE: stormworks_core::hook::Original<EditorUpdate> = stormworks_core::hook::Original::new();
 
 unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) {
     if let Some(original) = ORIGINAL_EDITOR_UPDATE.get() {
@@ -28,7 +28,7 @@ unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, 
 }
 
 type PostStepSync = unsafe extern "system" fn(usize);
-static ORIGINAL_POST_STEP_SYNC: OnceLock<PostStepSync> = OnceLock::new();
+static ORIGINAL_POST_STEP_SYNC: stormworks_core::hook::Original<PostStepSync> = stormworks_core::hook::Original::new();
 
 unsafe extern "system" fn post_step_sync_detour(physics_scene: usize) {
     if let Some(original) = ORIGINAL_POST_STEP_SYNC.get() {
@@ -40,7 +40,7 @@ unsafe extern "system" fn post_step_sync_detour(physics_scene: usize) {
 }
 
 type SetDamping = unsafe extern "system" fn(usize, usize, f32, f32);
-static ORIGINAL_SET_DAMPING: OnceLock<SetDamping> = OnceLock::new();
+static ORIGINAL_SET_DAMPING: stormworks_core::hook::Original<SetDamping> = stormworks_core::hook::Original::new();
 
 /// Bullet velocity damping is the game's other air loss: none while our forces fly.
 unsafe extern "system" fn set_damping_detour(scene: usize, obj: usize, linear: f32, angular: f32) {
@@ -56,7 +56,7 @@ unsafe extern "system" fn set_damping_detour(scene: usize, obj: usize, linear: f
 }
 
 type AirNodeForces = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize);
-static ORIGINAL_AIR_NODE: OnceLock<AirNodeForces> = OnceLock::new();
+static ORIGINAL_AIR_NODE: stormworks_core::hook::Original<AirNodeForces> = stormworks_core::hook::Original::new();
 
 /// The game's hull-face air forces, skipped for the bodies of vehicles the plugin flies (worker threads).
 unsafe extern "system" fn air_node_detour(ctx: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) {
@@ -86,7 +86,7 @@ unsafe fn install_air_node_hook() {
 }
 
 type SimRender = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
-static ORIGINAL_SIM_RENDER: OnceLock<SimRender> = OnceLock::new();
+static ORIGINAL_SIM_RENDER: stormworks_core::hook::Original<SimRender> = stormworks_core::hook::Original::new();
 
 /// Records the simulation state (owner of the main camera) for the force arrows.
 unsafe extern "system" fn sim_render_detour(g: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> usize {
@@ -427,8 +427,8 @@ unsafe fn install_tint_hooks() {
 }
 
 type QueueForce = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize) -> usize;
-static ORIGINAL_THRESHOLD: OnceLock<QueueForce> = OnceLock::new();
-static ORIGINAL_CLAMPED: OnceLock<QueueForce> = OnceLock::new();
+static ORIGINAL_THRESHOLD: stormworks_core::hook::Original<QueueForce> = stormworks_core::hook::Original::new();
+static ORIGINAL_CLAMPED: stormworks_core::hook::Original<QueueForce> = stormworks_core::hook::Original::new();
 /// Caller of the current queue-force call, stored by the naked shims (update thread only, so one slot is enough).
 static RET_THRESHOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RET_CLAMPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -519,7 +519,7 @@ unsafe extern "system" fn clamped_detour(a1: usize, a2: usize, a3: usize, a4: us
 }
 
 type PropTick = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
-static ORIGINAL_PROP_TICK: OnceLock<PropTick> = OnceLock::new();
+static ORIGINAL_PROP_TICK: stormworks_core::hook::Original<PropTick> = stormworks_core::hook::Original::new();
 
 /// `force_emitter_tick_propeller_rotor`: note the speed it starts from, then let our blades'
 /// torque set the speed it leaves (`flight::prop_after_tick`).
@@ -639,12 +639,10 @@ pub(crate) unsafe fn install_flight_hooks() -> Result<(), String> {
     // Not detoured: its callers rely on registers it leaves untouched (rax at 0x1A1605, r9 at 0x1A171B),
     // which a detour can't guarantee. Thrust comes from the queue-force wrappers instead.
     let _ = crate::game::flight::APPLY_FORCE.set(std::mem::transmute::<usize, unsafe extern "system" fn(usize, *const f64, *const f64)>(apply));
-    let o = MinHook::create_hook(damping as *mut c_void, set_damping_detour as *mut c_void).map_err(|e| format!("create damping hook: {e:?}"))?;
-    let _ = ORIGINAL_SET_DAMPING.set(std::mem::transmute::<*mut c_void, SetDamping>(o));
-    let o = MinHook::create_hook(sync as *mut c_void, post_step_sync_detour as *mut c_void).map_err(|e| format!("create post-step hook: {e:?}"))?;
-    let _ = ORIGINAL_POST_STEP_SYNC.set(std::mem::transmute::<*mut c_void, PostStepSync>(o));
-    MinHook::enable_hook(damping as *mut c_void).map_err(|e| format!("enable damping hook: {e:?}"))?;
-    MinHook::enable_hook(sync as *mut c_void).map_err(|e| format!("enable post-step hook: {e:?}"))?;
+    crate::hook::install_group(base, &[
+        ("set damping", Some(r_damping), set_damping_detour as *mut c_void, ORIGINAL_SET_DAMPING.slot()),
+        ("post-step sync", Some(r_sync), post_step_sync_detour as *mut c_void, ORIGINAL_POST_STEP_SYNC.slot()),
+    ])?;
     install_air_node_hook();
     stormworks_core::steamnet::install();
     crate::pilot::gload::install();

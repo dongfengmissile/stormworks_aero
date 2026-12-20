@@ -193,7 +193,7 @@ pub(crate) fn poll_host_link() {
     *FLEX_TO.lock().unwrap_or_else(|p| p.into_inner()) = flex_clients;
     *crate::pilot::gload::SEND_TO.lock().unwrap_or_else(|p| p.into_inner()) = if role == Role::Host { link.sync.clients_with(crate::pilot::gload::CAP_GLOAD) } else { Vec::new() };
     if p.broadcast > 0 {
-        log_line(&format!("host link: flight settings changed, sent to {} clients", p.broadcast));
+        log_line(&format!("host link: sent updated flight settings to {} clients", p.broadcast));
     }
     if p.hello {
         link.hellos += 1;

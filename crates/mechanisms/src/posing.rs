@@ -38,7 +38,7 @@ pub(crate) fn publish_pose_now(joints: &[JointLink], bodies: usize, settings: &[
 }
 
 pub(crate) type RenderScene = unsafe extern "system" fn(usize, usize, usize, usize, usize);
-pub(crate) static ORIGINAL_RENDER_SCENE: std::sync::OnceLock<RenderScene> = std::sync::OnceLock::new();
+pub(crate) static ORIGINAL_RENDER_SCENE: stormworks_core::hook::Original<RenderScene> = stormworks_core::hook::Original::new();
 
 pub(crate) unsafe extern "system" fn render_scene_detour(editor: usize, a2: usize, a3: usize, a4: usize, a5: usize) {
     let Some(original) = ORIGINAL_RENDER_SCENE.get() else { return };

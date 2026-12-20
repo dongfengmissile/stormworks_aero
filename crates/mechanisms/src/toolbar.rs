@@ -3,7 +3,7 @@
 //! Offset rows in a joint's configuration panel.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use stormworks_core::toolbar::*;
 
@@ -127,7 +127,7 @@ static OFFSET: SliderRow = SliderRow::new();
 /// A turning joint held at its workbench angle in the spawned vehicle (`crate::hooks`).
 static LOCK_SPAWN: CheckboxRow = CheckboxRow::new();
 
-pub(crate) static ORIGINAL_JOINT_PANEL: OnceLock<PartPanel> = OnceLock::new();
+pub(crate) static ORIGINAL_JOINT_PANEL: stormworks_core::hook::Original<PartPanel> = stormworks_core::hook::Original::new();
 /// Definition: joint flags (0x80 child half), `constraint_type`, `constraint_range_of_motion` (turns).
 pub(crate) const JOINT_CHILD_HALF: u32 = 0x80;
 pub(crate) const OFF_DEF_CONSTRAINT_TYPE: usize = 0x33C;
