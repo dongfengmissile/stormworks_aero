@@ -114,10 +114,17 @@ impl Overlay {
             }
             if let Some(s) = &self.stab {
                 heading(ui, "Inertia (kg m²)");
-                kv(ui, "Ixx", &sci(s.inertia[0]));
-                kv(ui, "Iyy", &sci(s.inertia[1]));
-                kv(ui, "Izz", &sci(s.inertia[2]));
-                kv(ui, "Ixz", &sci(s.inertia[5]));
+                for (label, val, tip) in [
+                    ("Ixx", s.inertia[0], "Roll moment of inertia, about the forward X axis (aero frame: X forward, Y right, Z down)."),
+                    ("Iyy", s.inertia[1], "Pitch moment of inertia, about the right-wing Y axis (aero frame: X forward, Y right, Z down)."),
+                    ("Izz", s.inertia[2], "Yaw moment of inertia, about the downward Z axis (aero frame: X forward, Y right, Z down)."),
+                    ("Ixz", s.inertia[5], "Roll-yaw product of inertia (-sum m*x*z in the aero frame: X forward, Y right, Z down). Non-zero when mass is asymmetric vertically along the fuselage, coupling roll and yaw accelerations."),
+                ] {
+                    kv(ui, label, &sci(val));
+                    if ui.is_item_hovered() {
+                        hover_tip(ui, tip);
+                    }
+                }
             }
         }
         let Some(_c) = right_pane(ui) else { return };

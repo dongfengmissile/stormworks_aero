@@ -556,6 +556,30 @@ fn forward_flight_skews_the_rotor_wake_aft_over_the_tail() {
     assert!(tilted.axis.dot(fwd) < 0.0 && (tilted.wake - tilted.axis).len() < 1e-9, "{:?}", tilted.axis);
 }
 
+#[test]
+fn negative_collective_reverses_the_slipstream_upward_and_skews_aft() {
+    let (m, mut lb) = rotor_model(false);
+    let (up, fwd) = shaft_and_across(&m, &lb);
+    let s = rotor_state(2, 2, 0b11, 0.0);
+    // Negative inflow (negative collective): thrust points down (-up), wash blows up (+up).
+    let sl = m.slipstream(0, &lb, &s, -8.0, None).unwrap();
+    assert!((sl.axis + up).len() < 1e-9 && (sl.wake + up).len() < 1e-9 && (sl.vi - 8.0).abs() < 1e-9, "{sl:?}");
+    let r = sl.radius;
+    let (speed, _) = sl.at(sl.hub + fwd * (0.5 * r) + up * r).expect("above the disc is now downstream");
+    assert!(speed > sl.vi && speed < 2.0 * sl.vi, "{speed}");
+    assert!(sl.at(sl.hub + fwd * (0.5 * r) - up * r).is_none(), "below the disc is now upstream");
+    // In forward flight, the upward wash skews aft (−wake has +up and −fwd).
+    lb.vel = fwd * 15.0;
+    let fwd_neg = m.slipstream(0, &lb, &s, -6.0, None).unwrap();
+    assert!((-fwd_neg.wake).dot(up) > 0.0 && (-fwd_neg.wake).dot(fwd) < 0.0, "{:?}", fwd_neg.wake);
+    // Reverse-pitch propeller: thrust points aft (−up), wash blows forward (+up).
+    let (pm, plb) = rotor_model(true);
+    let (p_up, _) = shaft_and_across(&pm, &plb);
+    let rev = pm.slipstream(0, &plb, &s, -10.0, None).unwrap();
+    assert!((rev.axis + p_up).len() < 1e-9 && (rev.wake + p_up).len() < 1e-9 && (rev.vi - 10.0).abs() < 1e-9, "{rev:?}");
+    assert!(rev.at(rev.hub + p_up * rev.radius).is_some() && rev.at(rev.hub - p_up * rev.radius).is_none());
+}
+
 fn rotor_state(blades: u32, total_blades: u32, active_mask: u32, angle: f64) -> PropLive {
     PropLive { w: 5.0, pitch: 0.5, blades, total_blades, active_mask, angle, length: 0.5, ..Default::default() }
 }

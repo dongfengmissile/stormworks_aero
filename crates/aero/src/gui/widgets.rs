@@ -237,9 +237,11 @@ pub(crate) fn rule(ui: &Ui) {
 
 /// Label on the left, value right-aligned in a colour.
 pub(crate) fn kv_col(ui: &Ui, k: &str, v: &str, col: Option<[f32; 4]>) {
+    let g = ui.begin_group();
     ui.text_colored(DIM, k);
     ui.same_line_with_pos(ui.window_content_region_max()[0] - ui.calc_text_size(v)[0]);
     ui.text_colored(col.unwrap_or(ui.style_color(imgui::StyleColor::Text)), v);
+    g.end();
 }
 
 /// Small colour square, then the label.

@@ -512,31 +512,39 @@ impl Model {
         }
     }
 
-    /// The slipstream of propeller or rotor `k` (None when it is stopped or windmilling).
-    /// `v`: induced speed at the disc, m/s. `flap_world`: a rotor's tip-path plane tilt from the
-    /// shaft (`PropOut::flap`), which turns its wash with the disc.
+    /// The slipstream of propeller or rotor `k` (None when it is stopped or near zero thrust).
+    /// `v`: induced speed at the disc, m/s (negative when thrust reverses, e.g. negative collective).
+    /// `flap_world`: a rotor's tip-path plane tilt from the shaft (`PropOut::flap`), which turns its
+    /// wash with the disc.
     pub fn slipstream(&self, k: usize, lb: &LiveBody, s: &PropLive, v: f64, flap_world: Option<V3>) -> Option<Slipstream> {
         let u = &self.props[k];
         let mut axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
         let hub = lb.to_world(u.hub);
         let radius = self.prop_geom(k, s.blades, s.length).radius;
-        if !(v > 0.5 && radius > 0.0) {
+        let vi = v.abs();
+        if !(vi > 0.5 && radius > 0.0) {
             return None;
         }
         let v_hub = lb.vel + lb.omega.cross(hub - lb.com) - lb.wind;
         if u.airscrew {
+            if v < 0.0 {
+                axis = -axis;
+            }
             let v0 = v_hub.dot(axis).max(0.0);
-            return Some(Slipstream { hub, axis, wake: axis, radius, v0, vi: v, v_in: 0.0 });
+            return Some(Slipstream { hub, axis, wake: axis, radius, v0, vi, v_in: 0.0 });
         }
         if let Some(f) = flap_world {
             axis = (axis - f).norm();
         }
+        if v < 0.0 {
+            axis = -axis;
+        }
         let v0 = v_hub.dot(axis).max(0.0);
         let v_in = v_hub - axis * v_hub.dot(axis);
         // The air leaves the disc at the in-plane flow plus the axial flow through it.
-        let wake = v_in + axis * (v0 + v);
+        let wake = v_in + axis * (v0 + vi);
         let wake = if wake.len() > 1e-3 { wake.norm() } else { axis };
-        Some(Slipstream { hub, axis, wake, radius, v0, vi: v, v_in: v_in.len() })
+        Some(Slipstream { hub, axis, wake, radius, v0, vi, v_in: v_in.len() })
     }
 
     /// Rolling moment (world, N·m) the propeller's rotating slipstream puts on the wing and tail
@@ -550,6 +558,8 @@ impl Model {
             return V3::ZERO;
         }
         let (axis, radius) = (slip.axis, slip.radius);
+        // `out.spin` is signed about `out.disc`; flip it when reverse thrust flipped `slip.axis`.
+        let spin = if slip.axis.dot(out.disc) < 0.0 { -out.spin } else { out.spin };
         let rho = atmosphere(slip.hub.y).rho;
         let circ = out.torque / (rho * (slip.v0 + slip.vi) * PI * radius * radius);
         // Per panel: how far behind the disc it sits, and the moment the full swirl would give it.
@@ -565,10 +575,10 @@ impl Model {
                 let Some((speed, rv)) = slip.at(b.to_world(crate::physics::body::aero_pos(self.grid.cell(c)))) else { continue };
                 let r = rv.len().max(1e-6);
                 // The air turns the way the blades do: along spin·(axis × r).
-                let swirl = axis.cross(rv) * (out.spin * circ / (r * r.max(0.2 * radius)));
+                let swirl = axis.cross(rv) * (spin * circ / (r * r.max(0.2 * radius)));
                 let cl = (slope * swirl.dot(n) / speed).clamp(-1.2, 1.2);
                 let f = n * (0.5 * rho * speed * speed * cl * cell_area);
-                m += rv.cross(f).dot(axis) * out.spin;
+                m += rv.cross(f).dot(axis) * spin;
             }
             if m != 0.0 {
                 parts.push((-(b.to_world(p.centroid) - slip.hub).dot(axis), m));
@@ -582,6 +592,6 @@ impl Model {
         }
         // Against the torque reaction (−spin·Q about the axis) only; `left` never passes zero, so at
         // most all of it: a design with enough surface in the slipstream straightens it completely.
-        axis * ((out.torque - left).clamp(0.0, out.torque) * out.spin)
+        axis * ((out.torque - left).clamp(0.0, out.torque) * spin)
     }
 }

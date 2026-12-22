@@ -888,9 +888,10 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                         if !(linked && hub.y > 0.0 && omega > 2.0 && radius > 0.0) {
                             continue;
                         }
+                        let coll = if s.w < 0.0 { -s.pitch } else { s.pitch };
                         let v_idle = (0.075 * omega * radius).clamp(0.0, 10.5);
                         let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
-                        if v_idle <= 4.2 || (-axis).y >= -0.35 {
+                        if coll < -0.15 || v_idle <= 4.2 || (-axis).y >= -0.35 {
                             continue;
                         }
                         let hit = env::wash_impact(physics_scene, scene, hub, axis, -axis, radius, (3.0 * radius).clamp(6.0, 20.0), own());
@@ -1284,8 +1285,11 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                             (linked && hub.y > 0.0 && omega > 2.0 && radius > 0.0).then(|| (hub, axis, radius, (0.075 * omega * radius).clamp(0.0, 10.5)))
                         })
                         .flatten();
-                    // The blades' stir is only felt hovering or taxiing, not in forward flight.
-                    let idle = idle.map(|(hub, axis, radius, v)| (hub, axis, radius, v * (1.0 - mb.vel.len() / 15.0).clamp(0.0, 1.0)));
+                    // The blades' stir is only felt hovering or taxiing, not in forward flight or when
+                    // negative collective is actively blowing air upward away from the ground.
+                    let upwash = slips[k].map_or(0.0, |sl| (sl.vi * (-sl.wake).y).max(0.0));
+                    let idle_fade = (1.0 - mb.vel.len() / 15.0).clamp(0.0, 1.0) * (1.0 - upwash / 3.0).clamp(0.0, 1.0);
+                    let idle = idle.map(|(hub, axis, radius, v)| (hub, axis, radius, v * idle_fade));
                     let v_idle = idle.map_or(0.0, |i| i.3);
                     if let Some(sl) = slips[k].filter(|sl| (-sl.wake).y < -0.35 && sl.vi > 3.0) {
                         if let Some(hit) = env::wash_impact(physics_scene, scene, sl.hub, sl.axis, -sl.wake, sl.radius, (7.0 * sl.radius).clamp(15.0, 50.0), own()) {
@@ -1420,7 +1424,8 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     force: (o.force, plb.world_dir_to_grid(o.force)),
                     wash: slips[*k].map(|sl| {
                         let flux = crate::physics::model::atmosphere(o.at.y).rho * (sl.v0 + sl.vi) * std::f64::consts::PI * sl.radius * sl.radius;
-                        (sl, [plb.world_dir_to_grid(sl.axis), plb.world_dir_to_grid(sl.wake)], o.spin * o.torque.max(0.0) / flux)
+                        let spin = if sl.axis.dot(o.disc) < 0.0 { -o.spin } else { o.spin };
+                        (sl, [plb.world_dir_to_grid(sl.axis), plb.world_dir_to_grid(sl.wake)], spin * o.torque.max(0.0) / flux)
                     }),
                 });
             }
