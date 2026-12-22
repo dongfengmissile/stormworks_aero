@@ -1,4 +1,4 @@
-Stormworks Aero
+Aero
 
 Replaces Stormworks air physics with a voxel aerodynamics model ported from Ferram Aerospace Research Continued (FAR), tuned for Stormworks vehicles, with workbench analysis and in-flight tools.
 

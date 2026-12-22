@@ -5,9 +5,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(feature = "logging")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
+#[cfg(feature = "logging")]
 use crate::logging::log_line;
 use crate::memory::read_usize_at;
 use crate::offsets::OFF_SIM_FRAME;
@@ -27,7 +30,9 @@ pub(crate) static CAPTURED: Mutex<(u64, Vec<(usize, [f64; 16])>)> = Mutex::new((
 struct Best {
     err: f64,
     world: [f64; 16],
+    #[cfg(feature = "logging")]
     cur_is: usize,
+    #[cfg(feature = "logging")]
     prev_is: usize,
 }
 
@@ -103,6 +108,7 @@ pub(crate) fn end() {
     }
     let found: Vec<(usize, [f64; 16])> = CTX.with(|c| {
         let c = c.borrow();
+        #[cfg(feature = "logging")]
         for b in c.best.values() {
             diag(b);
         }
@@ -146,7 +152,9 @@ pub(crate) unsafe extern "system" fn interp_detour(prev: *const f32, cur: *const
     if !IN_DRAW.with(|d| d.get()) || prev.is_null() || cur.is_null() || out.is_null() {
         return;
     }
-    let (p, c, o) = (prev.cast::<[f32; 16]>().read_unaligned(), cur.cast::<[f32; 16]>().read_unaligned(), out.cast::<[f32; 16]>().read_unaligned());
+    #[cfg(feature = "logging")]
+    let p = prev.cast::<[f32; 16]>().read_unaligned();
+    let (c, o) = (cur.cast::<[f32; 16]>().read_unaligned(), out.cast::<[f32; 16]>().read_unaligned());
     CTX.with(|ctx| {
         let mut ctx = ctx.borrow_mut();
         let ctx = &mut *ctx;
@@ -162,14 +170,28 @@ pub(crate) unsafe extern "system" fn interp_detour(prev: *const f32, cur: *const
             if e > 0.05 || ctx.best.get(body).is_some_and(|b| b.err <= e) {
                 continue;
             }
+            #[cfg(not(feature = "logging"))]
+            let _ = cur_is;
+            #[cfg(feature = "logging")]
             let prev_is = cands.map(|m| err(&p, &origin, &m)).iter().copied().enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |x| x.0);
             let world = std::array::from_fn(|k| o[k] as f64 - if (12..15).contains(&k) { origin[k - 12] } else { 0.0 });
-            ctx.best.insert(*body, Best { err: e, world, cur_is, prev_is });
+            ctx.best.insert(
+                *body,
+                Best {
+                    err: e,
+                    world,
+                    #[cfg(feature = "logging")]
+                    cur_is,
+                    #[cfg(feature = "logging")]
+                    prev_is,
+                },
+            );
         }
     });
 }
 
 /// Every ~2000 matches: which candidate the game's `cur` and `prev` were (tells our timing model's error).
+#[cfg(feature = "logging")]
 fn diag(b: &Best) {
     static N: Mutex<([u32; CANDS], [u32; CANDS], f64, u32)> = Mutex::new(([0; CANDS], [0; CANDS], 0.0, 0));
     static LINES: AtomicU32 = AtomicU32::new(0);

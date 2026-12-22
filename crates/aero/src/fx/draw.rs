@@ -16,10 +16,14 @@ use crate::memory::{read_u32_at, read_usize_at};
 static RET_SITE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static RET_SITE_POST: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Snapshots drawn, how many placed by the exact drawn pose, and how many of those a step or more
-/// off the timing model (logged every 10 s).
+/// off the timing model (logged every 10 s in verbose builds).
+#[cfg(feature = "logging")]
 static DRAWN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "logging")]
 static EXACT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "logging")]
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "logging")]
 static AHEAD_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -183,27 +187,36 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
     // is where the game's frame is off that (a step or more when the update thread ran ahead,
     // which put the trails' newest points past the tips and made the mist's streaks jump).
     for s in &mut snaps {
+        #[cfg(feature = "logging")]
         DRAWN.fetch_add(1, Ordering::Relaxed);
         let Some((body, local, at, vel)) = s.pace else { continue };
         let step = vel * s.dt;
         let Some((now_at, exact)) = drawn(body, local).filter(|_| step.dot(step) > 1e-4) else { continue };
         let behind = ((at - now_at).dot(step) / step.dot(step)).clamp(-1.0, 3.0);
         let off = if exact { behind - (1.0 - alpha as f64) } else { (behind - (1.0 - alpha as f64)).round() };
-        EXACT.fetch_add(exact as usize, Ordering::Relaxed);
-        AHEAD.fetch_add((off.abs() > 0.5) as usize, Ordering::Relaxed);
+        #[cfg(feature = "logging")]
+        {
+            EXACT.fetch_add(exact as usize, Ordering::Relaxed);
+            AHEAD.fetch_add((off.abs() > 0.5) as usize, Ordering::Relaxed);
+        }
         s.back_up(off);
     }
-    let ms = crate::game::editor::now_ms();
-    let log_now = ms.saturating_sub(AHEAD_LOG_MS.load(Ordering::Relaxed)) > 10_000;
-    if log_now {
-        AHEAD_LOG_MS.store(ms, Ordering::Relaxed);
-        log_line(&format!(
-            "effects: {} snapshots drawn, {} placed by the drawn pose, {} a step or more off the frame's alpha",
-            DRAWN.swap(0, Ordering::Relaxed),
-            EXACT.swap(0, Ordering::Relaxed),
-            AHEAD.swap(0, Ordering::Relaxed)
-        ));
-    }
+    #[cfg(feature = "logging")]
+    let log_now = {
+        let ms = crate::game::editor::now_ms();
+        if ms.saturating_sub(AHEAD_LOG_MS.load(Ordering::Relaxed)) > 10_000 {
+            AHEAD_LOG_MS.store(ms, Ordering::Relaxed);
+            log_line(&format!(
+                "effects: {} snapshots drawn, {} placed by the drawn pose, {} a step or more off the frame's alpha",
+                DRAWN.swap(0, Ordering::Relaxed),
+                EXACT.swap(0, Ordering::Relaxed),
+                AHEAD.swap(0, Ordering::Relaxed)
+            ));
+            true
+        } else {
+            false
+        }
+    };
     let head = |h: &Head| drawn(h.body, h.local).map(|d| d.0);
     let mesh = crate::fx::ribbon_mesh(&snaps, eye, alpha as f64, &head);
     let anchor = |body: usize, local: crate::math::V3| drawn(body, local).map(|d| d.0);
@@ -218,6 +231,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
         .min_by(f64::total_cmp)
         .or_else(|| snaps.iter().filter_map(|s| s.pace.map(|p| (p.2 - eye).dot(p.2 - eye))).min_by(f64::total_cmp));
     let (dust_far, dust_near) = if crate::fx::DUST.load(Ordering::Relaxed) { crate::fx::dust::dust_mesh_split(&snaps, eye, alpha as f64, split_dist_sq) } else { (Vec::new(), Vec::new()) };
+    #[cfg(feature = "logging")]
     if log_now {
         log_line(&format!(
             "rotor blur: {} discs, hub moved within its body by up to {} mm between frame builds (0: placed exactly); at 0.75 R: {}",
@@ -254,6 +268,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
         if !probes.is_empty() {
             r.fill_mat_cache(probes.as_flattened(), &rel, size, depth, gcolor, gnormal, fog, &light);
         }
+        #[cfg(feature = "logging")]
         if log_now {
             log_line(&format!("effects: light sun {:.2?} ambient {:.2?}..{:.2?}", light.sun, light.amb_low, light.amb_high));
         }

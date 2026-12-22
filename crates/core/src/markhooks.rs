@@ -413,12 +413,16 @@ unsafe fn stream(ser: usize) -> Option<(usize, usize, usize)> {
 }
 
 /// The first few trailer writes, and reads, in full for the log.
+#[cfg(feature = "logging")]
 fn detail(read: bool, msg: impl FnOnce() -> String) {
     static N: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
     if N[read as usize].fetch_add(1, Ordering::Relaxed) < 12 {
         log_line(&msg());
     }
 }
+
+#[cfg(not(feature = "logging"))]
+fn detail(_read: bool, _msg: impl FnOnce() -> String) {}
 
 /// Writes `bytes` at the stream's cursor, as the game's own fields are.
 unsafe fn append(ser: usize, bytes: &[u8]) -> bool {

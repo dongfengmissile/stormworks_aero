@@ -1,6 +1,6 @@
-Stormworks Mechanisms
+Mechanisms
 
-Workbench tools for checking, posing, and animating jointed assemblies in Stormworks. Works standalone or alongside Stormworks Aero (which uses posed joint angles when Workbench Pose is enabled).
+Workbench tools for checking, posing, and animating jointed assemblies in Stormworks. Works standalone or alongside Aero (which uses posed joint angles when Workbench Pose is enabled).
 
 Features:
 - Mechanisms toolbar mode to inspect joint mobility, highlight locked loops, and sweep sub-grids for collisions across their travel.
