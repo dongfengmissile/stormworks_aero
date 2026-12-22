@@ -250,11 +250,11 @@ mod imp {
 
     fn topic_for(channel: i32) -> String {
         match channel {
-            0x5357_4145 => "stormworks_aero.sync".into(),
-            0x5357_4146 => "stormworks_aero.motion".into(),
-            0x5357_4147 => "stormworks_aero.gload".into(),
-            0x5357_4148 => "stormworks_aero.flex".into(),
-            c => format!("stormworks_aero.ch_{:08x}", c as u32),
+            0x5357_4145 => "aero.sync".into(),
+            0x5357_4146 => "aero.motion".into(),
+            0x5357_4147 => "aero.gload".into(),
+            0x5357_4148 => "aero.flex".into(),
+            c => format!("aero.ch_{:08x}", c as u32),
         }
     }
 

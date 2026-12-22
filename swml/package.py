@@ -5,8 +5,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODS = {
-    "stormworks_aero": "StormworksAero.dll",
-    "stormworks_mechanisms": "StormworksMechanisms.dll",
+    "aero": "aero.dll",
+    "mechanisms": "mechanisms.dll",
 }
 
 

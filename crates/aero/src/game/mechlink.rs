@@ -1,7 +1,7 @@
 //! The mechanisms plugin's workbench joint settings and pose toggle.
 //! - Under `standalone`: discovers the sibling DLL by exports (`stormworks_mech_*`) and pins it
 //!   while calling so SWPML cannot free it mid-call.
-//! - Under `swml`: queries the SWML v2 service `"stormworks_mechanisms.api"` (zero module scanning
+//! - Under `swml`: queries the SWML v2 service `"mechanisms.api"` (zero module scanning
 //!   or `GetProcAddress`).
 
 type GenFn = unsafe extern "C" fn() -> u64;
@@ -91,7 +91,7 @@ mod imp {
         show_pose: ShowPoseFn,
     }
 
-    const SERVICE_NAME: &str = "stormworks_mechanisms.api";
+    const SERVICE_NAME: &str = "mechanisms.api";
     const SERVICE_VERSION: u32 = 1;
     static FOUND: Mutex<(Option<usize>, Option<Instant>)> = Mutex::new((None, None));
     const RESCAN: Duration = Duration::from_secs(2);

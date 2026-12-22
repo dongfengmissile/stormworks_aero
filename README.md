@@ -25,7 +25,7 @@ Workbench tools for checking and animating jointed assemblies. Was originally pa
 SWML compatibility has had limited testing. If you hit a conflict, report the enabled mods and their versions along with the logs below.
 
 1. Install the [Stormworks Mod Loader (SWML)](https://swml.kivts.net/install).
-2. In the SWML launcher, use **Add mod…** to import `stormworks_aero_swml.zip` and/or `stormworks_mechanisms_swml.zip` from Releases.
+2. In the SWML launcher, use **Add mod…** to import `aero_swml.zip` and/or `mechanisms_swml.zip` from Releases.
 3. Enable the mods and launch Stormworks from SWML.
 
 ### Proxy loader
@@ -36,7 +36,7 @@ Use the proxy loader below if you prefer to launch straight into Stormworks from
    ```
    WINEDLLOVERRIDES="dbghelp=n,b" %command%
    ```
-2. Download `StormworksAero.dll` and/or `StormworksMechanisms.dll` from Releases (or build them below) and copy them into `<Stormworks>/Mods/`.
+2. Download `aero.dll` and/or `mechanisms.dll` from Releases (or build them below) and copy them into `<Stormworks>/Mods/`.
 
 
 Plugin logs go to `%LOCALAPPDATA%\swml\logs\mods\` under SWML, or `<Stormworks>/UserData/logs/` (`aero.log` / `mechanisms.log`) with the proxy loader.

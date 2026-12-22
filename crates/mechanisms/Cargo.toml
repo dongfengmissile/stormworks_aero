@@ -5,7 +5,7 @@ edition = "2021"
 license = "GPL-3.0-only"
 
 [lib]
-name = "StormworksMechanisms"
+name = "mechanisms"
 crate-type = ["cdylib", "rlib"]
 
 [features]

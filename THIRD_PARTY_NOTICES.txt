@@ -1,5 +1,5 @@
-Third-party software in StormworksAero.dll and StormworksMechanisms.dll
-=======================================================================
+Third-party software in aero.dll and mechanisms.dll
+===================================================
 
 Both DLLs are GPLv3 (see LICENSE). They contain the following third-party code, under
 the licenses reproduced below. Crates offered under "MIT OR Apache-2.0" are used under MIT.

@@ -101,7 +101,7 @@ jobs:
           PROFILE: ${{ matrix.profile }}
         run: |
           mkdir -p dist symbols
-          for name in StormworksAero StormworksMechanisms; do
+          for name in aero mechanisms; do
             src="target/x86_64-pc-windows-gnu/$BUILD_DIRECTORY/$name.dll"
             if [ "$PROFILE" = "dev" ]; then
               x86_64-w64-mingw32-objcopy --only-keep-debug "$src" "symbols/$name$SUFFIX.debug"
@@ -116,7 +116,7 @@ jobs:
         if: matrix.profile == 'swml'
         run: |
           dll_dir=target/x86_64-pc-windows-gnu/swml
-          for name in StormworksAero StormworksMechanisms; do
+          for name in aero mechanisms; do
             x86_64-w64-mingw32-objdump -p "$dll_dir/$name.dll" | grep -E '[[:space:]]swml_mod_init$'
           done
           python3 swml/package.py "$dll_dir" dist
@@ -168,10 +168,15 @@ jobs:
           set -euo pipefail
 
           # Keep superseded builds as artifacts without replacing the prerelease.
+          # Ignore docs-only commits skipped by paths-ignore so they do not block publishing.
           current_sha=$(gh api "repos/$GH_REPO/git/ref/heads/$DEFAULT_BRANCH" --jq .object.sha)
           if [[ "$current_sha" != "$BUILD_SHA" ]]; then
-            echo "A newer commit exists; skipping prerelease update."
-            exit 0
+            non_ignored=$(gh api "repos/$GH_REPO/compare/$BUILD_SHA...$current_sha" \
+              --jq '[.files[].filename | select((endswith(".md") or . == "LICENSE" or . == "THIRD_PARTY_NOTICES.txt" or startswith("docs/")) | not)] | length')
+            if [[ "${non_ignored:-1}" != "0" ]]; then
+              echo "A newer commit exists; skipping prerelease update."
+              exit 0
+            fi
           fi
 
           printf 'Automatic Windows GNU builds of commit %s.\n\nWorkflow: %s\n\nRelease: minimal logging. Debug (_debug): diagnostic logging enabled. SWML alpha (_swml.zip): import with Add mod.\n' \
@@ -181,8 +186,11 @@ jobs:
             gh api --method PATCH "repos/$GH_REPO/git/refs/tags/latest-build" \
               -f sha="$BUILD_SHA" -F force=true
             gh release upload latest-build dist/* --clobber
-            # The ZIPs of older builds.
-            for old in stormworks_aero.zip stormworks_aero_debug.zip; do
+            # Clean up superseded asset names from older builds.
+            for old in stormworks_aero.zip stormworks_aero_debug.zip \
+              StormworksAero.dll StormworksMechanisms.dll \
+              StormworksAero_debug.dll StormworksMechanisms_debug.dll \
+              stormworks_aero_swml.zip stormworks_mechanisms_swml.zip; do
               gh release delete-asset latest-build "$old" --yes 2>/dev/null || true
             done
             gh release edit latest-build --title "Latest development build" \

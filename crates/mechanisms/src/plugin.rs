@@ -255,8 +255,8 @@ mod swml {
     };
 
     pub(super) fn publish_service() {
-        if unsafe { service_publish("stormworks_mechanisms.api", &SERVICE.header) } {
-            crate::logging::log_line("published SWML service stormworks_mechanisms.api");
+        if unsafe { service_publish("mechanisms.api", &SERVICE.header) } {
+            crate::logging::log_line("published SWML service mechanisms.api");
         }
     }
 
