@@ -148,7 +148,19 @@ pub struct Resolved {
 
     // Mechanisms audio
     pub sfx_bank_play: Option<usize>,
+    // Shared mm_audio instance release for mechanisms and rotor loops.
     pub sound_handle_release: Option<usize>,
+
+    // Rotor audio
+    pub mm_audio_add_descriptor_b: Option<usize>,
+    pub mm_audio_buffer_resize: Option<usize>,
+    pub mm_audio_play_3d: Option<usize>,
+    pub mm_audio_update_3d: Option<usize>,
+    pub mm_audio_engine: Option<usize>,
+    pub mm_audio_set_spatial_3d: Option<usize>,
+    pub mm_audio_stop_3d: Option<usize>,
+    pub sfx_emitter_3d_create: Option<usize>,
+    pub sfx_emitter_3d_update: Option<usize>,
 
     // Component-mod Lua API (the `aero` table)
     pub component_lua_registrar: Option<usize>,
@@ -290,6 +302,14 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("slide_shelf_init_bg", "40 53 56 57 48 83 EC 30 48 8B F2 48 8B F9 B9 60 00 00 00 E8 ?? ?? ?? ?? 48 8B D8 48 89 44 24 68 C7 44 24 60 16 16 14 EB"),
     ("solid_rocket_draw", "4C 8B DC 55 53 41 55 49 8D AB 48 FB FF FF 48 81 EC A0 05 00 00"),
     ("sound_handle_release", "48 89 4C 24 08 53 48 83 EC 20 48 8B D9 48 89 4C 24 38 48 8B 01"),
+    ("mm_audio_add_descriptor_b", "48 89 5C 24 08 48 89 6C 24 10 56 57 41 54 41 56 41 57 48 83 EC 40 4C 8B FA"),
+    ("mm_audio_buffer_resize", "48 89 5C 24 20 56 48 83 EC 20 48 8B D9 8B F2 39 51 08"),
+    ("mm_audio_play_3d", "48 89 4C 24 08 55 53 56 57 41 54 41 56 41 57 48 8B EC 48 83 EC 30"),
+    ("mm_audio_update_3d", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 50 0F 29 74 24 40 0F 28 F3"),
+    ("mm_audio_set_spatial_3d", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 70 0F 29 74 24 60"),
+    ("mm_audio_stop_3d", "48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 40 48 8B F1 E8 D9 C1 FF FF"),
+    ("sfx_emitter_3d_create", "48 8B C4 48 89 58 20 48 89 50 10 48 89 48 08 55"),
+    ("sfx_emitter_3d_update", "48 89 5C 24 08 57 48 83 EC 70 0F 29 74 24 60 0F 57 C0"),
     ("ui_root_draw", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 50 F3 0F 10 8A ?? ?? 00 00 48 8B EA 0F"),
     ("undo_apply", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D 6C 24 F0"),
     ("undo_copy", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B FA"),
@@ -502,6 +522,21 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.slide_shelf_init_bg = uniq("slide_shelf_init_bg", &mut record);
     r.solid_rocket_draw = uniq("solid_rocket_draw", &mut record);
     r.sound_handle_release = uniq("sound_handle_release", &mut record);
+    r.mm_audio_add_descriptor_b = uniq("mm_audio_add_descriptor_b", &mut record);
+    r.mm_audio_buffer_resize = uniq("mm_audio_buffer_resize", &mut record);
+    r.mm_audio_play_3d = uniq("mm_audio_play_3d", &mut record);
+    r.mm_audio_update_3d = uniq("mm_audio_update_3d", &mut record);
+    // The first call gets the engine singleton. Require a unique return sequence in the getter.
+    r.mm_audio_engine = record("mm_audio_engine", r.mm_audio_update_3d.and_then(|f| {
+        let getter = pe.find_calls(f, 0x40).first()?.1;
+        let returns = pe.find_in_range(getter, 0x80, &parse_sig("48 8D 05 ?? ?? ?? ?? 48 83 C4 28 C3"));
+        let [lea] = returns.as_slice() else { return None };
+        pe.rip_target(lea + 3).filter(|&p| pe.in_section(b".data", p) && pe.in_section(b".data", p + 0x19e3))
+    }));
+    r.mm_audio_set_spatial_3d = uniq("mm_audio_set_spatial_3d", &mut record);
+    r.mm_audio_stop_3d = uniq("mm_audio_stop_3d", &mut record);
+    r.sfx_emitter_3d_create = uniq("sfx_emitter_3d_create", &mut record);
+    r.sfx_emitter_3d_update = uniq("sfx_emitter_3d_update", &mut record);
     r.ui_root_draw = uniq("ui_root_draw", &mut record);
     r.undo_apply = uniq("undo_apply", &mut record);
     r.undo_copy = uniq("undo_copy", &mut record);
@@ -762,6 +797,19 @@ mod tests {
         let r = resolve_all(&pe);
         eprintln!("resolved {}/{} in {} ms, missing: {:?}", r.found, r.total, r.resolve_ms, r.missing);
         assert!(r.missing.is_empty(), "missing symbols: {:?}", r.missing);
+        if r.prop_tick == Some(0x3a5300) {
+            assert_eq!(r.sound_handle_release, Some(0x2ee400));
+            assert_eq!(r.mm_audio_add_descriptor_b, Some(0x209b70));
+            assert_eq!(r.mm_audio_buffer_resize, Some(0x1835d0));
+            assert_eq!(r.mm_audio_play_3d, Some(0x20a7d0));
+            assert_eq!(r.mm_audio_update_3d, Some(0x20bd80));
+            assert_eq!(r.mm_audio_engine, Some(0xdf09f0));
+            assert_eq!(r.mm_audio_set_spatial_3d, Some(0x20bf30));
+            assert_eq!(r.mm_audio_stop_3d, Some(0x20bad0));
+            assert_eq!(r.sfx_emitter_3d_create, Some(0x2eef20));
+            assert_eq!(r.sfx_emitter_3d_update, Some(0x2ee500));
+            return;
+        }
         assert_eq!(r.sim_state_vtable, Some(0xbcb868));
         assert_eq!(r.sim_render_slot7, Some(0x8136a0));
         assert_eq!(r.editor_update, Some(0x838160));

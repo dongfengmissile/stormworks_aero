@@ -153,7 +153,10 @@ pub extern "C" fn swml_unload() -> bool {
             crate::game::hooks::restore_jet_slot();
             crate::game::midhook::restore_all();
         },
-        crate::game::flight::restore_air_constants,
+        || {
+            crate::rotor::audio::reset();
+            crate::game::flight::restore_air_constants();
+        },
     )
 }
 

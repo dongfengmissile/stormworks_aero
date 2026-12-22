@@ -1,5 +1,7 @@
 //! Rotor heads: dynamics beyond `physics::prop` (pure) and their in-game drawing (Windows).
 
+#[cfg(any(windows, test))]
+pub(crate) mod audio;
 pub mod bladebend;
 pub mod bladepose;
 pub mod hubmodel;

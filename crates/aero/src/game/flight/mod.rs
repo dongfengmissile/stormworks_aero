@@ -19,6 +19,7 @@ use crate::math::{v3, V3};
 use crate::memory::{read_u32_at, read_usize_at, RegionCacheScope};
 use crate::physics::model::{Designations, LiveBody, LiveSrc, Model};
 use crate::offsets::*;
+use crate::rotor::audio;
 use crate::state::MODULE_BASE;
 use crate::vehicle::Comp;
 
@@ -574,10 +575,12 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         crate::fx::SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner()).clear();
         flex::on_world_reset();
         FORCED_WATCH.store(0, Ordering::Relaxed);
+        audio::reset();
         crate::rotor::blur::on_world_reset();
         crate::rotor::hubdraw::on_world_reset();
     }
     let Some(records) = ring(scene + OFF_SCENE_VEHICLES, 1 << 16) else {
+        audio::reset();
         FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -646,6 +649,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     crate::flex::set_visual(flex_visual_on);
     crate::flex::set_wheel_dynamic(flex_aero_on);
     let mut stepped = false;
+    let audio_on = audio::enabled();
+    let mut sounds = Vec::new();
+    let mut repeated = Vec::new();
     // Sleeping vehicles' dust (no physics step): stepped this call, or kept from the last one.
     let (mut sleep_fresh, mut sleep_keep): (Vec<u32>, Vec<u32>) = Default::default();
     for &rec in &records {
@@ -839,6 +845,15 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 if u.airscrew || live.get(u.body as usize).is_some_and(|l| l.is_some()) {
                     continue;
                 }
+                if audio_on && audio::main_rotor(u.def.flags, u.airscrew, u.tail_rotor) {
+                    if let Some((s, _, _)) = prop_live_state(ptr, true).filter(|(s, _, _)| s.w.abs() * u.def.rotation_speed > 0.15) {
+                        if let Some(lb) = bodies.get(u.body as usize).and_then(|&b| body_pose(b)) {
+                            let inflow = craft.prop_v.get(k).copied().unwrap_or_default();
+                            let out = model.prop_live(k, &lb, &s, inflow, false);
+                            sounds.extend(audio::Rotor::sample(ptr, id, u, &lb, &s, &out));
+                        }
+                    }
+                }
                 let mut poses = rotor_poses();
                 if let Some(p) = poses.get_mut(&ptr) {
                     p.1 = step;
@@ -898,6 +913,14 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         };
         let com = [mb.com.x, mb.com.y, mb.com.z];
         if com == craft.last_com && !client {
+            if props_on && audio_on {
+                for u in model.props.iter().filter(|u| audio::main_rotor(u.def.flags, u.airscrew, u.tail_rotor)) {
+                    let Some(&ptr) = craft.comp_ptrs.get(u.comp) else { continue };
+                    if prop_live_state(ptr, true).is_some_and(|(s, _, _)| s.w.abs() * u.def.rotation_speed > 0.15) {
+                        repeated.push(ptr);
+                    }
+                }
+            }
             sleep_keep.push(id);
             continue; // physics has not stepped since our last forces (second sync call)
         }
@@ -1064,6 +1087,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             let mut out = model.prop_live_step(k, &lb, &flown, craft.prop_v[k] + craft.prop_ring[k], vrs, Some(lb.dir_to_world(craft.prop_flap[k])), craft.dt);
             if !(out.force.len().is_finite() && out.moment.len().is_finite() && out.v_target.is_finite() && out.flap.len().is_finite()) {
                 continue;
+            }
+            if audio_on && audio::main_rotor(u.def.flags, u.airscrew, u.tail_rotor) {
+                sounds.extend(audio::Rotor::sample(ptr, id, u, &lb, &flown, &out));
             }
             craft.prop_flap[k] = lb.dir_to_aero(out.flap);
             // The blades' angular acceleration, filtered over 0.05 s (the shaft speed moves in steps).
@@ -1469,6 +1495,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         }
         APPLIED.fetch_add(1, Ordering::Relaxed);
     }
+    audio::sweep(step, &mut sounds, &repeated);
     *FLOWN.write().unwrap_or_else(|p| p.into_inner()) = flown;
     if net.len() > 4096 {
         net.clear(); // bodies of despawned vehicles

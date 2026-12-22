@@ -10,12 +10,14 @@ use crate::logging::log_line;
 use crate::memory::read_usize_at;
 use crate::offsets::*;
 use crate::state::MODULE_BASE;
+use crate::rotor::audio;
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
 
 type EditorUpdate = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize);
 static ORIGINAL_EDITOR_UPDATE: stormworks_core::hook::Original<EditorUpdate> = stormworks_core::hook::Original::new();
 
 unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) {
+    audio::reset();
     if let Some(original) = ORIGINAL_EDITOR_UPDATE.get() {
         original(a1, a2, a3, a4, a5, a6);
     }
@@ -518,6 +520,35 @@ unsafe extern "system" fn clamped_detour(a1: usize, a2: usize, a3: usize, a4: us
     ORIGINAL_CLAMPED.get().map_or(0, |o| o(a1, a2, a3, a4, a5, a6, a7))
 }
 
+type Create3d = unsafe extern "system" fn(usize, usize, usize, usize, usize, f32, f32, f32, f32, u8, u8) -> usize;
+type Update3d = unsafe extern "system" fn(usize, usize, f32, f32);
+static ORIGINAL_CREATE_3D: crate::hook::Original<Create3d> = crate::hook::Original::new();
+static ORIGINAL_UPDATE_3D: crate::hook::Original<Update3d> = crate::hook::Original::new();
+
+unsafe extern "system" fn detour_sfx_emitter_3d_create(
+    scene: usize, out: usize, desc: usize, name: usize, pos: usize, inner: f32, outer: f32, volume: f32, pitch: f32, flag: u8, bypass: u8,
+) -> usize {
+    let Some(orig) = ORIGINAL_CREATE_3D.get() else { return 0 };
+    orig(scene, out, desc, name, pos, inner, outer, audio::emitter_volume(pos, volume), pitch, flag, bypass)
+}
+
+unsafe extern "system" fn detour_sfx_emitter_3d_update(emitter: usize, pos: usize, volume: f32, pitch: f32) {
+    if let Some(orig) = ORIGINAL_UPDATE_3D.get() {
+        orig(emitter, pos, audio::emitter_volume(pos, volume), pitch);
+    }
+}
+
+unsafe fn install_rotor_audio(base: usize) -> Result<(), String> {
+    let a = stormworks_core::addrs::get();
+    let api = audio::Api::resolve(base).ok_or("missing mm_audio function")?;
+    crate::hook::install_group(base, &[
+        ("sfx_emitter_3d_create", a.sfx_emitter_3d_create, detour_sfx_emitter_3d_create as *mut c_void, ORIGINAL_CREATE_3D.slot()),
+        ("sfx_emitter_3d_update", a.sfx_emitter_3d_update, detour_sfx_emitter_3d_update as *mut c_void, ORIGINAL_UPDATE_3D.slot()),
+    ])?;
+    audio::install(api);
+    Ok(())
+}
+
 type PropTick = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 static ORIGINAL_PROP_TICK: stormworks_core::hook::Original<PropTick> = stormworks_core::hook::Original::new();
 
@@ -535,7 +566,17 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
         None
     };
     let angle = w_in.map(|_| f32::from_bits(crate::memory::read_u32_at(comp + OFF_PROP_ANGLE)));
-    let r = original(comp, a2, a3, a4, a5, a6, a7, a8);
+    // Only a positively classified main rotor with working replacement voices is muted.
+    // The emitter's own position is stable even when several sounds share the same coordinates.
+    let main = w_in.is_some() && audio::replaces(comp) && {
+        let def = read_usize_at(comp + OFF_COMP_DEF);
+        crate::game::editor::ptr_ok(def, OFF_DEF_PROP_FLAGS + 4)
+            && crate::memory::read_u32_at(def + OFF_DEF_PROP_FLAGS) & 6 == 0
+    };
+    let r = {
+        let _scope = audio::RotorScope::enter(main.then_some(comp));
+        original(comp, a2, a3, a4, a5, a6, a7, a8)
+    };
     if let Some(w) = w_in {
         let _ = std::panic::catch_unwind(|| crate::game::flight::prop_after_tick(comp, w));
         if w.abs() > 0.01 {
@@ -608,7 +649,12 @@ unsafe fn true_spin(comp: usize, before: f32, w_in: f32) {
 unsafe fn install_prop_hook() {
     let base = MODULE_BASE.load(Ordering::SeqCst);
     match install_rva("force_emitter tick", base, stormworks_core::addrs::get().prop_tick, prop_tick_detour as *mut c_void, &ORIGINAL_PROP_TICK) {
-        Ok(_) => crate::game::flight::PROPS_HOOKED.store(true, Ordering::Relaxed),
+        Ok(_) => {
+            crate::game::flight::PROPS_HOOKED.store(true, Ordering::Relaxed);
+            if let Err(e) = install_rotor_audio(base) {
+                log_line(&format!("rotor audio disabled: {e}; keeping game sounds"));
+            }
+        }
         Err(e) => log_line(&format!("{e}; propellers keep the game's forces")),
     }
 }

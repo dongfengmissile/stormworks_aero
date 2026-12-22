@@ -643,6 +643,7 @@ impl Overlay {
     }
 
     fn frame(&mut self, ui: &Ui) {
+        crate::rotor::audio::watchdog();
         let _fault = crate::fault::enter(crate::fault::stage::OVERLAY_RENDER);
         crate::paint::new_frame();
         crate::gui::toolbar::upload_icons();
