@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hudhook::imgui::{self, Condition, Context, Io, TextureId, Ui};
-use hudhook::{ImguiRenderLoop, MessageFilter, RenderContext};
+use imgui::{self, Condition, Context, Io, TextureId, Ui};
+use stormworks_core::overlay::{InputFilter, OverlayApp, TextureStore};
 
 use crate::defs::Library;
 use crate::game::editor::{self, Snapshot};
@@ -574,24 +574,24 @@ impl Drop for SlowLog {
     }
 }
 
-impl ImguiRenderLoop for Overlay {
-    fn initialize<'a>(&'a mut self, ctx: &mut Context, render_context: &'a mut dyn RenderContext) {
+impl OverlayApp for Overlay {
+    fn initialize(&mut self, ctx: &mut Context, textures: &mut dyn TextureStore) {
         stormworks_core::unload::note_window();
         ctx.set_ini_filename(None);
         let blank = vec![0u8; VIEW_W * VIEW_H * 4];
-        match render_context.load_texture(&blank, VIEW_W as u32, VIEW_H as u32) {
+        match textures.load_texture(&blank, VIEW_W as u32, VIEW_H as u32) {
             Ok(t) => self.tex = Some(t),
-            Err(e) => log_line(&format!("voxel view texture failed: {e:?}")),
+            Err(e) => log_line(&format!("voxel view texture failed: {e}")),
         }
         log_line("overlay initialised (F7 toggles the aero analysis window)");
     }
 
-    fn before_render<'a>(&'a mut self, _ctx: &mut Context, render_context: &'a mut dyn RenderContext) {
+    fn before_render(&mut self, _ctx: &mut Context, textures: &mut dyn TextureStore) {
         if self.upload {
             self.upload = false;
             if let (Some(tex), Some(img)) = (self.tex, self.img.as_ref()) {
-                if let Err(e) = render_context.replace_texture(tex, &img.rgba, img.w as u32, img.h as u32) {
-                    log_line(&format!("voxel view upload failed: {e:?}"));
+                if let Err(e) = textures.replace_texture(tex, &img.rgba, img.w as u32, img.h as u32) {
+                    log_line(&format!("voxel view upload failed: {e}"));
                 }
             }
         }
@@ -600,7 +600,7 @@ impl ImguiRenderLoop for Overlay {
     fn render(&mut self, ui: &mut Ui) {
         #[cfg(feature = "logging")]
         crate::hang::FRAMES.fetch_add(1, Ordering::Relaxed);
-        // A panic here would unwind into the game's wglSwapBuffers and abort it.
+        // A panic here would unwind into the game's SwapBuffers and abort it.
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.frame(ui))).is_ok();
         if !ok {
             self.open = false;
@@ -612,8 +612,56 @@ impl ImguiRenderLoop for Overlay {
         }
     }
 
-    fn message_filter(&self, io: &Io) -> MessageFilter {
+    fn input_filter(&self, io: &Io) -> InputFilter {
         self.filter(io)
+    }
+}
+
+#[cfg(feature = "standalone")]
+impl hudhook::ImguiRenderLoop for Overlay {
+    fn initialize<'a>(&'a mut self, ctx: &mut Context, render_context: &'a mut dyn hudhook::RenderContext) {
+        struct Adapter<'a>(&'a mut dyn hudhook::RenderContext);
+        impl TextureStore for Adapter<'_> {
+            fn load_texture(&mut self, rgba: &[u8], width: u32, height: u32) -> Result<TextureId, String> {
+                self.0.load_texture(rgba, width, height).map_err(|e| format!("{e:?}"))
+            }
+            fn replace_texture(&mut self, id: TextureId, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+                self.0.replace_texture(id, rgba, width, height).map_err(|e| format!("{e:?}"))
+            }
+        }
+        OverlayApp::initialize(self, ctx, &mut Adapter(render_context));
+    }
+
+    fn before_render<'a>(&'a mut self, ctx: &mut Context, render_context: &'a mut dyn hudhook::RenderContext) {
+        struct Adapter<'a>(&'a mut dyn hudhook::RenderContext);
+        impl TextureStore for Adapter<'_> {
+            fn load_texture(&mut self, rgba: &[u8], width: u32, height: u32) -> Result<TextureId, String> {
+                self.0.load_texture(rgba, width, height).map_err(|e| format!("{e:?}"))
+            }
+            fn replace_texture(&mut self, id: TextureId, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+                self.0.replace_texture(id, rgba, width, height).map_err(|e| format!("{e:?}"))
+            }
+        }
+        OverlayApp::before_render(self, ctx, &mut Adapter(render_context));
+    }
+
+    fn render(&mut self, ui: &mut Ui) {
+        OverlayApp::render(self, ui);
+    }
+
+    fn message_filter(&self, io: &Io) -> hudhook::MessageFilter {
+        let f = self.filter(io);
+        let mut out = hudhook::MessageFilter::empty();
+        if f.contains(InputFilter::KEYBOARD) {
+            out |= hudhook::MessageFilter::InputKeyboard;
+        }
+        if f.contains(InputFilter::MOUSE) {
+            out |= hudhook::MessageFilter::InputMouse;
+        }
+        if f.contains(InputFilter::RAW) {
+            out |= hudhook::MessageFilter::InputRaw;
+        }
+        out
     }
 }
 
@@ -731,24 +779,24 @@ impl Overlay {
         self.refresh_view();
     }
 
-    fn filter(&self, io: &Io) -> MessageFilter {
-        let mut f = MessageFilter::empty();
+    fn filter(&self, io: &Io) -> InputFilter {
+        let mut f = InputFilter::NONE;
         // The F8 list (and F7 in flight) owns the mouse while open (the view must not turn under
         // the cursor); keys still go to the game.
         if self.free_cursor_wanted() || self.mouse_hold > 0 {
-            f |= MessageFilter::InputMouse | MessageFilter::InputRaw;
+            f |= InputFilter::MOUSE | InputFilter::RAW;
         }
         let bench = self.bench && stormworks_core::toolbar::workbench_ui_clear() && !stormworks_core::ui_pass::pause_open();
         if !self.open_visible() && !bench {
             return f;
         }
         if io.want_capture_mouse {
-            f |= MessageFilter::InputMouse | MessageFilter::InputRaw;
+            f |= InputFilter::MOUSE | InputFilter::RAW;
         }
         // While the window has focus the workbench gets no keys (Ctrl+Z here must not undo a
         // build step too); click outside the window to give the keyboard back to the game.
         if io.want_text_input || io.want_capture_keyboard {
-            f |= MessageFilter::InputKeyboard | MessageFilter::InputRaw;
+            f |= InputFilter::KEYBOARD | InputFilter::RAW;
         }
         f
     }

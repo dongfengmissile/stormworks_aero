@@ -4,8 +4,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-use minhook::MinHook;
-
 use crate::logging::log_line;
 use crate::memory::read_usize_at;
 use crate::offsets::*;
@@ -120,19 +118,9 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
     if let Some(rva_interp) = a.matrix_interp {
         let interp = base + rva_interp;
         // Detour it to capture the exact per-body draw matrices; our own calls go to the trampoline.
-        match MinHook::create_hook(interp as *mut c_void, crate::game::drawcap::interp_detour as *mut c_void) {
-            Ok(o) => {
-                let f = std::mem::transmute::<*mut c_void, crate::game::drawcap::MatrixInterp>(o);
-                let _ = crate::game::drawcap::ORIGINAL.set(f);
-                let _ = crate::game::flight::MATRIX_INTERP.set(f);
-                if let Err(e) = MinHook::enable_hook(interp as *mut c_void) {
-                    log_line(&format!("enable draw capture hook: {e:?}; arrows use our interpolation"));
-                }
-            }
-            Err(e) => {
-                log_line(&format!("create draw capture hook: {e:?}; arrows use our interpolation"));
-                let _ = crate::game::flight::MATRIX_INTERP.set(std::mem::transmute::<usize, crate::game::flight::MatrixInterp>(interp));
-            }
+        if let Err(e) = install_rva("draw capture", base, Some(rva_interp), crate::game::drawcap::interp_detour as *mut c_void, &crate::game::drawcap::ORIGINAL) {
+            log_line(&format!("{e}; arrows use our interpolation"));
+            let _ = crate::game::flight::MATRIX_INTERP.set(std::mem::transmute::<usize, crate::game::flight::MatrixInterp>(interp));
         }
     } else {
         log_line("matrix_interp_prev_cur not resolved; arrows use a linear blend");
@@ -159,35 +147,22 @@ unsafe fn install_watch_hooks() {
     use crate::game::watch::*;
     let base = MODULE_BASE.load(Ordering::SeqCst);
     let a = stormworks_core::addrs::get();
-    let (Some(r_step), Some(r_status), Some(r_sync), Some(r_look)) = (a.camera_step, a.camera_status, a.camera_sync, a.mouse_look_allowed) else {
+    if a.camera_step.is_none() || a.camera_status.is_none() || a.camera_sync.is_none() || a.mouse_look_allowed.is_none() {
         log_line("camera controller addresses not resolved; watch camera off");
         return;
-    };
-    let at = |rva: usize| (base + rva) as *mut c_void;
-    let (step, status, sync, look) = (at(r_step), at(r_status), at(r_sync), at(r_look));
-    let made = (|| {
-        Ok::<_, minhook::MH_STATUS>((
-            MinHook::create_hook(step, step_detour as *mut c_void)?,
-            MinHook::create_hook(status, status_detour as *mut c_void)?,
-            MinHook::create_hook(sync, sync_detour as *mut c_void)?,
-            MinHook::create_hook(look, look_detour as *mut c_void)?,
-        ))
-    })();
-    match made {
-        Ok((a, b, c, d)) => {
-            let _ = ORIGINAL_STEP.set(std::mem::transmute::<*mut c_void, CameraStep>(a));
-            let _ = ORIGINAL_STATUS.set(std::mem::transmute::<*mut c_void, CameraStatus>(b));
-            let _ = ORIGINAL_SYNC.set(std::mem::transmute::<*mut c_void, CameraSync>(c));
-            let _ = ORIGINAL_LOOK.set(std::mem::transmute::<*mut c_void, MouseLookAllowed>(d));
-            match MinHook::enable_hook(status).and_then(|_| MinHook::enable_hook(look)).and_then(|_| MinHook::enable_hook(sync)).and_then(|_| MinHook::enable_hook(step)) {
-                Ok(()) => {
-                    AVAILABLE.store(true, Ordering::Relaxed);
-                    log_line("watch camera hooks installed");
-                }
-                Err(e) => log_line(&format!("enable watch camera hooks: {e:?}")),
-            }
+    }
+    let targets: [stormworks_core::hook::Target<'_>; 4] = [
+        ("watch status", a.camera_status, status_detour as *mut c_void, ORIGINAL_STATUS.slot()),
+        ("watch look", a.mouse_look_allowed, look_detour as *mut c_void, ORIGINAL_LOOK.slot()),
+        ("watch sync", a.camera_sync, sync_detour as *mut c_void, ORIGINAL_SYNC.slot()),
+        ("watch step", a.camera_step, step_detour as *mut c_void, ORIGINAL_STEP.slot()),
+    ];
+    match stormworks_core::hook::install_group(base, &targets) {
+        Ok(()) => {
+            AVAILABLE.store(true, Ordering::Relaxed);
+            log_line("watch camera hooks installed");
         }
-        Err(e) => log_line(&format!("create watch camera hooks: {e:?}")),
+        Err(e) => log_line(&format!("watch camera hooks: {e}")),
     }
 }
 
@@ -269,6 +244,7 @@ unsafe fn install_jet_smoke_hook() {
 }
 
 /// Unload: the jet engine vtable slot back to the game's tick (if it is still ours).
+#[cfg(feature = "standalone")]
 pub(crate) unsafe fn restore_jet_slot() {
     let base = MODULE_BASE.load(Ordering::SeqCst);
     let a = stormworks_core::addrs::get();
@@ -309,83 +285,50 @@ unsafe fn install_blur_hooks() {
         return;
     };
     let _ = crate::rotor::blur::PUSH_DITHER.set(std::mem::transmute::<usize, _>(base + r_push_dither));
-    let hook = |rva: usize, detour: *mut c_void| -> Option<*mut c_void> {
-        let at = (base + rva) as *mut c_void;
-        let o = MinHook::create_hook(at, detour).map_err(|e| log_line(&format!("rotor blur: create hook {rva:#x}: {e:?}"))).ok()?;
-        MinHook::enable_hook(at).map_err(|e| log_line(&format!("rotor blur: enable hook {rva:#x}: {e:?}"))).ok()?;
-        Some(o)
-    };
     // Core blur hooks (3 pushes + force_emitter_draw): create all 4 before enabling any, rolling back
     // if one fails so tagged colours never reach an unhooked push.
-    let core_targets: [(usize, *mut c_void); 4] = [
-        (r_push232, crate::rotor::blur::push232_detour as *mut c_void),
-        (r_sh_a, crate::rotor::blur::shadow_a_detour as *mut c_void),
-        (r_sh_b, crate::rotor::blur::shadow_b_detour as *mut c_void),
-        (r_fe_draw, crate::rotor::blur::draw_detour as *mut c_void),
+    let core_targets: [stormworks_core::hook::Target<'_>; 4] = [
+        ("rotor blur push232", Some(r_push232), crate::rotor::blur::push232_detour as *mut c_void, crate::rotor::blur::ORIGINAL_232.slot()),
+        ("rotor blur shadow_a", Some(r_sh_a), crate::rotor::blur::shadow_a_detour as *mut c_void, crate::rotor::blur::ORIGINAL_SHADOW_A.slot()),
+        ("rotor blur shadow_b", Some(r_sh_b), crate::rotor::blur::shadow_b_detour as *mut c_void, crate::rotor::blur::ORIGINAL_SHADOW_B.slot()),
+        ("rotor blur draw", Some(r_fe_draw), crate::rotor::blur::draw_detour as *mut c_void, crate::rotor::blur::ORIGINAL_DRAW.slot()),
     ];
-    let mut core_origs = [std::ptr::null_mut(); 4];
-    for (i, &(rva, detour)) in core_targets.iter().enumerate() {
-        match MinHook::create_hook((base + rva) as *mut c_void, detour) {
-            Ok(o) => core_origs[i] = o,
-            Err(e) => {
-                log_line(&format!("rotor blur: create hook {rva:#x}: {e:?}"));
-                for &(prev_rva, _) in &core_targets[..i] {
-                    let _ = MinHook::remove_hook((base + prev_rva) as *mut c_void);
-                }
-                return;
-            }
-        }
-    }
-    let _ = crate::rotor::blur::ORIGINAL_232.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Push232>(core_origs[0]));
-    let _ = crate::rotor::blur::ORIGINAL_SHADOW_A.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::PushShadow>(core_origs[1]));
-    let _ = crate::rotor::blur::ORIGINAL_SHADOW_B.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::PushShadow>(core_origs[2]));
-    let _ = crate::rotor::blur::ORIGINAL_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::ClassDraw>(core_origs[3]));
-    for (i, &(rva, _)) in core_targets.iter().enumerate() {
-        if let Err(e) = MinHook::enable_hook((base + rva) as *mut c_void) {
-            log_line(&format!("rotor blur: enable hook {rva:#x}: {e:?}"));
-            for &(prev_rva, _) in &core_targets[..i] {
-                let _ = MinHook::disable_hook((base + prev_rva) as *mut c_void);
-            }
-            for &(all_rva, _) in &core_targets {
-                let _ = MinHook::remove_hook((base + all_rva) as *mut c_void);
-            }
-            return;
-        }
+    if let Err(e) = stormworks_core::hook::install_group(base, &core_targets) {
+        log_line(&format!("rotor blur: {e}"));
+        return;
     }
     // Blurred blades drawn where the vehicle is drawn, not a tick ahead (`blur::dither_draw_detour`).
     if let (Some(r_dither), Some(r_render)) = (a.dither_draw, a.render_scene) {
-        let at = (base + r_render) as *mut c_void;
         // The shim jumps through the trampoline slot: fill it before the hook goes live.
-        match MinHook::create_hook(at, crate::rotor::blur::render_scene_shim as *mut c_void) {
-            Ok(o) => {
-                crate::rotor::blur::ORIGINAL_RENDER_SCENE.store(o as usize, Ordering::SeqCst);
-                if let Err(e) = MinHook::enable_hook(at) {
-                    log_line(&format!("rotor blur: enable render scene hook: {e:?}"));
-                } else if let Some(o) = hook(r_dither, crate::rotor::blur::dither_draw_detour as *mut c_void) {
-                    let _ = crate::rotor::blur::ORIGINAL_DITHER_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::DitherDraw>(o));
-                }
-            }
-            Err(e) => log_line(&format!("rotor blur: create render scene hook: {e:?}")),
+        if let Err(e) = stormworks_core::hook::install_raw(
+            "rotor blur render scene",
+            base + r_render,
+            &[],
+            crate::rotor::blur::render_scene_shim as *mut c_void,
+            &crate::rotor::blur::ORIGINAL_RENDER_SCENE,
+        ) {
+            log_line(&format!("rotor blur: {e}"));
+        } else if let Err(e) = install_rva("rotor blur dither draw", base, Some(r_dither), crate::rotor::blur::dither_draw_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_DITHER_DRAW) {
+            log_line(&format!("rotor blur: {e}"));
         }
     } else {
         log_line("rotor blur: dither draw not resolved; blurred blades lead the vehicle by up to a tick");
     }
     // Blade width row in the propeller's configuration panel (the width is drawn by the hooks below).
     if let Some(r_pp) = a.prop_panel {
-        if let Some(o) = hook(r_pp, crate::gui::toolbar::prop_panel_detour as *mut c_void) {
-            let _ = crate::gui::toolbar::ORIGINAL_PROP_PANEL.set(std::mem::transmute::<*mut c_void, stormworks_core::toolbar::PartPanel>(o));
+        if let Err(e) = install_rva("prop panel", base, Some(r_pp), crate::gui::toolbar::prop_panel_detour as *mut c_void, &crate::gui::toolbar::ORIGINAL_PROP_PANEL) {
+            log_line(&format!("rotor blur: {e}"));
         }
     } else {
         log_line("force emitter config panel not resolved: no Blade Width row");
     }
     // Blade width: only the blades, so the hub keeps its size.
     if let Some(r_m1) = a.draw_def_mesh1 {
-        if let Some(o) = hook(r_m1, crate::rotor::blur::mesh1_detour as *mut c_void) {
-            let _ = crate::rotor::blur::ORIGINAL_MESH1.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Mesh1Draw>(o));
-            if let Some(r_ed) = a.force_emitter_editor_draw {
-                if let Some(o) = hook(r_ed, crate::rotor::blur::editor_draw_detour as *mut c_void) {
-                    let _ = crate::rotor::blur::ORIGINAL_EDITOR_DRAW.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::EditorDraw>(o));
-                }
+        if let Err(e) = install_rva("draw_def_mesh1", base, Some(r_m1), crate::rotor::blur::mesh1_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_MESH1) {
+            log_line(&format!("rotor blur: {e}"));
+        } else if let Some(r_ed) = a.force_emitter_editor_draw {
+            if let Err(e) = install_rva("force_emitter_editor_draw", base, Some(r_ed), crate::rotor::blur::editor_draw_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_EDITOR_DRAW) {
+                log_line(&format!("rotor blur: {e}"));
             }
         }
     } else {
@@ -393,16 +336,16 @@ unsafe fn install_blur_hooks() {
     }
     // Bent blades: the game loads the plugin's bent copies of each blade mesh with the definitions.
     if let Some(r_fin) = a.finalize {
-        if let Some(o) = hook(r_fin, crate::rotor::bentblades::finalize_detour as *mut c_void) {
-            let _ = crate::rotor::bentblades::ORIGINAL_FINALIZE.set(std::mem::transmute::<*mut c_void, crate::rotor::bentblades::Finalize>(o));
+        if let Err(e) = install_rva("definition_finalize_variant", base, Some(r_fin), crate::rotor::bentblades::finalize_detour as *mut c_void, &crate::rotor::bentblades::ORIGINAL_FINALIZE) {
+            log_line(&format!("rotor blur: {e}"));
         }
     } else {
         log_line("definition_finalize_variant not resolved: blades drawn straight");
     }
     // Mast tilt: the hub and mast lean with the blades.
     if let Some(r_m0) = a.draw_def_mesh0 {
-        if let Some(o) = hook(r_m0, crate::rotor::blur::mesh0_detour as *mut c_void) {
-            let _ = crate::rotor::blur::ORIGINAL_MESH0.set(std::mem::transmute::<*mut c_void, crate::rotor::blur::Mesh1Draw>(o));
+        if let Err(e) = install_rva("draw_def_mesh0", base, Some(r_m0), crate::rotor::blur::mesh0_detour as *mut c_void, &crate::rotor::blur::ORIGINAL_MESH0) {
+            log_line(&format!("rotor blur: {e}"));
         }
     } else {
         log_line("draw_def_mesh0 not resolved: a tilted mast's hub is drawn upright");

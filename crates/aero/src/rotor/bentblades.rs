@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use crate::rotor::bladebend::{self, Mesh, Sub, Vert};
 use crate::logging::log_line;
@@ -22,7 +22,7 @@ use crate::state::MODULE_BASE;
 /// `definition_finalize_variant(def, fs, evq, ?, u8, embedded table*)`, on the thread that
 /// loads the world's definitions.
 pub(crate) type Finalize = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
-pub(crate) static ORIGINAL_FINALIZE: OnceLock<Finalize> = OnceLock::new();
+pub(crate) static ORIGINAL_FINALIZE: stormworks_core::hook::Original<Finalize> = stormworks_core::hook::Original::new();
 
 /// Mesh object: loaded flag, u16 index copy and count, vertex copy (28 B each) and count, the
 /// queue it was loaded on, its GPU holder, and per shader a ring of submeshes.

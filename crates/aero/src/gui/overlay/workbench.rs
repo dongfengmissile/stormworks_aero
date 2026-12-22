@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use hudhook::imgui::{self, MouseButton, Ui};
+use imgui::{self, MouseButton, Ui};
 
 use super::analysis::{left_pane, right_pane};
 use super::flex::{deform_preview_faces, draw_flex_overlay, flex_role_summary};

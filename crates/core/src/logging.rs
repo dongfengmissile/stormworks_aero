@@ -1,47 +1,45 @@
-//! The single log file (`UserData/logs/<plugin>.log`), truncated once per
-//! game launch. Everything else logs through `log_line`.
+//! Diagnostic logging routed through `crate::host::log` (file in `UserData/logs/` under
+//! `standalone`, `api.log` under `swml`).
 
+#[cfg(feature = "standalone")]
 use std::fs::{self, OpenOptions};
+#[cfg(feature = "standalone")]
 use std::io::Write;
+#[cfg(feature = "standalone")]
 use std::path::PathBuf;
+#[cfg(feature = "standalone")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-#[cfg(feature = "logging")]
+#[cfg(all(feature = "standalone", feature = "logging"))]
 use std::sync::OnceLock;
-#[cfg(feature = "logging")]
+#[cfg(all(feature = "standalone", feature = "logging"))]
 use std::time::Instant;
 
+#[cfg(feature = "standalone")]
 use crate::state::LOG_PATH;
 
-/// Bootstrap instant for the verbose log's per-line millisecond prefix.
-#[cfg(feature = "logging")]
+#[cfg(all(feature = "standalone", feature = "logging"))]
 static START: OnceLock<Instant> = OnceLock::new();
 
-/// Line prefix: the time since bootstrap in the verbose build, nothing in the player build.
-/// One place, so no call site can forget it (or drift on its own clock).
-#[cfg(feature = "logging")]
+#[cfg(all(feature = "standalone", feature = "logging"))]
 fn stamp() -> String {
     format!("[{} ms] ", START.get_or_init(Instant::now).elapsed().as_millis())
 }
-#[cfg(not(feature = "logging"))]
+#[cfg(all(feature = "standalone", not(feature = "logging")))]
 fn stamp() -> &'static str {
     ""
 }
 
-/// Hard cap on the verbose log. Every probe is individually budgeted, but a
-/// runaway line source must not be able to fill the disk or stall the game: a
-/// long session once passed 100 MB and crashed it. Past this the log stops,
-/// with one final marker line so a truncated log is never mistaken for a
-/// crashed plugin.
+#[cfg(feature = "standalone")]
 const LOG_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(feature = "standalone")]
 static LOG_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "standalone")]
 static LOG_CAPPED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "standalone")]
 pub fn set_log_path(path: PathBuf) {
-    // The verbose log's millisecond clock starts when the bootstrap log is set
-    // up, so its first line is 0 ms.
     #[cfg(feature = "logging")]
     START.get_or_init(Instant::now);
-    // Re-initialise the log every launch so old sessions do not mix in.
     let _ = fs::write(&path, b"");
     LOG_BYTES.store(0, Ordering::Relaxed);
     LOG_CAPPED.store(false, Ordering::Relaxed);
@@ -50,9 +48,8 @@ pub fn set_log_path(path: PathBuf) {
     }
 }
 
-pub fn log_line(message: &str) {
-    // Recover from a poisoned mutex: silently dropping every later line is far
-    // worse than continuing to log.
+#[cfg(feature = "standalone")]
+pub(crate) fn log_line_file(message: &str) {
     let slot = LOG_PATH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(path) = slot.as_ref() {
         if LOG_BYTES.load(Ordering::Relaxed) >= LOG_BUDGET_BYTES {
@@ -63,14 +60,14 @@ pub fn log_line(message: &str) {
             }
             return;
         }
-        // One open + one write + one close per line, and `File` is unbuffered,
-        // so the line has already reached the OS by the time this returns: the
-        // last line before a crash is on disk. The explicit flush documents
-        // that requirement (it is a no-op for an unbuffered `File`).
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{}{message}", stamp());
             let _ = file.flush();
             LOG_BYTES.fetch_add(message.len() + 24, Ordering::Relaxed);
         }
     }
+}
+
+pub fn log_line(message: &str) {
+    crate::host::log(message);
 }

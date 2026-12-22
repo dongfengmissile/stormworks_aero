@@ -55,9 +55,6 @@ pub(crate) mod hooks {
     use super::*;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::OnceLock;
-
-    use minhook::MinHook;
 
     use crate::logging::log_line;
     use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
@@ -81,8 +78,8 @@ pub(crate) mod hooks {
     type Reserve = unsafe extern "system" fn(usize, u32);
     type FindPort = unsafe extern "system" fn(usize, u32, u32, u32, u8, u32) -> usize;
 
-    static ORIGINAL_READ_TEXT: OnceLock<ReadText> = OnceLock::new();
-    static ORIGINAL_NETWORKS: OnceLock<Networks> = OnceLock::new();
+    static ORIGINAL_READ_TEXT: stormworks_core::hook::Original<ReadText> = stormworks_core::hook::Original::new();
+    static ORIGINAL_NETWORKS: stormworks_core::hook::Original<Networks> = stormworks_core::hook::Original::new();
     static LIVE: AtomicBool = AtomicBool::new(false);
     static PATCH_LOGS: AtomicU32 = AtomicU32::new(0);
     static GATE_LOGS: AtomicU32 = AtomicU32::new(0);
@@ -201,24 +198,13 @@ pub(crate) mod hooks {
             log_line("propeller pass-through: game functions not resolved; no Pass-through");
             return;
         };
-        let (a, b) = ((base + r_read) as *mut c_void, (base + r_net) as *mut c_void);
-        let created = MinHook::create_hook(a, read_text_detour as *mut c_void).and_then(|oa| match MinHook::create_hook(b, networks_detour as *mut c_void) {
-            Ok(ob) => Ok((oa, ob)),
-            Err(e) => {
-                let _ = MinHook::remove_hook(a);
-                Err(e)
-            }
-        });
-        let Ok((oa, ob)) = created.map_err(|e| log_line(&format!("propeller pass-through: create hooks: {e:?}"))) else { return };
-        let _ = ORIGINAL_READ_TEXT.set(std::mem::transmute::<*mut c_void, ReadText>(oa));
-        let _ = ORIGINAL_NETWORKS.set(std::mem::transmute::<*mut c_void, Networks>(ob));
         // The gate first: a definition patched while the gate is not in would link every propeller.
-        if let Err(e) = MinHook::enable_hook(b) {
-            log_line(&format!("propeller pass-through: enable network hook: {e:?}"));
-            return;
-        }
-        if let Err(e) = MinHook::enable_hook(a) {
-            log_line(&format!("propeller pass-through: enable definition hook: {e:?}"));
+        let targets: [stormworks_core::hook::Target<'_>; 2] = [
+            ("propeller pass-through network", Some(r_net), networks_detour as *mut c_void, ORIGINAL_NETWORKS.slot()),
+            ("propeller pass-through definition", Some(r_read), read_text_detour as *mut c_void, ORIGINAL_READ_TEXT.slot()),
+        ];
+        if let Err(e) = stormworks_core::hook::install_group(base, &targets) {
+            log_line(&format!("propeller pass-through: {e}"));
             return;
         }
         LIVE.store(true, Ordering::Relaxed);

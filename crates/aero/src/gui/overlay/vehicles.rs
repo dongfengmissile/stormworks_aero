@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use hudhook::imgui::{self, Condition, TableColumnFlags, TableColumnSetup, TableFlags, Ui};
+use imgui::{self, Condition, TableColumnFlags, TableColumnSetup, TableFlags, Ui};
 
 use super::Overlay;
 use crate::gui::widgets::*;

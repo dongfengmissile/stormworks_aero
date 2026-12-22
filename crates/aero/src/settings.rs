@@ -33,10 +33,7 @@ pub fn decode_f32(text: &str, name: &str) -> Option<f32> {
 mod file {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use std::ffi::{c_char, CString};
-    use std::sync::OnceLock;
-
-    use stormworks_core::swml::{self, Bind, Setting, Value, MANAGED};
+    use stormworks_core::bind::Bind;
 
     use crate::logging::log_line;
 
@@ -47,113 +44,158 @@ mod file {
     pub(crate) static WING_PICK_KEY: Bind = Bind::new("Ctrl");
     pub(crate) static WING_SELECT_KEY: Bind = Bind::new("Shift");
 
-    /// What the mod manager shows: the "All vehicles" settings and every key.
-    fn list() -> [Setting; 21] {
-        let labels = [
-            ("Plugin flight model", "Use custom aerodynamics instead of stock air physics. Water physics are unchanged."),
-            ("Propeller and rotor model", "Simulate propellers and rotors with blade-element theory and propwash."),
-            ("Vortex ring state", "Rotors lose lift when descending into their own downwash."),
-            ("Ground effect", "Reduce induced drag near the ground or water."),
-            ("Rotor blur", "Render motion blur on fast-spinning blades."),
-            ("Jet exhaust smoke", "Enable exhaust smoke on jet engines."),
-            ("Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect)."),
-            ("Aerodynamic effects", "Enable wingtip vortices, wing condensation, and Mach clouds in humid air."),
-            ("Condensation in any weather", "Show condensation effects regardless of humidity."),
-            ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
-            ("G-force effects", "Seated players grey out, black out and pass out under high g, with red-out under negative g, and take damage at extreme g."),
-            ("Wing flexibility & flutter", "Bend and twist wings under lift, G-loads, touchdown bounce, and flutter."),
-            ("Wing flex affects flight", "Wing bending, twisting, and flutter affect lift, roll control, and handling."),
-            ("Mach clouds", "Show transonic vapor cones around aircraft near the speed of sound."),
-            ("Rotor wash dust", "Show dust, snow and spray kicked up by rotor downwash near the ground."),
-        ];
-        let f = flags();
-        let flag = |i: usize| Setting { id: f[i].0, label: labels[i].0, tip: labels[i].1, value: Value::Flag(f[i].1) };
-        [
-            flag(0),
-            flag(9),
-            flag(1),
-            flag(2),
-            flag(3),
-            flag(6),
-            flag(10),
-            flag(11),
-            flag(12),
-            flag(4),
-            flag(5),
-            flag(7),
-            flag(8),
-            flag(13),
-            flag(14),
-            Setting {
-                id: "analysis_window",
-                label: "Analysis window",
-                tip: "Open the workbench analysis window (sweeps, stability, voxel view).",
-                value: Value::Key(&ANALYSIS_KEY),
-            },
-            Setting {
-                id: "vehicle_list",
-                label: "Vehicle list (in flight)",
-                tip: "Show simulated vehicles sorted by distance, with camera tracking.",
-                value: Value::Key(&VEHICLES_KEY),
-            },
-            Setting {
-                id: "flight_data",
-                label: "Flight data (in flight)",
-                tip: "Show live airspeed, AoA, forces, CG/CoL markers, and stall indicators.",
-                value: Value::Key(&FLIGHT_DATA_KEY),
-            },
-            Setting { id: "undo_designation", label: "Undo (analysis window)", tip: "Undo the last designation change.", value: Value::Key(&UNDO_KEY) },
-            Setting {
-                id: "wing_pick",
-                label: "New wing (Mark Blocks / Fill Body)",
-                tip: "Hold while clicking or dragging over blocks to start a new wing with them.",
-                value: Value::Hold(&WING_PICK_KEY),
-            },
-            Setting {
-                id: "wing_select",
-                label: "Select wing (Mark Blocks / Fill Body)",
-                tip: "Hold and click a wing to mark into it. A plain click or drag marks over any wing.",
-                value: Value::Hold(&WING_SELECT_KEY),
-            },
-        ]
-    }
+    /// SWPML manager exports (omitted from `swml` builds).
+    #[cfg(feature = "standalone")]
+    mod swpml_abi {
+        use std::ffi::{c_char, CString};
+        use std::sync::atomic::Ordering;
+        use std::sync::OnceLock;
 
-    #[no_mangle]
-    pub extern "C" fn swml_describe() -> *const c_char {
-        static TEXT: OnceLock<CString> = OnceLock::new();
-        TEXT.get_or_init(|| {
-            // Defaults: aero.xml as it was before the manager had the settings.
-            let file = stormworks_core::plugin::appdata().join("aero.xml");
-            if let Ok(text) = std::fs::read_to_string(file) {
-                for (name, flag) in flags() {
-                    if let Some(v) = super::decode(&text, name) {
-                        flag.store(v, Ordering::Relaxed);
+        use stormworks_core::host::standalone::swpml::{self, Setting, Value, MANAGED};
+
+        use super::{flags, floats, ANALYSIS_KEY, FLIGHT_DATA_KEY, UNDO_KEY, VEHICLES_KEY, WING_PICK_KEY, WING_SELECT_KEY};
+
+        /// What the mod manager shows: the "All vehicles" settings and every key.
+        fn list() -> [Setting; 21] {
+            let labels = [
+                ("Plugin flight model", "Use custom aerodynamics instead of stock air physics. Water physics are unchanged."),
+                ("Propeller and rotor model", "Simulate propellers and rotors with blade-element theory and propwash."),
+                ("Vortex ring state", "Rotors lose lift when descending into their own downwash."),
+                ("Ground effect", "Reduce induced drag near the ground or water."),
+                ("Rotor blur", "Render motion blur on fast-spinning blades."),
+                ("Jet exhaust smoke", "Enable exhaust smoke on jet engines."),
+                ("Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect)."),
+                ("Aerodynamic effects", "Enable wingtip vortices, wing condensation, and Mach clouds in humid air."),
+                ("Condensation in any weather", "Show condensation effects regardless of humidity."),
+                ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
+                ("G-force effects", "Seated players grey out, black out and pass out under high g, with red-out under negative g, and take damage at extreme g."),
+                ("Wing flexibility & flutter", "Bend and twist wings under lift, G-loads, touchdown bounce, and flutter."),
+                ("Wing flex affects flight", "Wing bending, twisting, and flutter affect lift, roll control, and handling."),
+                ("Mach clouds", "Show transonic vapor cones around aircraft near the speed of sound."),
+                ("Rotor wash dust", "Show dust, snow and spray kicked up by rotor downwash near the ground."),
+            ];
+            const FLIGHT: Option<&str> = Some("Flight");
+            const DISPLAY: Option<&str> = Some("Display");
+            let f = flags();
+            let flag = |i: usize, section: Option<&'static str>, depth: u8, parents: &'static [&'static str]| Setting {
+                id: f[i].0,
+                label: labels[i].0,
+                tip: labels[i].1,
+                value: Value::Flag(f[i].1),
+                section,
+                depth,
+                parents,
+            };
+            [
+                flag(0, FLIGHT, 0, &[]),
+                flag(9, FLIGHT, 1, &["flight_model"]),
+                flag(1, FLIGHT, 1, &["flight_model"]),
+                flag(2, FLIGHT, 2, &["propeller_model"]),
+                flag(3, FLIGHT, 1, &["flight_model"]),
+                flag(6, FLIGHT, 1, &["flight_model"]),
+                flag(11, FLIGHT, 1, &[]),
+                flag(12, FLIGHT, 2, &["wing_flex", "flight_model"]),
+                flag(10, FLIGHT, 1, &["flight_model"]),
+                flag(4, DISPLAY, 0, &[]),
+                flag(5, DISPLAY, 0, &[]),
+                flag(7, DISPLAY, 0, &[]),
+                flag(8, DISPLAY, 1, &["aero_effects"]),
+                flag(13, DISPLAY, 1, &["aero_effects"]),
+                flag(14, DISPLAY, 1, &["aero_effects"]),
+                Setting {
+                    id: "analysis_window",
+                    label: "Analysis window",
+                    tip: "Open the workbench analysis window (sweeps, stability, voxel view).",
+                    value: Value::Key(&ANALYSIS_KEY),
+                    section: None,
+                    depth: 0,
+                    parents: &[],
+                },
+                Setting {
+                    id: "vehicle_list",
+                    label: "Vehicle list (in flight)",
+                    tip: "Show simulated vehicles sorted by distance, with camera tracking.",
+                    value: Value::Key(&VEHICLES_KEY),
+                    section: None,
+                    depth: 0,
+                    parents: &[],
+                },
+                Setting {
+                    id: "flight_data",
+                    label: "Flight data (in flight)",
+                    tip: "Show live airspeed, AoA, forces, CG/CoL markers, and stall indicators.",
+                    value: Value::Key(&FLIGHT_DATA_KEY),
+                    section: None,
+                    depth: 0,
+                    parents: &[],
+                },
+                Setting {
+                    id: "undo_designation",
+                    label: "Undo (analysis window)",
+                    tip: "Undo the last designation change.",
+                    value: Value::Key(&UNDO_KEY),
+                    section: None,
+                    depth: 0,
+                    parents: &[],
+                },
+                Setting {
+                    id: "wing_pick",
+                    label: "New wing (Mark Blocks / Fill Body)",
+                    tip: "Hold while clicking or dragging over blocks to start a new wing with them.",
+                    value: Value::Hold(&WING_PICK_KEY),
+                    section: None,
+                    depth: 0,
+                    parents: &[],
+                },
+                Setting {
+                    id: "wing_select",
+                    label: "Select wing (Mark Blocks / Fill Body)",
+                    tip: "Hold and click a wing to mark into it. A plain click or drag marks over any wing.",
+                    value: Value::Hold(&WING_SELECT_KEY),
+                    section: None,
+                    depth: 0,
+                    parents: &[],
+                },
+            ]
+        }
+
+        #[no_mangle]
+        pub extern "C" fn swpml_describe() -> *const c_char {
+            static TEXT: OnceLock<CString> = OnceLock::new();
+            TEXT.get_or_init(|| {
+                // Defaults: aero.xml as it was before the manager had the settings.
+                let file = stormworks_core::plugin::appdata().join("aero.xml");
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    for (name, flag) in flags() {
+                        if let Some(v) = crate::settings::decode(&text, name) {
+                            flag.store(v, Ordering::Relaxed);
+                        }
+                    }
+                    for (name, slot, lo, hi) in floats() {
+                        if let Some(v) = crate::settings::decode_f32(&text, name) {
+                            slot.store(v.clamp(lo, hi).to_bits(), Ordering::Relaxed);
+                        }
                     }
                 }
-                for (name, slot, lo, hi) in floats() {
-                    if let Some(v) = super::decode_f32(&text, name) {
-                        slot.store(v.clamp(lo, hi).to_bits(), Ordering::Relaxed);
-                    }
-                }
-            }
-            MANAGED.store(true, Ordering::Relaxed);
-            CString::new(swml::describe(&list())).unwrap_or_default()
-        })
-        .as_ptr()
-    }
+                MANAGED.store(true, Ordering::Relaxed);
+                CString::new(swpml::describe(&list())).unwrap_or_default()
+            })
+            .as_ptr()
+        }
 
-    /// # Safety
-    /// NUL-terminated strings, from the mod loader.
-    #[no_mangle]
-    pub unsafe extern "C" fn swml_set(id: *const c_char, value: *const c_char) {
-        swml::set(&list(), id, value)
-    }
+        /// # Safety
+        /// NUL-terminated strings, from the mod loader.
+        #[no_mangle]
+        pub unsafe extern "C" fn swpml_set(id: *const c_char, value: *const c_char) {
+            swpml::set(&list(), id, value)
+        }
 
-    /// # Safety
-    /// A NUL-terminated string, from the mod loader.
-    #[no_mangle]
-    pub unsafe extern "C" fn swml_get(id: *const c_char) -> *const c_char {
-        swml::get(&list(), id)
+        /// # Safety
+        /// A NUL-terminated string, from the mod loader.
+        #[no_mangle]
+        pub unsafe extern "C" fn swpml_get(id: *const c_char) -> *const c_char {
+            swpml::get(&list(), id)
+        }
     }
 
     fn flags() -> [(&'static str, &'static AtomicBool); 15] {
@@ -177,23 +219,12 @@ mod file {
     }
 
     fn floats() -> [(&'static str, &'static std::sync::atomic::AtomicU32, f32, f32); 1] {
-        [
-            ("g_force_intensity", &crate::game::flight::G_FORCE_INTENSITY, 0.25, 3.0),
-        ]
+        [("g_force_intensity", &crate::game::flight::G_FORCE_INTENSITY, 0.25, 3.0)]
     }
 
-    fn path() -> Option<std::path::PathBuf> {
-        let dir = &crate::game::flight::PATHS.get()?.1;
-        dir.is_dir().then(|| dir.join("aero.xml"))
-    }
-
-    /// At start-up. No file (first run) or an unreadable one: the defaults stay. Under the mod
-    /// manager it has the settings (and read this file once, for its defaults).
+    /// At start-up. No file (first run) or an unreadable one: the defaults stay.
     pub(crate) fn load() {
-        if MANAGED.load(Ordering::Relaxed) {
-            return;
-        }
-        let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
+        let Some(text) = stormworks_core::host::read_settings("aero.xml") else { return };
         for (name, flag) in flags() {
             if let Some(v) = super::decode(&text, name) {
                 flag.store(v, Ordering::Relaxed);
@@ -207,18 +238,12 @@ mod file {
         log_line(&format!("settings read from aero.xml: {}", text.lines().last().unwrap_or_default()));
     }
 
-    /// After a change. Written whole to a temporary file and renamed over the old one, so a
-    /// crash mid-write leaves the previous settings.
+    /// After a change. Persisted atomically through the active host backend.
     pub(crate) fn save() {
-        if MANAGED.load(Ordering::Relaxed) {
-            return; // the manager reads the flags back through swml_get
-        }
-        let Some(p) = path() else { return };
         let fl: Vec<(&str, f32)> = floats().iter().map(|(n, s, lo, hi)| (*n, f32::from_bits(s.load(Ordering::Relaxed)).clamp(*lo, *hi))).collect();
         let text = super::encode_all(&flags().map(|(n, f)| (n, f.load(Ordering::Relaxed))), &fl);
-        let tmp = p.with_extension("xml.tmp");
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &p)) {
-            log_line(&format!("settings not saved to {}: {e}", p.display()));
+        if let Err(e) = stormworks_core::host::write_settings("aero.xml", &text) {
+            log_line(&e);
         }
     }
 }

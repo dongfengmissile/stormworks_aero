@@ -27,3 +27,9 @@ rustflags = [
     "-C", "link-arg=-lkernel32",
     "-C", "link-arg=-luser32",
 ]
+
+# Match SWML's MSVC static C/C++ runtime (/MT) when built on Windows or with xwin.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+]

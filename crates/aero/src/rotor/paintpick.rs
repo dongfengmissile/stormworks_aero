@@ -29,11 +29,11 @@ type Voxels = unsafe extern "system" fn(usize, usize, usize, usize, usize) -> us
 type RingGrow = unsafe extern "system" fn(usize, u32);
 type Place = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
 type SetColours = unsafe extern "system" fn(usize, u32) -> usize;
-static ORIGINAL_RAYCAST: OnceLock<Raycast> = OnceLock::new();
-static ORIGINAL_VOXELS: OnceLock<Voxels> = OnceLock::new();
+static ORIGINAL_RAYCAST: stormworks_core::hook::Original<Raycast> = stormworks_core::hook::Original::new();
+static ORIGINAL_VOXELS: stormworks_core::hook::Original<Voxels> = stormworks_core::hook::Original::new();
 static RING_GROW: OnceLock<RingGrow> = OnceLock::new();
-static ORIGINAL_PLACE: OnceLock<Place> = OnceLock::new();
-static ORIGINAL_SET_COLOURS: OnceLock<SetColours> = OnceLock::new();
+static ORIGINAL_PLACE: stormworks_core::hook::Original<Place> = stormworks_core::hook::Original::new();
+static ORIGINAL_SET_COLOURS: stormworks_core::hook::Original<SetColours> = stormworks_core::hook::Original::new();
 static RET_MESH0: AtomicUsize = AtomicUsize::new(usize::MAX);
 static RET_PAINT: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Caller and r14 of the current raycast, stored by the naked shims (the editor's click runs on
@@ -173,23 +173,17 @@ unsafe extern "system" fn set_colours_detour(comp: usize, colour: u32) -> usize 
     r
 }
 
-unsafe fn hook(base: usize, rva: Option<usize>, detour: *mut c_void, what: &str) -> Option<*mut c_void> {
-    use minhook::MinHook;
-    let Some(rva) = rva else {
-        log_line(&format!("paint pick: {what} not resolved"));
-        return None;
-    };
-    let at = (base + rva) as *mut c_void;
-    match MinHook::create_hook(at, detour).and_then(|o| MinHook::enable_hook(at).map(|()| o)) {
-        Ok(o) => Some(o),
+unsafe fn hook<T: Copy>(base: usize, rva: Option<usize>, detour: *mut c_void, what: &str, slot: &'static stormworks_core::hook::Original<T>) -> bool {
+    match stormworks_core::hook::install_rva(what, base, rva, detour, slot) {
+        Ok(_) => true,
         Err(e) => {
-            log_line(&format!("paint pick: {what}: {e:?}"));
-            None
+            log_line(&format!("paint pick: {e}"));
+            false
         }
     }
 }
 
-/// Install the three hooks (under `hook::Exclusive`, at startup).
+/// Install the hooks (under `hook::Exclusive`, at startup).
 pub(crate) unsafe fn install(base: usize) {
     let a = stormworks_core::addrs::get();
     if let Some(r) = a.ret_mesh0 {
@@ -198,12 +192,10 @@ pub(crate) unsafe fn install(base: usize) {
     if let Some(r) = a.ret_paint {
         RET_PAINT.store(base + r, Ordering::Relaxed);
     }
-    if let Some(o) = hook(base, a.place, place_detour as *mut c_void, "placement") {
-        let _ = ORIGINAL_PLACE.set(std::mem::transmute::<*mut c_void, Place>(o));
-        if let Some(o) = hook(base, a.set_colours, set_colours_detour as *mut c_void, "set colours") {
-            let _ = ORIGINAL_SET_COLOURS.set(std::mem::transmute::<*mut c_void, SetColours>(o));
-            log_line("paint pick: new propellers get a black spinner accent and zero blade pitch");
-        }
+    if hook(base, a.place, place_detour as *mut c_void, "placement", &ORIGINAL_PLACE)
+        && hook(base, a.set_colours, set_colours_detour as *mut c_void, "set colours", &ORIGINAL_SET_COLOURS)
+    {
+        log_line("paint pick: new propellers get a black spinner accent and zero blade pitch");
     }
     let Some(r_grow) = a.ring_grow else {
         log_line("paint pick: hit ring grow not resolved; spinners not paintable");
@@ -214,14 +206,12 @@ pub(crate) unsafe fn install(base: usize) {
         log_line("paint pick: mesh raycast return site not resolved; spinners not paintable");
         return;
     }
-    let Some(o) = hook(base, a.raycast, raycast_shim as *mut c_void, "mesh raycast") else { return };
-    let _ = ORIGINAL_RAYCAST.set(std::mem::transmute::<*mut c_void, Raycast>(o));
-    if a.ret_paint.is_some() {
-        if let Some(o) = hook(base, a.voxels, voxels_shim as *mut c_void, "voxel raycast") {
-            let _ = ORIGINAL_VOXELS.set(std::mem::transmute::<*mut c_void, Voxels>(o));
-            log_line("paint pick: spinners paintable (body colour 1, accent colour 2)");
-            return;
-        }
+    if !hook(base, a.raycast, raycast_shim as *mut c_void, "mesh raycast", &ORIGINAL_RAYCAST) {
+        return;
+    }
+    if a.ret_paint.is_some() && hook(base, a.voxels, voxels_shim as *mut c_void, "voxel raycast", &ORIGINAL_VOXELS) {
+        log_line("paint pick: spinners paintable (body colour 1, accent colour 2)");
+        return;
     }
     log_line("paint pick: spinners paintable only where the click crosses the part's block");
 }

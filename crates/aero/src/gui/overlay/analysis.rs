@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use hudhook::imgui::{self, TableColumnFlags, TableColumnSetup, TableFlags, TableRowFlags, Ui};
+use imgui::{self, TableColumnFlags, TableColumnSetup, TableFlags, TableRowFlags, Ui};
 
 use super::{Overlay, Sweep};
 use crate::game::editor;

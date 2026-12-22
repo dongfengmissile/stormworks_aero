@@ -39,7 +39,7 @@ Use the proxy loader below if you prefer to launch straight into Stormworks from
 2. Download `StormworksAero.dll` and/or `StormworksMechanisms.dll` from Releases (or build them below) and copy them into `<Stormworks>/Mods/`.
 
 
-With either loader, plugin logs are written to `<Stormworks>/UserData/logs/aero.log` and `<Stormworks>/UserData/logs/mechanisms.log`.
+Plugin logs go to `%LOCALAPPDATA%\swml\logs\mods\` under SWML, or `<Stormworks>/UserData/logs/` (`aero.log` / `mechanisms.log`) with the proxy loader.
 
 ## Build
 
@@ -56,10 +56,10 @@ Or with verbose diagnostic logging enabled:
 cargo build --target x86_64-pc-windows-gnu --features logging --workspace --lib
 ```
 
-For SWML (requires Python 3):
+For SWML (requires Python 3; on Windows `x86_64-pc-windows-msvc` also works with static CRT configured in `.cargo/config.toml`):
 
 ```sh
-cargo build --target x86_64-pc-windows-gnu --profile swml --features swml-native --workspace --lib
+cargo build --target x86_64-pc-windows-gnu --profile swml --no-default-features --features swml --workspace --lib
 python3 swml/package.py target/x86_64-pc-windows-gnu/swml target/swml-packages
 ```
 

@@ -26,14 +26,14 @@ jobs:
           - profile: dev
             directory: debug
             suffix: _debug
-            features: logging
+            flags: --features logging
           - profile: release
             directory: release
             suffix: ""
-            features: ""
+            flags: ""
           - profile: swml
             directory: swml
-            features: swml-native
+            flags: --no-default-features --features swml
     env:
       # The overlay compiles Dear ImGui (C++) and links libstdc++ / winpthreads statically
       # (.cargo/config.toml): use the posix-thread mingw toolchain with lld (--icf=safe).
@@ -86,10 +86,10 @@ jobs:
       - name: Build the DLLs
         env:
           PROFILE: ${{ matrix.profile }}
-          FEATURES: ${{ matrix.features }}
+          FLAGS: ${{ matrix.flags }}
         run: |
           cargo +stable build --locked --target x86_64-pc-windows-gnu \
-            --profile "$PROFILE" --features "$FEATURES" --workspace --lib
+            --profile "$PROFILE" $FLAGS --workspace --lib
 
       # Release assets need unique names: the debug DLLs get a _debug suffix.
       # MinGW embeds DWARF debug info inside the DLL; split it out into a separate symbol artifact

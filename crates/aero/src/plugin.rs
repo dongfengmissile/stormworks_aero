@@ -1,11 +1,17 @@
 //! DLL entry, bootstrap (log, fault handler, kill switches), editor hook and overlay start.
 
+#[cfg(all(feature = "standalone", feature = "swml"))]
+compile_error!("enable either `standalone` or `swml`, not both");
+#[cfg(not(any(feature = "standalone", feature = "swml")))]
+compile_error!("enable either `standalone` or `swml`");
+
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-#[cfg(any(not(feature = "swml-native"), feature = "logging"))]
+#[cfg(feature = "logging")]
 use std::thread;
 
+use stormworks_core::host;
 use stormworks_core::plugin::{appdata, disabled, exe_dir};
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
@@ -29,9 +35,12 @@ pub(crate) fn paint_disabled() -> bool {
 
 fn bootstrap() -> bool {
     let booted = stormworks_core::unload::Booted;
-    let Some(plugin_dir) = stormworks_core::plugin::start("aero", GAME_BUILD_LABEL, PLUGIN_BUILD_LABEL) else {
+    let Some(plugin_dir) = host::start("aero", GAME_BUILD_LABEL, PLUGIN_BUILD_LABEL) else {
         return false;
     };
+
+    let mut editor_ok = true;
+    let mut flight_ok = true;
 
     // The other plugins wait until our hooks are in (crate::hook).
     let installing = crate::hook::Exclusive::take();
@@ -41,7 +50,10 @@ fn bootstrap() -> bool {
         TOOLBAR_OFF.store(disabled(&plugin_dir, "aero_disable_toolbar", "AERO_NO_TOOLBAR"), Ordering::SeqCst);
         match unsafe { crate::game::hooks::install_hooks() } {
             Ok(()) => log_line("hooks installed"),
-            Err(e) => log_line(&e),
+            Err(e) => {
+                editor_ok = false;
+                log_line(&e);
+            }
         }
         unsafe {
             crate::game::lua::install();
@@ -60,7 +72,10 @@ fn bootstrap() -> bool {
     } else {
         match unsafe { crate::game::hooks::install_flight_hooks() } {
             Ok(()) => crate::game::flight::HOOKED.store(true, Ordering::SeqCst),
-            Err(e) => log_line(&e),
+            Err(e) => {
+                flight_ok = false;
+                log_line(&e);
+            }
         }
         PAINT_OFF.store(disabled(&plugin_dir, "aero_disable_paint", "AERO_NO_PAINT"), Ordering::SeqCst);
         if let Err(e) = unsafe { crate::game::hooks::install_camera_hook() } {
@@ -79,6 +94,12 @@ fn bootstrap() -> bool {
     }
     drop(installing);
     drop(booted);
+    match (editor_ok, flight_ok) {
+        (true, true) => host::set_status("OK"),
+        (false, false) => host::set_status("failed: editor and flight hooks unavailable"),
+        (false, true) => host::set_status("partial: editor hooks unavailable"),
+        (true, false) => host::set_status("partial: flight hooks unavailable"),
+    }
     #[cfg(feature = "logging")]
     let _ = thread::Builder::new().name("stormworks-aero-watch".into()).spawn(watch);
     true
@@ -115,6 +136,7 @@ fn watch() {
     }
 }
 
+#[cfg(feature = "standalone")]
 fn start_overlay(game: PathBuf, appdata: PathBuf) {
     use hudhook::hooks::opengl3::ImguiOpenGl3Hooks;
     use hudhook::{windows, Hudhook};
@@ -139,54 +161,83 @@ fn start_overlay(game: PathBuf, appdata: PathBuf) {
     // No overlay frame will come: ready for the mod loader without one.
     stormworks_core::unload::OVERLAY_UP.store(true, Ordering::SeqCst);
 }
-/// Mod loader: hooks in (and the overlay's first frame drawn), so the next plugin may load.
-#[no_mangle]
-pub extern "C" fn swml_ready() -> bool {
-    stormworks_core::unload::ready()
+
+#[cfg(feature = "swml")]
+fn start_overlay(game: PathBuf, appdata: PathBuf) {
+    let overlay = crate::gui::overlay::Overlay::new(game, appdata);
+    match stormworks_core::host::swml::install_overlay(overlay) {
+        Ok(()) => log_line("overlay registered on SWML present"),
+        Err(e) => {
+            log_line(&format!("overlay failed: {e}"));
+            stormworks_core::unload::OVERLAY_UP.store(true, Ordering::SeqCst);
+        }
+    }
+}
+/// Regular / SWPML injectable entry points (omitted from `swml` builds).
+#[cfg(feature = "standalone")]
+mod standalone {
+    use super::bootstrap;
+
+    /// Mod loader: hooks in (and the overlay's first frame drawn), so the next plugin may load.
+    #[no_mangle]
+    pub extern "C" fn swpml_ready() -> bool {
+        stormworks_core::unload::ready()
+    }
+
+    /// Mod loader: out of the game, so the DLL can be freed (and a new build loaded).
+    #[no_mangle]
+    pub extern "C" fn swpml_unload() -> bool {
+        stormworks_core::unload::unload(
+            || unsafe {
+                crate::game::hooks::restore_jet_slot();
+                crate::game::midhook::restore_all();
+            },
+            || {
+                crate::rotor::audio::reset();
+                crate::game::flight::restore_air_constants();
+            },
+        )
+    }
+
+    pub(super) fn on_attach() {
+        let _ = std::thread::Builder::new().name("stormworks-aero-bootstrap".into()).spawn(|| {
+            bootstrap();
+        });
+    }
 }
 
-/// Mod loader: out of the game, so the DLL can be freed (and a new build loaded).
-#[no_mangle]
-pub extern "C" fn swml_unload() -> bool {
-    stormworks_core::unload::unload(
-        || unsafe {
-            crate::game::hooks::restore_jet_slot();
-            crate::game::midhook::restore_all();
-        },
-        || {
-            crate::rotor::audio::reset();
-            crate::game::flight::restore_air_constants();
-        },
-    )
-}
+/// Native SWML entry point (omitted from `standalone` builds).
+#[cfg(feature = "swml")]
+mod swml {
+    use std::ffi::c_void;
 
-/// # Safety
-/// Called once by SWML with its API table and this mod's handle.
-#[cfg(feature = "swml-native")]
-#[no_mangle]
-pub unsafe extern "C" fn swml_mod_init(
-    api: *const stormworks_core::swml::native::Api,
-    module: *mut c_void,
-) -> std::ffi::c_int {
-    stormworks_core::swml::native::init(api, module, bootstrap)
+    use super::bootstrap;
+
+    /// # Safety
+    /// Called once by SWML with its API table and this mod's handle.
+    #[no_mangle]
+    pub unsafe extern "C" fn swml_mod_init(api: *const stormworks_core::host::swml::Api, module: *mut c_void) -> std::ffi::c_int {
+        stormworks_core::host::swml::init(api, module, bootstrap)
+    }
 }
 
 #[no_mangle]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     const DLL_PROCESS_DETACH: u32 = 0;
+    #[cfg(feature = "standalone")]
     if reason == DLL_PROCESS_DETACH {
         crate::fault::note_detach(!reserved.is_null());
     }
+    #[cfg(not(feature = "standalone"))]
+    let _ = (DLL_PROCESS_DETACH, reserved);
     if reason == DLL_PROCESS_ATTACH {
         unsafe {
             let _ = DisableThreadLibraryCalls(module);
         }
         SELF_MODULE.store(module as usize, Ordering::SeqCst);
-        #[cfg(not(feature = "swml-native"))]
-        let _ = thread::Builder::new().name("stormworks-aero-bootstrap".into()).spawn(|| {
-            bootstrap();
-        });
+        #[cfg(feature = "standalone")]
+        standalone::on_attach();
     }
     1
 }

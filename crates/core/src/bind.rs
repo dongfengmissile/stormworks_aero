@@ -1,14 +1,12 @@
-//! Settings and key bindings the proxy mod loader's manager shows, sets and saves
-//! (`<game>/UserData/<plugin>.ini`). Each plugin exports `swml_describe`, `swml_set` and `swml_get`
-//! over its own list of [`Setting`]s; this is what they share. Key names are imgui's
-//! (`F7`, `Z`, `Space`), with `Ctrl+` / `Shift+` / `Alt+` in front for a key pressed with them.
+//! Key bindings stored as atomics and polled against ImGui, shared by both loader backends.
+//! Key names are ImGui's (`F7`, `Z`, `Space`), with `Ctrl+` / `Shift+` / `Alt+` in front for a
+//! key pressed with modifiers.
 
-use std::ffi::{c_char, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use imgui::{Key, Ui};
 
-/// A key binding, changed by the manager while the game runs.
+/// A key binding, changed at runtime without locking.
 pub struct Bind {
     default: &'static str,
     /// `UNSET` until set or first read; 0 = no key; else key index + 1 and the modifier bits.
@@ -40,6 +38,10 @@ pub fn parse(s: &str) -> Option<u32> {
 impl Bind {
     pub const fn new(default: &'static str) -> Bind {
         Bind { default, cur: AtomicU32::new(UNSET) }
+    }
+
+    pub const fn default_name(&self) -> &'static str {
+        self.default
     }
 
     fn code(&self) -> u32 {
@@ -91,78 +93,6 @@ impl Bind {
     }
 }
 
-pub enum Value {
-    Flag(&'static AtomicBool),
-    /// Pressed: `F7`, `Ctrl+Z`.
-    Key(&'static Bind),
-    /// Held: `Ctrl`, `Shift`, a key.
-    Hold(&'static Bind),
-}
-
-pub struct Setting {
-    pub id: &'static str,
-    pub label: &'static str,
-    /// The manager's tooltip; one line.
-    pub tip: &'static str,
-    pub value: Value,
-}
-
-/// Set by the first `swml_describe`: the manager keeps the settings, the plugin's own file is not
-/// read or written.
-pub static MANAGED: AtomicBool = AtomicBool::new(false);
-
-pub mod native;
-
-/// `<bool|key|hold> <id> <default> <label> | <tooltip>` per setting; a flag's default is its
-/// current value.
-pub fn describe(list: &[Setting]) -> String {
-    let line = |s: &Setting| {
-        let (kind, default) = match &s.value {
-            Value::Flag(f) => ("bool", if f.load(Ordering::Relaxed) { "true" } else { "false" }),
-            Value::Key(b) => ("key", b.default),
-            Value::Hold(b) => ("hold", b.default),
-        };
-        let tip = if s.tip.is_empty() { String::new() } else { format!(" | {}", s.tip.replace('\n', " ")) };
-        format!("{kind} {} {default} {}{tip}\n", s.id, s.label)
-    };
-    list.iter().map(line).collect()
-}
-
-/// # Safety
-/// `id` and `value` are NUL-terminated (or null: ignored).
-pub unsafe fn set(list: &[Setting], id: *const c_char, value: *const c_char) {
-    if id.is_null() || value.is_null() {
-        return;
-    }
-    let (id, value) = (CStr::from_ptr(id).to_string_lossy(), CStr::from_ptr(value).to_string_lossy());
-    match list.iter().find(|s| s.id == id).map(|s| &s.value) {
-        Some(Value::Flag(f)) => {
-            if let Ok(v) = value.parse() {
-                f.store(v, Ordering::Relaxed);
-            }
-        }
-        Some(Value::Key(b) | Value::Hold(b)) => {
-            b.set(&value);
-        }
-        None => {}
-    }
-}
-
-/// A flag's current value (its plugin's own UI changes it too); null for the rest.
-/// # Safety
-/// `id` is NUL-terminated (or null).
-pub unsafe fn get(list: &[Setting], id: *const c_char) -> *const c_char {
-    if id.is_null() {
-        return std::ptr::null();
-    }
-    let id = CStr::from_ptr(id).to_string_lossy();
-    match list.iter().find(|s| s.id == id).map(|s| &s.value) {
-        Some(Value::Flag(f)) if f.load(Ordering::Relaxed) => c"true".as_ptr(),
-        Some(Value::Flag(_)) => c"false".as_ptr(),
-        _ => std::ptr::null(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,20 +113,5 @@ mod tests {
         assert_eq!(b.bracket_label(), "[shift+delete]");
         assert!(b.set("Ctrl") && b.bracket_label() == "[ctrl]");
         assert!(b.set("None") && b.bracket_label().is_empty());
-    }
-
-    #[test]
-    fn describe_set_get() {
-        static F: AtomicBool = AtomicBool::new(true);
-        static K: Bind = Bind::new("F9");
-        let list = [Setting { id: "fly", label: "Flight model", tip: "", value: Value::Flag(&F) }, Setting { id: "data", label: "Flight data", tip: "Shows it.", value: Value::Key(&K) }];
-        assert_eq!(describe(&list), "bool fly true Flight model\nkey data F9 Flight data | Shows it.\n");
-        unsafe {
-            set(&list, c"fly".as_ptr(), c"false".as_ptr());
-            set(&list, c"data".as_ptr(), c"Ctrl+F9".as_ptr());
-            assert_eq!(CStr::from_ptr(get(&list, c"fly".as_ptr())), c"false");
-            assert!(get(&list, c"data".as_ptr()).is_null());
-        }
-        assert_eq!(K.code() & !0xffff, CTRL);
     }
 }

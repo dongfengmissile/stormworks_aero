@@ -5,7 +5,7 @@
 //! nearest propeller disc, so it is not hidden behind the vehicle's own glass).
 
 use std::ffi::{c_void, CStr, CString};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::fx::Head;
@@ -21,7 +21,7 @@ static DRAWN: AtomicUsize = AtomicUsize::new(0);
 static EXACT: AtomicUsize = AtomicUsize::new(0);
 static AHEAD: AtomicUsize = AtomicUsize::new(0);
 static AHEAD_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 // At both calls r12 = render target set, r15 = view state, r13 = renderer (non-volatile, still the
 // caller's on entry). Draw with them, then go on to the original with its arguments untouched.
@@ -82,8 +82,6 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
         return Err("effects: gl_set_depth_test_mask or its call site not resolved; no effects drawn".to_string());
     };
     let (at, site) = (base + rva_gl, base + rva_site);
-    let o = minhook::MinHook::create_hook(at as *mut c_void, aero_fx_depth_mask_detour as *mut c_void).map_err(|e| format!("effects: create hook: {e:?}"))?;
-    ORIGINAL.store(o as usize, Ordering::SeqCst);
     // `45 33 C0 B2 01 49 8B CE E8 <rel32>` is 13 bytes; return address is right after the call.
     RET_SITE.store(site + 13, Ordering::SeqCst);
     // Without the post-glass site the near dust is never drawn; everything else still is.
@@ -91,7 +89,8 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     if let Some(p) = post {
         RET_SITE_POST.store(p + 13, Ordering::SeqCst);
     }
-    minhook::MinHook::enable_hook(at as *mut c_void).map_err(|e| format!("effects: enable hook: {e:?}"))?;
+    stormworks_core::hook::install_raw("aero fx depth mask", at, &[], aero_fx_depth_mask_detour as *mut c_void, &ORIGINAL)
+        .map_err(|e| format!("effects: {e}"))?;
     log_line(&format!("effects: drawing at {site:#x}, near dust at {post:#x?}"));
     INSTALLED.store(true, Ordering::Relaxed);
     Ok(())

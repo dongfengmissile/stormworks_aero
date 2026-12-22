@@ -18,7 +18,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
 use crate::logging::log_line;
 use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
@@ -80,8 +80,8 @@ pub unsafe fn install() {
     };
     let at = crate::state::MODULE_BASE.load(Ordering::SeqCst) + rva;
     // Batches the paint's draws (`draw_elements_detour`); without it each run is its own draw.
-    let gl32 = windows_sys::Win32::System::LibraryLoader::LoadLibraryA(c"opengl32.dll".as_ptr().cast());
-    let de = if gl32.is_null() { None } else { windows_sys::Win32::System::LibraryLoader::GetProcAddress(gl32, c"glDrawElements".as_ptr().cast()) };
+    let gl32 = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
+    let de = if gl32.is_null() { None } else { GetProcAddress(gl32, c"glDrawElements".as_ptr().cast()) };
     if let Some(de) = de {
         if let Err(e) = crate::hook::install("glDrawElements", de as usize, &[], draw_elements_detour as *mut std::ffi::c_void, &ORIGINAL_DRAW_ELEMENTS) {
             log_line(&e);
@@ -417,7 +417,7 @@ pub struct Gl {
 /// An OpenGL entry point: an opengl32 export, else from `wglGetProcAddress` (needs a current context).
 pub fn gl_proc(name: &std::ffi::CStr) -> Option<usize> {
     unsafe {
-        let module = LoadLibraryA(c"opengl32.dll".as_ptr().cast());
+        let module = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
         if module.is_null() {
             return None;
         }

@@ -9,13 +9,18 @@ description = "Shared by the Stormworks plugins: part definitions, vehicle files
 name = "stormworks_core"
 
 [features]
+default = ["standalone"]
 logging = []
-# Settings and key bindings for the proxy mod loader's manager (`swml`).
-swml = ["dep:imgui"]
+# Regular injectable DLL backend (works with SWPML or any DLL injector).
+standalone = ["dep:minhook"]
+# Native SWML backend (no injector/SWPML/MinHook code compiled in).
+swml = []
+# ImGui keybind support (Bind) and SWPML settings helpers.
+bind = ["dep:imgui"]
 
 [target.'cfg(windows)'.dependencies]
 imgui = { version = "0.12", optional = true }
-minhook = "0.9"
+minhook = { version = "0.9", optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -31,5 +36,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

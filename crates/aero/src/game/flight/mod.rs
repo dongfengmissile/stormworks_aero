@@ -267,6 +267,7 @@ unsafe fn air_constants(st: &mut State, enabled: bool) {
 /// Unload, no hook running any more: the game's own air constants back if they were replaced.
 /// shortcut: a vehicle kept active for the watch camera stays so until the world reloads; clear
 /// its keep-active byte here if that matters.
+#[cfg(feature = "standalone")]
 pub(crate) fn restore_air_constants() {
     let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
     unsafe { air_constants(&mut st, false) };

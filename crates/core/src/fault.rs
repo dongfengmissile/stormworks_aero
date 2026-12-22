@@ -57,12 +57,12 @@ pub fn set(code: u32) {
     let _ = code;
 }
 
-/// Verbose builds: one lock-free line when the process exits through
+/// Verbose standalone builds: one lock-free line when the process exits through
 /// ExitProcess (safe under the loader lock; other threads are already dead).
 pub fn note_detach(reserved_non_null: bool) {
-    #[cfg(feature = "logging")]
+    #[cfg(all(feature = "standalone", feature = "logging"))]
     veil::note_detach(reserved_non_null);
-    #[cfg(not(feature = "logging"))]
+    #[cfg(not(all(feature = "standalone", feature = "logging")))]
     let _ = reserved_non_null;
 }
 
@@ -86,7 +86,7 @@ impl Drop for StageGuard {
 // Vectored exception handler (verbose builds only)
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "logging")]
+#[cfg(all(feature = "standalone", feature = "logging"))]
 mod veil {
     use super::{stage_name, STAGE};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -445,17 +445,16 @@ mod veil {
     }
 }
 
-/// Install the fault handler on the bootstrap log. Verbose builds only: the
-/// player build writes no diagnostics, so a fault line would be noise.
+/// Install the fault handler on the bootstrap log (verbose standalone builds only).
 pub fn install(log_path: &std::path::Path) {
-    #[cfg(feature = "logging")]
+    #[cfg(all(feature = "standalone", feature = "logging"))]
     veil::install(log_path);
-    #[cfg(not(feature = "logging"))]
+    #[cfg(not(all(feature = "standalone", feature = "logging")))]
     let _ = log_path;
 }
 
 /// Takes the fault handler out again (plugin unload).
 pub fn uninstall() {
-    #[cfg(feature = "logging")]
+    #[cfg(all(feature = "standalone", feature = "logging"))]
     veil::uninstall();
 }

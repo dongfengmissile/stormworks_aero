@@ -1,27 +1,41 @@
-//! Taking a plugin out of the running game for the proxy mod loader (`swml_ready` / `swml_unload`),
-//! so it can be swapped for a new build without restarting.
-//!
-//! The loader unloads plugins newest first, so ours are the top hooks on every function two plugins
-//! share (`crate::hook`) and on the window procedure: switching them off puts back what the plugin
-//! below put there. Then no game thread may still be in our code before the DLL is freed.
+//! Plugin lifecycle flags (`STOP`, `BOOTED`, `OVERLAY_UP`) plus hot-unload for `standalone`
+//! builds (`swpml_ready` / `swpml_unload`).
 
-use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "standalone")]
 use std::sync::Mutex;
+
+#[cfg(any(feature = "standalone", feature = "logging"))]
+use std::ffi::c_void;
+#[cfg(any(feature = "standalone", feature = "logging"))]
+use std::mem::{size_of, zeroed};
+#[cfg(any(feature = "standalone", feature = "logging"))]
+use std::ptr::null_mut;
+#[cfg(feature = "standalone")]
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE};
+#[cfg(any(feature = "standalone", feature = "logging"))]
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+#[cfg(feature = "standalone")]
+use windows_sys::Win32::Foundation::HWND;
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::Graphics::Gdi::WindowFromDC;
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::Graphics::OpenGL::wglGetCurrentDC;
+#[cfg(any(feature = "standalone", feature = "logging"))]
 use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, CONTEXT, CONTEXT_FULL_AMD64, UNW_FLAG_NHANDLER};
+#[cfg(any(feature = "standalone", feature = "logging"))]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+#[cfg(any(feature = "standalone", feature = "logging"))]
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, PAGE_GUARD, PAGE_NOACCESS};
+#[cfg(any(feature = "standalone", feature = "logging"))]
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWLP_WNDPROC};
 
+#[cfg(feature = "standalone")]
 use crate::logging::log_line;
+#[cfg(feature = "standalone")]
 use crate::state::SELF_MODULE;
 
 /// Set when unloading starts: background loops end.
@@ -31,6 +45,7 @@ pub static BOOTED: AtomicBool = AtomicBool::new(false);
 /// The overlay drew its first frame (its window procedure is in), or there is no overlay.
 pub static OVERLAY_UP: AtomicBool = AtomicBool::new(false);
 /// The game window and its procedure before the overlay subclassed it.
+#[cfg(feature = "standalone")]
 static WINDOW: Mutex<Option<(usize, isize)>> = Mutex::new(None);
 
 /// Sets `BOOTED` when dropped: at the end of the bootstrap, or at any early return.
@@ -41,14 +56,16 @@ impl Drop for Booted {
     }
 }
 
-/// `swml_ready`: the loader loads the next plugin only after this, so hooks and window procedures
+/// `swpml_ready`: the loader loads the next plugin only after this, so hooks and window procedures
 /// stack in load order.
+#[cfg(feature = "standalone")]
 pub fn ready() -> bool {
     BOOTED.load(Ordering::SeqCst) && OVERLAY_UP.load(Ordering::SeqCst)
 }
 
 /// Render thread, in the overlay's `initialize`: hudhook subclasses the window right after it.
 pub fn note_window() {
+    #[cfg(feature = "standalone")]
     unsafe {
         let hwnd = WindowFromDC(wglGetCurrentDC());
         if !hwnd.is_null() {
@@ -59,6 +76,7 @@ pub fn note_window() {
 }
 
 /// This DLL's address range.
+#[cfg(feature = "standalone")]
 fn image() -> std::ops::Range<u64> {
     let base = SELF_MODULE.load(Ordering::SeqCst);
     if base == 0 {
@@ -69,17 +87,20 @@ fn image() -> std::ops::Range<u64> {
     base as u64..base as u64 + size as u64
 }
 
+#[cfg(any(feature = "standalone", feature = "logging"))]
 pub(crate) fn region(addr: u64) -> Option<MEMORY_BASIC_INFORMATION> {
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
     let ok = unsafe { VirtualQuery(addr as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
     (ok && info.State == MEM_COMMIT && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0).then_some(info)
 }
 
+#[cfg(any(feature = "standalone", feature = "logging"))]
 #[repr(C, align(16))]
 struct Ctx(CONTEXT);
 
 /// Stops thread `tid` and walks its stack by the modules' unwind tables. Allocates nothing while
 /// the thread is stopped: it may hold the heap lock.
+#[cfg(any(feature = "standalone", feature = "logging"))]
 pub(crate) unsafe fn stack_of(tid: u32, out: &mut [u64; 40]) -> usize {
     let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
     if h.is_null() {
@@ -120,6 +141,7 @@ pub(crate) unsafe fn stack_of(tid: u32, out: &mut [u64; 40]) -> usize {
 }
 
 /// Every thread of the game but the calling one.
+#[cfg(any(feature = "standalone", feature = "logging"))]
 pub(crate) fn other_threads() -> Vec<u32> {
     let (me, pid) = unsafe { (GetCurrentThreadId(), GetCurrentProcessId()) };
     let mut tids = Vec::new();
@@ -142,8 +164,7 @@ pub(crate) fn other_threads() -> Vec<u32> {
     tids
 }
 
-/// Waits until no other thread runs or returns into this DLL (hook detours finishing, our own
-/// threads ending). False after `timeout`.
+#[cfg(feature = "standalone")]
 fn quiet(timeout: Duration) -> bool {
     let range = image();
     let until = Instant::now() + timeout;
@@ -164,6 +185,7 @@ fn quiet(timeout: Duration) -> bool {
     }
 }
 
+#[cfg(feature = "standalone")]
 fn wgl_swap_buffers() -> usize {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     unsafe { GetProcAddress(GetModuleHandleA(c"opengl32.dll".as_ptr().cast()), c"wglSwapBuffers".as_ptr().cast()) }.map_or(0, |f| f as usize)
@@ -171,6 +193,7 @@ fn wgl_swap_buffers() -> usize {
 
 /// `at` starts with MinHook's jump (`jmp rel32` to a relay `jmp [rip+0]` with the detour's
 /// address) into this DLL.
+#[cfg(feature = "standalone")]
 fn hooked_here(at: usize) -> bool {
     if at == 0 || region(at as u64).is_none() || unsafe { *(at as *const u8) } != 0xE9 {
         return false;
@@ -183,9 +206,10 @@ fn hooked_here(at: usize) -> bool {
     image().contains(&to)
 }
 
-/// `swml_unload`. `before`: put back direct patches into game code or data (while our hooks still
+/// `swpml_unload`. `before`: put back direct patches into game code or data (while our hooks still
 /// run); `after`: put back game state once no thread is in our code any more. False: not safe to
 /// free (the reason is logged); before the first change, the plugin is left as it was.
+#[cfg(feature = "standalone")]
 pub fn unload(before: impl FnOnce(), after: impl FnOnce()) -> bool {
     if !ready() {
         log_line("unload refused: the plugin is still starting");

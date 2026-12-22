@@ -4,7 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use hudhook::imgui::{self, Ui};
+use imgui::{self, Ui};
 use stormworks_core::canvas2d::Canvas;
 
 use super::workbench::face_panel;

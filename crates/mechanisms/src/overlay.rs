@@ -4,25 +4,25 @@
 
 use std::sync::atomic::Ordering;
 
-use hudhook::imgui::{Context, Io};
-use hudhook::{ImguiRenderLoop, MessageFilter, RenderContext};
+use imgui::{Context, Io, Ui};
+use stormworks_core::overlay::{InputFilter, OverlayApp, TextureStore};
 
 use crate::logging::log_line;
 
 #[derive(Default)]
 pub(crate) struct Overlay;
 
-impl ImguiRenderLoop for Overlay {
-    fn initialize<'a>(&'a mut self, ctx: &mut Context, _render_context: &'a mut dyn RenderContext) {
+impl OverlayApp for Overlay {
+    fn initialize(&mut self, ctx: &mut Context, _textures: &mut dyn TextureStore) {
         stormworks_core::unload::note_window();
         ctx.set_ini_filename(None);
         log_line("overlay initialised");
     }
 
-    fn render(&mut self, ui: &mut hudhook::imgui::Ui) {
+    fn render(&mut self, ui: &mut Ui) {
         #[cfg(feature = "logging")]
         crate::hang::FRAMES.fetch_add(1, Ordering::Relaxed);
-        // A panic here would unwind into the game's wglSwapBuffers and abort it.
+        // A panic here would unwind into the game's SwapBuffers and abort it.
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _fault = crate::fault::enter(crate::fault::stage::OVERLAY_RENDER);
             crate::paint::new_frame();
@@ -46,18 +46,53 @@ impl ImguiRenderLoop for Overlay {
         }
     }
 
-    fn message_filter(&self, io: &Io) -> MessageFilter {
-        let mut f = MessageFilter::empty();
+    fn input_filter(&self, io: &Io) -> InputFilter {
+        let mut f = InputFilter::NONE;
         if !crate::toolbar::mech_active() || !stormworks_core::toolbar::workbench_ui_clear() || stormworks_core::ui_pass::pause_open() {
             return f;
         }
         if io.want_capture_mouse {
-            f |= MessageFilter::InputMouse | MessageFilter::InputRaw;
+            f |= InputFilter::MOUSE | InputFilter::RAW;
         }
         // While a field has focus the workbench gets no keys (typing a name must not build).
         if io.want_text_input || io.want_capture_keyboard {
-            f |= MessageFilter::InputKeyboard | MessageFilter::InputRaw;
+            f |= InputFilter::KEYBOARD | InputFilter::RAW;
         }
         f
+    }
+}
+
+#[cfg(feature = "standalone")]
+impl hudhook::ImguiRenderLoop for Overlay {
+    fn initialize<'a>(&'a mut self, ctx: &mut Context, _render_context: &'a mut dyn hudhook::RenderContext) {
+        struct NoopTextures;
+        impl TextureStore for NoopTextures {
+            fn load_texture(&mut self, _rgba: &[u8], _w: u32, _h: u32) -> Result<imgui::TextureId, String> {
+                Err("unused".into())
+            }
+            fn replace_texture(&mut self, _id: imgui::TextureId, _rgba: &[u8], _w: u32, _h: u32) -> Result<(), String> {
+                Err("unused".into())
+            }
+        }
+        OverlayApp::initialize(self, ctx, &mut NoopTextures);
+    }
+
+    fn render(&mut self, ui: &mut Ui) {
+        OverlayApp::render(self, ui);
+    }
+
+    fn message_filter(&self, io: &Io) -> hudhook::MessageFilter {
+        let f = self.input_filter(io);
+        let mut out = hudhook::MessageFilter::empty();
+        if f.contains(InputFilter::KEYBOARD) {
+            out |= hudhook::MessageFilter::InputKeyboard;
+        }
+        if f.contains(InputFilter::MOUSE) {
+            out |= hudhook::MessageFilter::InputMouse;
+        }
+        if f.contains(InputFilter::RAW) {
+            out |= hudhook::MessageFilter::InputRaw;
+        }
+        out
     }
 }

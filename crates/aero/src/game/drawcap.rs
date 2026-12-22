@@ -6,14 +6,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::logging::log_line;
 use crate::memory::read_usize_at;
 use crate::offsets::OFF_SIM_FRAME;
 
 pub(crate) type MatrixInterp = unsafe extern "system" fn(*const f32, *const f32, f32, *mut f32);
-pub(crate) static ORIGINAL: OnceLock<MatrixInterp> = OnceLock::new();
+pub(crate) static ORIGINAL: stormworks_core::hook::Original<MatrixInterp> = stormworks_core::hook::Original::new();
 
 /// Bodies to look for, published by the overlay (arrows) and the effects (`fx::draw`).
 pub(crate) static TRACK: Mutex<Vec<usize>> = Mutex::new(Vec::new());

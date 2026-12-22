@@ -334,7 +334,7 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
 /// The bottom-left `(i)` tips of the mode, hidden until `tick` shows them: select wing, new wing
 /// (mark), new wing (fill), deselect, merge, erase wing, role, aerofoil, pose.
 unsafe fn build_tips(iface: usize, ctx: usize) -> [usize; 9] {
-    let key = |b: &stormworks_core::swml::Bind| Some(b.bracket_label()).filter(|l| !l.is_empty()).unwrap_or_else(|| "[unbound]".into());
+    let key = |b: &stormworks_core::bind::Bind| Some(b.bracket_label()).filter(|l| !l.is_empty()).unwrap_or_else(|| "[unbound]".into());
     let (sel, pick) = (key(&crate::settings::WING_SELECT_KEY), key(&crate::settings::WING_PICK_KEY));
     [
         format!("Hold {sel} + click a wing to select it"),
@@ -505,7 +505,7 @@ pub(crate) unsafe fn install() {
 // --- Blade width row in the part's configuration panel (knowledge/editor-ui.md "Component
 // configuration panel").
 
-pub(crate) static ORIGINAL_PROP_PANEL: std::sync::OnceLock<PartPanel> = std::sync::OnceLock::new();
+pub(crate) static ORIGINAL_PROP_PANEL: stormworks_core::hook::Original<PartPanel> = stormworks_core::hook::Original::new();
 
 /// Blade width, % of the part's own.
 static WIDTH: SliderRow = SliderRow::new();

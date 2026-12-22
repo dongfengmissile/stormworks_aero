@@ -329,7 +329,6 @@ version = "0.1.0"
 dependencies = [
  "hudhook",
  "imgui",
- "minhook",
  "serde_json",
  "stormworks_core",
  "windows-sys",
@@ -350,7 +349,6 @@ version = "0.1.0"
 dependencies = [
  "hudhook",
  "imgui",
- "minhook",
  "stormworks_core",
  "windows-sys",
 ]

@@ -3,7 +3,7 @@
 //! camera step writes it into the controller's anchor (A now, B the tick before, which the game
 //! blends), so mouse orbit and scroll zoom are the game's.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::math::V3;
 use crate::memory::readable;
@@ -30,15 +30,15 @@ const LOST_MS: u64 = 300;
 const OFF_SIM_LOOK_BUTTON: usize = 0x1b08;
 pub(crate) type CameraSync = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
 pub(crate) type MouseLookAllowed = unsafe extern "system" fn(usize, usize, usize, usize) -> u8;
-pub(crate) static ORIGINAL_SYNC: OnceLock<CameraSync> = OnceLock::new();
+pub(crate) static ORIGINAL_SYNC: stormworks_core::hook::Original<CameraSync> = stormworks_core::hook::Original::new();
 const OFF_SIM_SCENE_ANCHOR_POS: usize = 0xAC0 + 0x60;
 pub(crate) type BuildFrame = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
 pub(crate) static ORIGINAL_BUILD_FRAME: stormworks_core::hook::Original<BuildFrame> = stormworks_core::hook::Original::new();
-pub(crate) static ORIGINAL_LOOK: OnceLock<MouseLookAllowed> = OnceLock::new();
+pub(crate) static ORIGINAL_LOOK: stormworks_core::hook::Original<MouseLookAllowed> = stormworks_core::hook::Original::new();
 pub(crate) type CameraStep = unsafe extern "system" fn(usize, usize, f32, usize) -> usize;
 pub(crate) type CameraStatus = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
-pub(crate) static ORIGINAL_STEP: OnceLock<CameraStep> = OnceLock::new();
-pub(crate) static ORIGINAL_STATUS: OnceLock<CameraStatus> = OnceLock::new();
+pub(crate) static ORIGINAL_STEP: stormworks_core::hook::Original<CameraStep> = stormworks_core::hook::Original::new();
+pub(crate) static ORIGINAL_STATUS: stormworks_core::hook::Original<CameraStatus> = stormworks_core::hook::Original::new();
 /// Both hooks are in: the F9 window offers Watch.
 pub(crate) static AVAILABLE: AtomicBool = AtomicBool::new(false);
 /// The orbit is overridden this frame (the status hook then keeps the player's look and listener).
@@ -178,7 +178,7 @@ unsafe fn write_anchor(base: usize, now: V3, before: V3) {
 /// tick, and zeroes yaw/pitch when its flags disagree with `C`'s (a seated player's first-person
 /// look). So the watch flags go into the block, and `C` and the block always agree.
 pub(crate) unsafe extern "system" fn sync_detour(c: usize, block: usize, a3: usize, a4: usize) -> usize {
-    let Some(&orig) = ORIGINAL_SYNC.get() else { return 0 };
+    let Some(orig) = ORIGINAL_SYNC.get() else { return 0 };
     let _ = std::panic::catch_unwind(|| unsafe {
         if let Some((now, before)) = anchor() {
             if c == crate::game::flight::sim_state() + OFF_SIM_CAMERA_CTRL && readable(block, 0x110) {
@@ -219,7 +219,7 @@ pub(crate) unsafe extern "system" fn build_frame_detour(s: usize, a2: usize, a3:
 /// held. While watching it counts as held, so the mouse orbits; every other condition (menus,
 /// dialogs, the map) is still the game's.
 pub(crate) unsafe extern "system" fn look_detour(g: usize, a2: usize, a3: usize, a4: usize) -> u8 {
-    let Some(&orig) = ORIGINAL_LOOK.get() else { return 0 };
+    let Some(orig) = ORIGINAL_LOOK.get() else { return 0 };
     let held = (g + OFF_SIM_LOOK_BUTTON) as *mut u8;
     if !ACTIVE.load(Ordering::Relaxed) || g != crate::game::flight::sim_state() || !readable(g + OFF_SIM_LOOK_BUTTON, 1) {
         return orig(g, a2, a3, a4);
@@ -234,7 +234,7 @@ pub(crate) unsafe extern "system" fn look_detour(g: usize, a2: usize, a3: usize,
 
 /// `camera_ctrl_step` (render thread, `C` = camera controller, dt in xmm2).
 pub(crate) unsafe extern "system" fn step_detour(c: usize, flag: usize, dt: f32, a4: usize) -> usize {
-    let Some(&orig) = ORIGINAL_STEP.get() else { return 0 };
+    let Some(orig) = ORIGINAL_STEP.get() else { return 0 };
     let on = std::panic::catch_unwind(|| unsafe { take_over(c) }).unwrap_or(false);
     ACTIVE.store(on, Ordering::Relaxed);
     orig(c, flag, dt, a4)
@@ -261,7 +261,7 @@ unsafe fn take_over(c: usize) -> bool {
 /// `camera_ctrl_send_status`: skipped while watching, so the orbit neither turns the player
 /// nor moves the audio listener to the missile.
 pub(crate) unsafe extern "system" fn status_detour(c: usize, a2: usize, a3: usize, a4: usize) -> usize {
-    let Some(&orig) = ORIGINAL_STATUS.get() else { return 0 };
+    let Some(orig) = ORIGINAL_STATUS.get() else { return 0 };
     if ACTIVE.load(Ordering::Relaxed) {
         return 0;
     }

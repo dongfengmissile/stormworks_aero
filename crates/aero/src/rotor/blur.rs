@@ -29,23 +29,23 @@ pub(crate) type Push232 =
 pub(crate) type PushShadow = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 type PushDither = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 
-pub(crate) static ORIGINAL_DRAW: OnceLock<ClassDraw> = OnceLock::new();
+pub(crate) static ORIGINAL_DRAW: stormworks_core::hook::Original<ClassDraw> = stormworks_core::hook::Original::new();
 pub(crate) type Mesh1Draw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
-pub(crate) static ORIGINAL_MESH1: OnceLock<Mesh1Draw> = OnceLock::new();
+pub(crate) static ORIGINAL_MESH1: stormworks_core::hook::Original<Mesh1Draw> = stormworks_core::hook::Original::new();
 /// `draw_def_mesh0`: same arguments as `draw_def_mesh1`.
-pub(crate) static ORIGINAL_MESH0: OnceLock<Mesh1Draw> = OnceLock::new();
+pub(crate) static ORIGINAL_MESH0: stormworks_core::hook::Original<Mesh1Draw> = stormworks_core::hook::Original::new();
 pub(crate) type EditorDraw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
-pub(crate) static ORIGINAL_EDITOR_DRAW: OnceLock<EditorDraw> = OnceLock::new();
-pub(crate) static ORIGINAL_232: OnceLock<Push232> = OnceLock::new();
-pub(crate) static ORIGINAL_SHADOW_A: OnceLock<PushShadow> = OnceLock::new();
-pub(crate) static ORIGINAL_SHADOW_B: OnceLock<PushShadow> = OnceLock::new();
+pub(crate) static ORIGINAL_EDITOR_DRAW: stormworks_core::hook::Original<EditorDraw> = stormworks_core::hook::Original::new();
+pub(crate) static ORIGINAL_232: stormworks_core::hook::Original<Push232> = stormworks_core::hook::Original::new();
+pub(crate) static ORIGINAL_SHADOW_A: stormworks_core::hook::Original<PushShadow> = stormworks_core::hook::Original::new();
+pub(crate) static ORIGINAL_SHADOW_B: stormworks_core::hook::Original<PushShadow> = stormworks_core::hook::Original::new();
 pub(crate) static PUSH_DITHER: OnceLock<PushDither> = OnceLock::new();
 /// 14 arguments (a8 light factor, a9 colour, a14 dither opacity read from the stack), plus two
 /// spare forwarded unread: a detour that passes fewer leaves the opacity as stack garbage.
 pub(crate) type DitherDraw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
-pub(crate) static ORIGINAL_DITHER_DRAW: OnceLock<DitherDraw> = OnceLock::new();
+pub(crate) static ORIGINAL_DITHER_DRAW: stormworks_core::hook::Original<DitherDraw> = stormworks_core::hook::Original::new();
 /// `render_scene_with_cameras`' trampoline, for `render_scene_shim`.
-pub(crate) static ORIGINAL_RENDER_SCENE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static ORIGINAL_RENDER_SCENE: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// The frame state of the view being drawn (render thread).
 static RENDER_VIEW: AtomicUsize = AtomicUsize::new(0);
 
@@ -868,7 +868,7 @@ pub(crate) unsafe extern "system" fn mesh1_detour(def: usize, q: usize, ma: usiz
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn mesh1_inner(orig: &Mesh1Draw, def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
+unsafe fn mesh1_inner(orig: Mesh1Draw, def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let read = |p: usize| (p as *const [f64; 16]).read_unaligned();
     // A tilted mast (`tilted`): the blade carried with it about the mast's base.
     let lean = lean_of(def).filter(|_| readable(ma, 128) && readable(mb, 128));
@@ -1095,7 +1095,7 @@ pub(crate) unsafe extern "system" fn push232_detour(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn push232_inner(
-    orig: &Push232,
+    orig: Push232,
     a1: usize,
     a2: usize,
     a3: usize,
@@ -1153,7 +1153,7 @@ unsafe fn push232_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn shadow(orig: Option<&PushShadow>, a1: usize, a2: usize, a3: usize, a4: usize, ma: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
+unsafe fn shadow(orig: Option<PushShadow>, a1: usize, a2: usize, a3: usize, a4: usize, ma: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
     let Some(orig) = orig else { return 0 };
     if std::panic::catch_unwind(|| ma != 0 && SWALLOW.with(|s| s.get()) == ma).unwrap_or(false) {
         return 0;

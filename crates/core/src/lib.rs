@@ -44,6 +44,10 @@ pub mod ui_pass;
 #[cfg(windows)]
 pub mod unload;
 #[cfg(windows)]
+pub mod host;
+#[cfg(windows)]
 pub mod plugin;
-#[cfg(all(windows, feature = "swml"))]
-pub mod swml;
+#[cfg(all(windows, feature = "bind"))]
+pub mod bind;
+#[cfg(all(windows, feature = "bind"))]
+pub mod overlay;
