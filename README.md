@@ -20,13 +20,13 @@ Workbench tools for checking and animating jointed assemblies. Was originally pa
 
 ## Install
 
-### SWML (alpha)
+### SWML
 
 SWML compatibility has had limited testing. If you hit a conflict, report the enabled mods and their versions along with the logs below.
 
 1. Install the [Stormworks Mod Loader (SWML)](https://swml.kivts.net/install).
 2. In the SWML launcher, use **Add mod…** to import `stormworks_aero_swml.zip` and/or `stormworks_mechanisms_swml.zip` from Releases.
-3. Enable the mods and launch Stormworks from SWML. Restart the game after adding or updating a mod.
+3. Enable the mods and launch Stormworks from SWML.
 
 ### Proxy loader
 
