@@ -18,29 +18,6 @@ Workbench tools for checking and animating jointed assemblies. Was originally pa
 - **Workbench Angle** / **Offset** sliders on joint config panels to pose sub-grids in the editor.
 - **Sequences** timeline window to animate multiple joints in order.
 
-## Install
-
-### SWML
-
-SWML compatibility has had limited testing. If you hit a conflict, report the enabled mods and their versions along with the logs below.
-
-1. Install the [Stormworks Mod Loader (SWML)](https://swml.kivts.net/install).
-2. In the SWML launcher, use **Add mod…** to import `aero_swml.zip` and/or `mechanisms_swml.zip` from Releases.
-3. Enable the mods and launch Stormworks from SWML.
-
-### Proxy loader
-
-Use the proxy loader below if you prefer to launch straight into Stormworks from Steam.
-
-1. Install the [proxy mod loader](https://github.com/dongfengmissile/stormworks_proxy_mod_loader): place its `dbghelp.dll` next to `stormworks64.exe`. On Linux (Proton), set the game's Steam launch options to:
-   ```
-   WINEDLLOVERRIDES="dbghelp=n,b" %command%
-   ```
-2. Download `aero.dll` and/or `mechanisms.dll` from Releases (or build them below) and copy them into `<Stormworks>/Mods/`.
-
-
-Plugin logs go to `%LOCALAPPDATA%\swml\logs\mods\` under SWML, or `<Stormworks>/UserData/logs/` (`aero.log` / `mechanisms.log`) with the proxy loader.
-
 ## Build
 
 Requires Rust and the `x86_64-pc-windows-gnu` target (plus the MinGW-w64 POSIX cross-compiler on Linux):
