@@ -348,7 +348,7 @@ pub fn section(foil: usize, alpha: f64, mach: f64, re: f64) -> (f64, f64) {
     // rounds off the flow separates: the lift lost against the attached flow's leaves as pressure drag.
     let w = ((ae.abs() - stall) / (4f64).to_radians()).clamp(0.0, 1.0);
     let cd_sep = (attached.abs() - cl.abs()).max(0.0) * ae.abs().sin();
-    let mut cd = cd0 + (0.01 * cl * cl + cd_sep) * (1.0 - w) + (2.0 * s * s + cd0) * w;
+    let mut cd = cd0 + (0.01 * cl * cl + cd_sep) * (1.0 - w) + 2.0 * s * s * w;
     // Drag divergence (Korn), then wave drag past Mach 1.
     let mdd = f.kappa - f.t_c - cl.abs() / 10.0;
     if mach > mdd {
@@ -675,7 +675,7 @@ impl Prop {
             let lam = ((v - f.air.dot(ax)) / vtip).abs();
             let chi = mu.atan2(lam);
             if chi.sin() > 1e-3 {
-                kx = (4.0 / 3.0) * (1.0 - chi.cos() - 1.8 * mu * mu) / chi.sin();
+                kx = ((4.0 / 3.0) * (1.0 - chi.cos() - 1.8 * mu * mu) / chi.sin()).max(0.0);
             }
         }
         // Pitt-Peters' first harmonic, quasi-static: the side that carries more thrust gets more
@@ -1226,6 +1226,19 @@ mod rotors {
         let fast = flow(35.0, 10.0, v3(-40.0, 0.0, 0.0));
         let (ff, fv) = r.trim(&fast, false);
         assert!(r.inflow(&fast, &ff, fv, false).tau < 0.5 * q.tau);
+    }
+
+    /// A slow or stopped rotor in strong horizontal wind must not blow up Drees's inflow skew `kx`
+    /// (which diverged as −μ² once vtip > 1 m/s) or spike negative torque.
+    #[test]
+    fn slow_rotor_in_strong_wind_stays_bounded() {
+        let r = Prop { radius: 4.5, hub: 0.3, chord: 0.25, blades: 4, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: Some(Hub::Hingeless), stiffness: 1.0 };
+        for pitch in [0.0, 10.0] {
+            let (o, _) = r.trim(&flow(0.5, pitch, v3(-35.0, 0.0, 0.0)), false);
+            assert!(o.torque > -100.0, "pitch {pitch}°: torque {}", o.torque);
+        }
+        // Flat collective in a 35 m/s gale cannot spin up to flight speed.
+        assert!(r.trim(&flow(5.0, 0.0, v3(-35.0, 0.0, 0.0)), false).0.torque > 0.0);
     }
 }
 

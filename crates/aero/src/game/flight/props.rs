@@ -84,16 +84,23 @@ pub(crate) unsafe fn prop_after_tick(comp: usize, w_in: f32) {
 
 /// The shaft speed a tick leaves from `w_in` under load `l`. What the network added since our last
 /// tick (`j_drive`, slot momentum) is the drive, and the torque it carries (`q_drive`) goes on the
-/// shaft as is. The rest of the blades' drag acts on the blades' own inertia: where the slot stands
-/// for less (`i_slot < i_phys`) it slows the shaft by only `i_slot / i_phys` of it, so an unpowered
-/// rotor keeps its speed as long as real blades would.
+/// shaft as is. The rest of the blades' drag (or accelerating air torque when windmilling) acts on
+/// the blades' own inertia: where the slot stands for less (`i_slot < i_phys`) it changes the shaft
+/// speed by only `i_slot / i_phys` of it, so an unpowered rotor coasts and winds up as real blades
+/// would.
 fn next_speed(l: &PropLoad, w_in: f64) -> f64 {
     let j_drive = l.prev_next.map_or(0.0, |pn| (l.mass * (w_in - pn) * l.sign).max(0.0));
     let q_drive = if l.mass * l.per_nm > 1e-12 { j_drive / (l.mass * l.per_nm) } else { 0.0 };
-    let q_eff = if l.i_slot < l.i_phys && l.torque > q_drive {
+    let q_eff = if l.i_slot < l.i_phys {
         let alpha_i = (l.i_slot / l.i_phys).clamp(0.02, 1.0);
-        let drive_frac = (q_drive / l.torque.max(1.0)).clamp(0.0, 1.0);
-        q_drive + alpha_i.max(drive_frac) * (l.torque - q_drive)
+        if l.torque > q_drive {
+            let drive_frac = (q_drive / l.torque.max(1.0)).clamp(0.0, 1.0);
+            q_drive + alpha_i.max(drive_frac) * (l.torque - q_drive)
+        } else if l.torque < 0.0 {
+            alpha_i * l.torque
+        } else {
+            l.torque
+        }
     } else {
         l.torque
     };
@@ -183,7 +190,7 @@ mod tests {
         let driven = next_speed(&load(500.0, Some(w - 0.03)), w);
         let q = 300.0 + 0.6 * 200.0;
         assert!((driven - (w * 0.9999 - 1e-4 * q)).abs() < 1e-9, "{driven}");
-        // A windmilling rotor (the air drives it) speeds up at the slot's rate.
-        assert!((next_speed(&load(-500.0, Some(w)), w) - (w * 0.9999 + 0.05)).abs() < 1e-9);
+        // A windmilling rotor (the air drives it) speeds up on the blades' own inertia too.
+        assert!((next_speed(&load(-500.0, Some(w)), w) - (w * 0.9999 + 0.005)).abs() < 1e-9);
     }
 }
