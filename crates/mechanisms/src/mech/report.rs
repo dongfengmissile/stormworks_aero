@@ -2,7 +2,7 @@
 
 use super::hulls::{hulls, Hull};
 use super::mobility::{fixed_bodies, loop_mates, mechanisms, mobility_near, Mobility};
-use super::sweep::{loop_rubs, sweep, Contact, Rub, Sweep};
+use super::sweep::{loop_rubs, sweep_in, Contact, Rub, Sweep};
 use crate::defs::Library;
 use crate::joints::JointLink;
 use crate::math::{v3, V3};
@@ -68,10 +68,26 @@ impl Report {
         let hulls = hulls(comps, lib);
         let mut r = Report { tree, all, links, fixed, n_bodies, wanted, settings, poses, mobility, mech_of, dof, hulls, sweeps: None, rubs: Vec::new() };
         if check {
-            r.rubs = (0..r.tree.len()).filter_map(|t| Some((t, r.loop_group(t)?))).flat_map(|(t, g)| loop_rubs(&r.tree, &r.links, r.n_bodies, &r.settings, &r.hulls, &r.fixed, t, &g)).collect();
-            r.sweeps = Some((0..r.tree.len()).map(|t| r.sweepable(t).then(|| sweep(&r.tree, t, &r.settings, r.n_bodies, &r.hulls))).collect());
+            r.run_check();
         }
         r
+    }
+
+    pub(super) fn run_check(&mut self) {
+        self.rubs = (0..self.tree.len())
+            .filter_map(|t| Some((t, self.loop_group(t)?)))
+            .flat_map(|(t, g)| loop_rubs(&self.tree, &self.links, self.n_bodies, &self.settings, &self.hulls, &self.fixed, t, &g))
+            .collect();
+        self.sweeps = Some(
+            (0..self.tree.len())
+                .map(|t| {
+                    self.sweepable(t).then(|| {
+                        let travel = self.sweep_travel(t);
+                        sweep_in(&self.tree, t, &self.settings, self.n_bodies, &self.hulls, travel)
+                    })
+                })
+                .collect(),
+        );
     }
 
     /// `all` index of posing joint `t`.
@@ -91,9 +107,52 @@ impl Report {
         (g.len() > 2).then_some(g)
     }
 
-    /// Free and not in a loop (the tree pose would pull a loop apart).
+    /// True when `a`'s biconnected loop (if any) only joins its own two bodies (e.g. coaxial
+    /// dual pivots on one sub-grid), so sweeping its tree joint moves it without pulling any
+    /// multi-body linkage apart.
+    fn two_body_only(&self, a: usize) -> bool {
+        let (p, c) = (self.all[a].parent, self.all[a].child);
+        loop_mates(&self.links, a)
+            .into_iter()
+            .all(|m| (self.links[m].parent == p && self.links[m].child == c) || (self.links[m].parent == c && self.links[m].child == p))
+    }
+
+    /// Free and not in a multi-body loop (two-body coaxial pairs sweep as one hinge).
     fn sweepable(&self, t: usize) -> bool {
-        self.joint_of(t).is_some_and(|a| self.mobility[a] == Mobility::Free && loop_mates(&self.all, a).is_empty())
+        self.joint_of(t).is_some_and(|a| self.mobility[a] == Mobility::Free && self.two_body_only(a))
+    }
+
+    /// Travel range for sweeping `t`, narrowed by any parallel coaxial mates.
+    fn sweep_travel(&self, t: usize) -> (f64, f64) {
+        if self.joint_of(t).is_some_and(|a| !loop_mates(&self.links, a).is_empty()) {
+            crate::pose::reach(&self.tree, &self.links, self.n_bodies, &self.settings, t)
+        } else {
+            self.tree[t].travel
+        }
+    }
+
+    /// Posing joint in `tree` representing `all[a]`: itself, or its parallel coaxial mate when
+    /// `all[a]` is a closing joint of a two-body pair.
+    fn tree_of(&self, a: usize) -> Option<usize> {
+        if let Some(t) = self.tree.iter().position(|l| l.comp == self.all[a].comp) {
+            return Some(t);
+        }
+        if self.mobility[a] == Mobility::Free && self.two_body_only(a) {
+            let (p, c) = (self.all[a].parent, self.all[a].child);
+            return self.tree.iter().position(|l| (l.parent == p && l.child == c) || (l.parent == c && l.child == p));
+        }
+        None
+    }
+
+    /// Sign converting `tree[t]`'s internal setting to `all[a]`'s user input value.
+    fn input_sign(&self, t: usize, a: usize) -> f64 {
+        let (lt, la) = (&self.tree[t], &self.all[a]);
+        if lt.comp == la.comp {
+            return lt.sign;
+        }
+        let rel = if la.parent == lt.parent && la.child == lt.child { 1.0 } else { -1.0 };
+        let axis_dir = if la.axis.dot(lt.axis) < 0.0 { -1.0 } else { 1.0 };
+        la.sign * rel * axis_dir
     }
 
     /// Posing joint `t` is held short of its workbench setting by its loop.
@@ -106,7 +165,7 @@ impl Report {
             Mobility::Locked { .. } => Status::Locked,
             Mobility::Fixed => Status::Free,
             Mobility::Free => {
-                let t = self.tree.iter().position(|l| l.comp == self.all[a].comp);
+                let t = self.tree_of(a);
                 if t.is_some_and(|t| self.short(t) || self.rubs.iter().any(|r| r.joint == t && r.hit)) {
                     return Status::Hits;
                 }
@@ -184,17 +243,18 @@ impl Report {
         let text = match &self.mobility[a] {
             Mobility::Fixed => "Fixed".to_string(),
             Mobility::Locked { .. } => "Locked".to_string(),
-            Mobility::Free => match self.tree.iter().position(|l| l.comp == j.comp) {
+            Mobility::Free => match self.tree_of(a) {
                 Some(t) if self.short(t) => {
                     let l = &self.tree[t];
-                    let v = l.sign * self.settings[t];
+                    let v = self.input_sign(t, a) * self.settings[t];
                     format!("Stops at {}", if l.slide { format!("{v:+.2} m") } else { format!("{:+.0}°", v.to_degrees()) })
                 }
                 Some(t) if self.rubs.iter().any(|r| r.joint == t && r.hit) => {
                     let l = &self.tree[t];
-                    let fmt = |v: f64| if l.slide { format!("{:+.2} m", l.sign * v) } else { format!("{:+.0}°", (l.sign * v).to_degrees()) };
+                    let sign = self.input_sign(t, a);
+                    let fmt = |v: f64| if l.slide { format!("{:+.2} m", sign * v) } else { format!("{:+.0}°", (sign * v).to_degrees()) };
                     let mut hits: Vec<&Rub> = self.rubs.iter().filter(|r| r.joint == t && r.hit).collect();
-                    hits.sort_by(|x, y| (l.sign * x.at).total_cmp(&(l.sign * y.at)));
+                    hits.sort_by(|x, y| (sign * x.at).total_cmp(&(sign * y.at)));
                     let mut lines: Vec<String> = hits.iter().map(|r| format!("Hits {} at {}", name(r.on as usize), fmt(r.at))).collect();
                     if lines.len() > 4 {
                         let more = lines.len() - 3;
@@ -205,7 +265,7 @@ impl Report {
                     lines.join("\n")
                 }
                 Some(t) => match self.sweeps.as_ref().and_then(|s| s.get(t)?.as_ref()) {
-                    Some(s) => self.sweep_text(t, s, name),
+                    Some(s) => self.sweep_text(t, a, s, name),
                     None => "Free".to_string(),
                 },
                 None => "Free".to_string(),
@@ -231,11 +291,12 @@ impl Report {
             .collect()
     }
 
-    fn sweep_text(&self, t: usize, s: &Sweep, name: &dyn Fn(usize) -> String) -> String {
+    fn sweep_text(&self, t: usize, a: usize, s: &Sweep, name: &dyn Fn(usize) -> String) -> String {
         let j = &self.tree[t];
-        let fmt = |v: f64| if j.slide { format!("{:+.2} m", j.sign * v) } else { format!("{:+.0}°", (j.sign * v).to_degrees()) };
+        let sign = self.input_sign(t, a);
+        let fmt = |v: f64| if j.slide { format!("{:+.2} m", sign * v) } else { format!("{:+.0}°", (sign * v).to_degrees()) };
         let mut stops: Vec<(f64, Contact)> = [s.down, s.up].iter().filter_map(|r| Some((r.to, r.hit?))).collect();
-        stops.sort_by(|x, y| (j.sign * x.0).total_cmp(&(j.sign * y.0)));
+        stops.sort_by(|x, y| (sign * x.0).total_cmp(&(sign * y.0)));
         let mut lines: Vec<String> = stops.iter().map(|(at, c)| format!("Hits {} at {}", name(c.other as usize), fmt(*at))).collect();
         lines.extend(s.now.first().map(|c| format!("Touches {}", name(c.other as usize))));
         if lines.is_empty() {

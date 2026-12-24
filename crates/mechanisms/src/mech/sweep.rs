@@ -35,6 +35,11 @@ pub struct Sweep {
 /// Sweeps posing joint `j` (`tree`, `model::joint_links`) from its setting both ways with the
 /// other joints held at theirs (`settings`), against the parts it does not carry.
 pub fn sweep(tree: &[JointLink], j: usize, settings: &[f64], n_bodies: usize, hulls: &[Hull]) -> Sweep {
+    sweep_in(tree, j, settings, n_bodies, hulls, tree[j].travel)
+}
+
+/// Like `sweep`, over an explicit travel range `travel` (e.g. intersected with coaxial mates).
+pub(super) fn sweep_in(tree: &[JointLink], j: usize, settings: &[f64], n_bodies: usize, hulls: &[Hull], travel: (f64, f64)) -> Sweep {
     let joint = &tree[j];
     let mut moving = vec![false; n_bodies];
     moving[joint.child] = true;
@@ -104,7 +109,7 @@ pub fn sweep(tree: &[JointLink], j: usize, settings: &[f64], n_bodies: usize, hu
     let (q, a) = (parent.apply(joint.point), parent.dir(joint.axis).norm());
     let reach = carried.iter().flat_map(|h| h.moved(&poses[h.body]).pts).map(|p| (p - q).reject(a).len()).fold(0.1f64, f64::max);
     let step = if joint.slide { 0.03 } else { 0.03 / reach };
-    let all_round = !joint.slide && joint.travel.1 - joint.travel.0 >= 2.0 * std::f64::consts::PI - 1e-6;
+    let all_round = !joint.slide && travel.1 - travel.0 >= 2.0 * std::f64::consts::PI - 1e-6;
     let mut go = |end: f64| -> Reach {
         let dir = (end - cur).signum();
         let mut prev = cur;
@@ -126,7 +131,7 @@ pub fn sweep(tree: &[JointLink], j: usize, settings: &[f64], n_bodies: usize, hu
         }
         Reach { to: end, hit: None }
     };
-    let (lo, hi) = if all_round { (cur - std::f64::consts::PI, cur + std::f64::consts::PI) } else { (joint.travel.0.min(cur), joint.travel.1.max(cur)) };
+    let (lo, hi) = if all_round { (cur - std::f64::consts::PI, cur + std::f64::consts::PI) } else { (travel.0.min(cur), travel.1.max(cur)) };
     let (down, up) = (go(lo), go(hi));
     let all_round = all_round && down.hit.is_none() && up.hit.is_none();
     Sweep { now, down, up, all_round }
@@ -159,8 +164,12 @@ const RUB_WARN: f64 = 0.04;
 /// a part first goes 5 cm in (the game stops it there: a hit). Parts built 5 cm or more in each
 /// other are left out. `fixed`: per body, it stays put.
 pub fn loop_rubs(tree: &[JointLink], links: &[JointLink], n_bodies: usize, settings: &[f64], hulls: &[Hull], fixed: &[bool], t: usize, group: &[usize]) -> Vec<Rub> {
-    // The other joints between the loops and the fixed body follow, as in `pose::reach`.
-    let loops: Vec<usize> = links.iter().filter(|l| !tree.iter().any(|j| j.comp == l.comp)).flat_map(|l| [l.parent, l.child]).collect();
+    // Only loops inside `group` follow, so unrelated loops elsewhere on the vehicle stay put.
+    let loops: Vec<usize> = links
+        .iter()
+        .filter(|l| !tree.iter().any(|j| j.comp == l.comp) && group.contains(&l.parent) && group.contains(&l.child))
+        .flat_map(|l| [l.parent, l.child])
+        .collect();
     let free: Vec<usize> = crate::pose::above(tree, loops).into_iter().filter(|&i| i != t).collect();
     let mut follow = tree.to_vec();
     for &i in &free {

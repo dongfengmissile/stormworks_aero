@@ -478,3 +478,77 @@ fn slider_and_fixed_offset() {
     let m = mobility(&[slide, hinge(0, 1, V3::ZERO, y)], 2, &[]);
     assert!(m.iter().all(|m| matches!(m, Mobility::Locked { .. })), "{m:?}");
 }
+
+#[test]
+fn independent_dual_pivots_on_one_hull_stay_separate_and_share_sweep() {
+    // Two independent coaxial dual-pivot flaps (bodies 1 and 2) mounted on the same fuselage (0).
+    // Previously `loop_mates` merged both flaps through body 0 into one fake 3-body loop.
+    let z = v3(0.0, 0.0, 1.0);
+    let p1_l = JointLink { comp: 10, half: 11, travel: (-FRAC_PI_2, FRAC_PI_2), ..hinge(0, 1, v3(0.0, 0.0, 0.0), z) };
+    let p1_r = JointLink { comp: 12, half: 13, sign: -1.0, travel: (-FRAC_PI_2, FRAC_PI_2), ..hinge(0, 1, v3(0.0, 0.0, 1.0), -z) };
+    let p2_l = JointLink { comp: 20, half: 21, travel: (-FRAC_PI_2, FRAC_PI_2), ..hinge(0, 2, v3(3.0, 0.0, 0.0), z) };
+    let p2_r = JointLink { comp: 22, half: 23, sign: -1.0, travel: (-FRAC_PI_2, FRAC_PI_2), ..hinge(0, 2, v3(3.0, 0.0, 1.0), -z) };
+    let all = vec![p1_l.clone(), p1_r.clone(), p2_l.clone(), p2_r.clone()];
+    let tree = vec![p1_l.clone(), p2_l.clone()];
+    // Each dual pivot only lists its own coaxial mate, never the other flap's pivots.
+    assert_eq!(super::mobility::loop_mates(&all, 0), vec![1]);
+    assert_eq!(super::mobility::loop_mates(&all, 1), vec![0]);
+    assert_eq!(super::mobility::loop_mates(&all, 2), vec![3]);
+    assert_eq!(super::mobility::loop_mates(&all, 3), vec![2]);
+
+    // Flap 1 has an arm hitting a wall block at +y; flap 2 has an arm passing within 4.7 cm of a
+    // fuselage corner (which would wrongly trigger a loop rub if merged into a 3-body loop).
+    let hulls = vec![
+        Hull::from_solid(1, 1, &cube(v3(1.0, 0.0, 0.0))),
+        Hull::from_solid(0, 0, &cube(v3(0.0, 1.0, 0.0))),
+        block(2, 0, v3(3.0, 0.0, 0.0)),
+        block(3, 2, v3(3.25, 0.0, 0.0)),
+    ];
+    let fixed = vec![true, false, false];
+    let mut r = Report {
+        tree: tree.clone(),
+        all: all.clone(),
+        links: all.clone(),
+        fixed,
+        n_bodies: 3,
+        wanted: vec![0.0; 2],
+        settings: vec![0.0; 2],
+        poses: vec![Pose::IDENTITY; 3],
+        mobility: vec![Mobility::Free; 4],
+        mech_of: vec![usize::MAX, 0, 1],
+        dof: vec![1, 1],
+        hulls,
+        sweeps: None,
+        rubs: Vec::new(),
+    };
+    r.run_check();
+    assert!(r.rubs.is_empty(), "two-body dual pivots must not produce loop-rub warnings: {:?}", r.rubs);
+    // Both coaxial pivots of flap 1 report Hits with the same mirrored sign; both pivots of flap 2 are Free.
+    assert_eq!(r.status(0), Status::Hits);
+    assert_eq!(r.status(1), Status::Hits);
+    assert_eq!(r.status(2), Status::Free);
+    assert_eq!(r.status(3), Status::Free);
+    let comps: Vec<crate::vehicle::Comp> = (0..25)
+        .map(|i| crate::vehicle::Comp {
+            def: format!("p{i}"),
+            pos: [i as i32, 0, 0],
+            rot: crate::vehicle::IDENTITY,
+            mirror: 0,
+            body: match i {
+                1 | 11 | 13 => 1,
+                3 | 21 | 23 => 2,
+                _ => 0,
+            },
+            size: None,
+            power: None,
+            prop: None,
+            wheel_size: None,
+        })
+        .collect();
+    let names = |c: usize| format!("part_{c}");
+    let (_, text_l, st_l) = r.describe(&comps, &names, 10).unwrap();
+    let (_, text_r, st_r) = r.describe(&comps, &names, 12).unwrap();
+    assert_eq!((st_l, st_r), (Status::Hits, Status::Hits));
+    assert_eq!(text_l, text_r, "mirrored coaxial pivots should report the same hit angle");
+    assert!(!text_l.contains("phantom forces"), "dual pivot should report normal sweep hit: {text_l}");
+}

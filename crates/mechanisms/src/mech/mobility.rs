@@ -244,40 +244,82 @@ pub fn mobility_near(tree: &[JointLink], all: &[JointLink], n_bodies: usize, set
     (m, dof)
 }
 
-/// The joints that share a loop with joint `i`: its bodies stay joined without it, and so do theirs.
+/// The joints that share a simple cycle (biconnected component) with joint `i`.
+/// Independent loops meeting at a single body (e.g. multiple dual-pivot doors on the main hull)
+/// stay in separate components.
 pub(super) fn loop_mates(joints: &[JointLink], i: usize) -> Vec<usize> {
-    let joined = |skip: usize, a: usize, b: usize| {
-        let mut seen = vec![a];
-        let mut k = 0;
-        while k < seen.len() {
-            let x = seen[k];
-            k += 1;
-            for (_, j) in joints.iter().enumerate().filter(|(e, _)| *e != skip) {
-                for (p, q) in [(j.parent, j.child), (j.child, j.parent)] {
-                    if p == x && !seen.contains(&q) {
-                        seen.push(q);
-                    }
-                }
-            }
+    let Some(ji) = joints.get(i) else { return Vec::new() };
+    if ji.parent == ji.child {
+        return Vec::new();
+    }
+    let n = joints.iter().map(|j| j.parent.max(j.child) + 1).max().unwrap_or(0);
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (e, j) in joints.iter().enumerate() {
+        if j.parent != j.child {
+            adj[j.parent].push((e, j.child));
+            adj[j.child].push((e, j.parent));
         }
-        seen.contains(&b)
-    };
-    // Bodies of joint i's two-edge-connected group: reached from its parent without any bridge.
-    let bridge = |e: usize| !joined(e, joints[e].parent, joints[e].child);
-    let mut group = vec![joints[i].parent];
-    let mut k = 0;
-    while k < group.len() {
-        let x = group[k];
-        k += 1;
-        for (e, j) in joints.iter().enumerate() {
-            for (p, q) in [(j.parent, j.child), (j.child, j.parent)] {
-                if p == x && !group.contains(&q) && !bridge(e) {
-                    group.push(q);
+    }
+    let mut disc = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut pushed = vec![false; joints.len()];
+    let mut stack = Vec::new();
+    let mut comps = Vec::new();
+    let mut timer = 0usize;
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        u: usize,
+        parent_edge: usize,
+        adj: &[Vec<(usize, usize)>],
+        disc: &mut [usize],
+        low: &mut [usize],
+        pushed: &mut [bool],
+        stack: &mut Vec<usize>,
+        comps: &mut Vec<Vec<usize>>,
+        timer: &mut usize,
+    ) {
+        disc[u] = *timer;
+        low[u] = *timer;
+        *timer += 1;
+        for &(e, v) in &adj[u] {
+            if e == parent_edge {
+                continue;
+            }
+            if disc[v] == usize::MAX {
+                pushed[e] = true;
+                stack.push(e);
+                dfs(v, e, adj, disc, low, pushed, stack, comps, timer);
+                low[u] = low[u].min(low[v]);
+                if low[v] >= disc[u] {
+                    let mut comp = Vec::new();
+                    while let Some(top) = stack.pop() {
+                        comp.push(top);
+                        if top == e {
+                            break;
+                        }
+                    }
+                    comps.push(comp);
                 }
+            } else if !pushed[e] && disc[v] < disc[u] {
+                pushed[e] = true;
+                stack.push(e);
+                low[u] = low[u].min(disc[v]);
             }
         }
     }
-    (0..joints.len()).filter(|&e| e != i && group.contains(&joints[e].parent) && group.contains(&joints[e].child) && !bridge(e)).collect()
+    dfs(ji.parent, usize::MAX, &adj, &mut disc, &mut low, &mut pushed, &mut stack, &mut comps, &mut timer);
+    if !stack.is_empty() {
+        comps.push(std::mem::take(&mut stack));
+    }
+    let mut mates: Vec<usize> = comps
+        .into_iter()
+        .find(|c| c.contains(&i))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&e| e != i)
+        .collect();
+    mates.sort_unstable();
+    mates
 }
 
 /// A basis of the null space of `rows` (each `n` long): the motions every row allows.

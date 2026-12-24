@@ -28,7 +28,7 @@ use crate::state::SELF_MODULE;
 #[cfg(feature = "standalone")]
 const PLUGIN_BUILD_LABEL: &str = env!("MECH_BUILD_STAMP");
 #[cfg(not(feature = "standalone"))]
-const PLUGIN_BUILD_LABEL: &str = "1.2.5";
+const PLUGIN_BUILD_LABEL: &str = "1.2.6";
 
 pub(crate) static MECH_KEY: Bind = Bind::new("Shift");
 pub(crate) static PLAY_KEY: Bind = Bind::new("Space");

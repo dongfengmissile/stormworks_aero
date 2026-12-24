@@ -232,7 +232,7 @@ def stage_mechanisms() -> None:
     (out / "Cargo.toml").write_text(
         '[package]\n'
         'name = "mechanisms"\n'
-        'version = "1.2.5"\n'
+        'version = "1.2.6"\n'
         'edition = "2021"\n\n'
         '[lib]\n'
         'path = "src/lib.rs"\n\n'
