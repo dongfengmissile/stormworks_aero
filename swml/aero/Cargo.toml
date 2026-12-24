@@ -1,0 +1,11 @@
+[package]
+name = "aero"
+version = "1.2.5"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+swml = { path = "../sdk" }
+imgui = { path = "src/third_party/imgui", features = ["tables-api"] }
