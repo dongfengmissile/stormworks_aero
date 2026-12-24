@@ -35,9 +35,21 @@ pub(super) unsafe fn install(base: usize) {
         log_line("body_draw_pipes: address not resolved; moving meshes unbent");
         return;
     }
+    #[cfg(feature = "standalone")]
     match crate::hook::install_rva("body dynamic mesh flex", base, a.body_draw_dynamic, body_draw_dynamic_detour as *mut std::ffi::c_void, &ORIGINAL_BODY_DRAW) {
         Ok(at) => log_line(&format!("body dynamic mesh flex hook installed ({at:#x})")),
         Err(e) => log_line(&format!("{e}; moving meshes unbent")),
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        if let Some(rva) = a.body_draw_dynamic {
+            let at = base + rva;
+            if crate::hook::verify(at, &[]) && swml::hook_address!(at, body_draw_dynamic_detour, ORIGINAL_BODY_DRAW) {
+                log_line(&format!("body dynamic mesh flex hook installed ({at:#x})"));
+                return;
+            }
+        }
+        log_line("body dynamic mesh flex hook failed; moving meshes unbent");
     }
 }
 
@@ -59,7 +71,7 @@ unsafe extern "system" fn body_draw_dynamic_detour(
     a9: usize,
     a10: usize,
 ) -> usize {
-    let Some(orig) = ORIGINAL_BODY_DRAW.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_BODY_DRAW) else { return 0 };
     if stormworks_core::unload::STOP.load(Ordering::Relaxed) || body < PTR_MIN || mat_cur.is_null() || mat_prev.is_null() {
         return orig(body, queue, mat_cur, mat_prev, a5, a6, a7, a8, a9, a10);
     }

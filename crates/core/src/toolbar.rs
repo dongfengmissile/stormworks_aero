@@ -688,7 +688,7 @@ type ToolbarInit = unsafe extern "system" fn(usize, usize);
 static ORIGINAL_INIT: crate::hook::Original<ToolbarInit> = crate::hook::Original::new();
 
 unsafe extern "system" fn toolbar_init_detour(toolbar: usize, ctx: usize) {
-    let Some(orig) = ORIGINAL_INIT.get() else {
+    let Some(orig) = crate::hook::get_orig(&ORIGINAL_INIT) else {
         return;
     };
     orig(toolbar, ctx);
@@ -702,7 +702,7 @@ type EditorEvent = unsafe extern "system" fn(usize, usize, usize, usize, usize, 
 static ORIGINAL_EVENT: crate::hook::Original<EditorEvent> = crate::hook::Original::new();
 
 unsafe extern "system" fn editor_event_detour(editor: usize, a2: usize, a3: usize, a4: usize, a5: usize, id: usize) -> u8 {
-    let Some(orig) = ORIGINAL_EVENT.get() else {
+    let Some(orig) = crate::hook::get_orig(&ORIGINAL_EVENT) else {
         return 0;
     };
     let r = orig(editor, a2, a3, a4, a5, id);
@@ -717,7 +717,7 @@ static ORIGINAL_MOUSE: crate::hook::Original<MouseButton> = crate::hook::Origina
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn mouse_button_detour(editor: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, button: usize, action: usize) -> u8 {
-    let Some(orig) = ORIGINAL_MOUSE.get() else {
+    let Some(orig) = crate::hook::get_orig(&ORIGINAL_MOUSE) else {
         return 0;
     };
     let r = orig(editor, a2, a3, a4, a5, a6, button, action);
@@ -782,11 +782,28 @@ pub unsafe fn on_tick(editor: usize) {
 pub unsafe fn install(plugin: Plugin) -> Result<(), String> {
     let base = MODULE_BASE.load(Ordering::SeqCst);
     let a = crate::addrs::get();
+    #[cfg(feature = "standalone")]
     crate::hook::install_group(base, &[
         ("toolbar init", a.toolbar_init, toolbar_init_detour as *mut std::ffi::c_void, ORIGINAL_INIT.slot()),
         ("editor event", a.editor_event, editor_event_detour as *mut std::ffi::c_void, ORIGINAL_EVENT.slot()),
         ("editor mouse button", a.editor_mouse_button, mouse_button_detour as *mut std::ffi::c_void, ORIGINAL_MOUSE.slot()),
     ]).map_err(|e| format!("{e}; no toolbar buttons"))?;
+    #[cfg(not(feature = "standalone"))]
+    {
+        let (Some(r1), Some(r2), Some(r3)) = (a.toolbar_init, a.editor_event, a.editor_mouse_button) else {
+            return Err("toolbar hooks: address not resolved; no toolbar buttons".into());
+        };
+        let mut installed = Vec::new();
+        let ok = swml::hook_address!(base + r1, toolbar_init_detour, ORIGINAL_INIT) && { installed.push(base + r1); true }
+            && swml::hook_address!(base + r2, editor_event_detour, ORIGINAL_EVENT) && { installed.push(base + r2); true }
+            && swml::hook_address!(base + r3, mouse_button_detour, ORIGINAL_MOUSE) && { installed.push(base + r3); true };
+        if !ok {
+            for at in installed.into_iter().rev() {
+                let _ = swml::hooks::unhook(at);
+            }
+            return Err("toolbar hooks install failed; no toolbar buttons".into());
+        }
+    }
     let _ = PLUGIN.set(plugin);
     log_line("toolbar hooks installed");
     Ok(())

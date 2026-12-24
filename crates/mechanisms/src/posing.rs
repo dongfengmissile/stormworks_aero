@@ -41,11 +41,28 @@ pub(crate) type RenderScene = unsafe extern "system" fn(usize, usize, usize, usi
 pub(crate) static ORIGINAL_RENDER_SCENE: stormworks_core::hook::Original<RenderScene> = stormworks_core::hook::Original::new();
 
 pub(crate) unsafe extern "system" fn render_scene_detour(editor: usize, a2: usize, a3: usize, a4: usize, a5: usize) {
-    let Some(original) = ORIGINAL_RENDER_SCENE.get() else { return };
+    let Some(original) = crate::hook::get_orig(&ORIGINAL_RENDER_SCENE) else { return };
     let saved = std::panic::catch_unwind(|| pose_bodies(editor)).unwrap_or_default();
     original(editor, a2, a3, a4, a5);
     for (at, m) in saved {
         std::ptr::copy_nonoverlapping(m.as_ptr(), at as *mut u32, 16);
+    }
+}
+
+pub(crate) unsafe fn install_hook(base: usize, rva: Option<usize>) -> Result<(), String> {
+    #[cfg(feature = "standalone")]
+    {
+        crate::hook::install_rva("editor scene draw", base, rva, render_scene_detour as *mut std::ffi::c_void, &ORIGINAL_RENDER_SCENE).map(|_| ())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let Some(rva) = rva else { return Err("editor scene draw: address not resolved".into()) };
+        let at = base + rva;
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, render_scene_detour, ORIGINAL_RENDER_SCENE) {
+            Ok(())
+        } else {
+            Err(format!("editor scene draw hook failed at {at:#x}"))
+        }
     }
 }
 

@@ -18,6 +18,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
 use crate::logging::log_line;
@@ -80,16 +81,34 @@ pub unsafe fn install() {
     };
     let at = crate::state::MODULE_BASE.load(Ordering::SeqCst) + rva;
     // Batches the paint's draws (`draw_elements_detour`); without it each run is its own draw.
-    let gl32 = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
-    let de = if gl32.is_null() { None } else { GetProcAddress(gl32, c"glDrawElements".as_ptr().cast()) };
-    if let Some(de) = de {
-        if let Err(e) = crate::hook::install("glDrawElements", de as usize, &[], draw_elements_detour as *mut std::ffi::c_void, &ORIGINAL_DRAW_ELEMENTS) {
-            log_line(&e);
+    #[cfg(feature = "standalone")]
+    {
+        let gl32 = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
+        let de = if gl32.is_null() { None } else { GetProcAddress(gl32, c"glDrawElements".as_ptr().cast()) };
+        if let Some(de) = de {
+            if let Err(e) = crate::hook::install("glDrawElements", de as usize, &[], draw_elements_detour as *mut std::ffi::c_void, &ORIGINAL_DRAW_ELEMENTS) {
+                log_line(&e);
+            } else {
+                DRAW_ELEMENTS_HOOKED.store(true, Ordering::Relaxed);
+            }
+        }
+        match crate::hook::install("block paint", at, &[], chunk_draw_detour as *mut std::ffi::c_void, &ORIGINAL) {
+            Ok(()) => log_line(&format!("block paint hook installed ({at:#x})")),
+            Err(e) => log_line(&e),
         }
     }
-    match crate::hook::install("block paint", at, &[], chunk_draw_detour as *mut std::ffi::c_void, &ORIGINAL) {
-        Ok(()) => log_line(&format!("block paint hook installed ({at:#x})")),
-        Err(e) => log_line(&e),
+    #[cfg(not(feature = "standalone"))]
+    {
+        if swml::hook_export!("opengl32.dll", "glDrawElements", draw_elements_detour, ORIGINAL_DRAW_ELEMENTS) {
+            DRAW_ELEMENTS_HOOKED.store(true, Ordering::Relaxed);
+        } else {
+            log_line("glDrawElements hook failed");
+        }
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, chunk_draw_detour, ORIGINAL) {
+            log_line(&format!("block paint hook installed ({at:#x})"));
+        } else {
+            log_line(&format!("block paint hook failed ({at:#x})"));
+        }
     }
 }
 
@@ -188,7 +207,7 @@ pub unsafe extern "system" fn rocket_draw_detour(
     a9: usize,
     a10: usize,
 ) -> usize {
-    class_draw(ORIGINAL_ROCKET_DRAW.get(), c, q, ma, mb, a5, a6, a7, a8, a9, a10)
+    class_draw(crate::hook::get_orig(&ORIGINAL_ROCKET_DRAW), c, q, ma, mb, a5, a6, a7, a8, a9, a10)
 }
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "system" fn rudder_draw_detour(
@@ -203,7 +222,40 @@ pub unsafe extern "system" fn rudder_draw_detour(
     a9: usize,
     a10: usize,
 ) -> usize {
-    class_draw(ORIGINAL_RUDDER_DRAW.get(), c, q, ma, mb, a5, a6, a7, a8, a9, a10)
+    class_draw(crate::hook::get_orig(&ORIGINAL_RUDDER_DRAW), c, q, ma, mb, a5, a6, a7, a8, a9, a10)
+}
+
+/// Installs the rocket and rudder class draw tint hooks.
+pub unsafe fn install_tint_hooks(base: usize) {
+    let a = crate::addrs::get();
+    #[cfg(feature = "standalone")]
+    for (name, rva, detour, orig) in [
+        ("solid_rocket_draw", a.solid_rocket_draw, rocket_draw_detour as *mut std::ffi::c_void, &ORIGINAL_ROCKET_DRAW),
+        ("rudder_draw", a.rudder_draw, rudder_draw_detour as *mut std::ffi::c_void, &ORIGINAL_RUDDER_DRAW),
+    ] {
+        if let Err(e) = crate::hook::install_rva(name, base, rva, detour, orig) {
+            log_line(&format!("{e}; its moving mesh is not painted"));
+        }
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        if let Some(rva) = a.solid_rocket_draw {
+            let at = base + rva;
+            if !(crate::hook::verify(at, &[]) && swml::hook_address!(at, rocket_draw_detour, ORIGINAL_ROCKET_DRAW)) {
+                log_line(&format!("solid_rocket_draw hook failed at {at:#x}; its moving mesh is not painted"));
+            }
+        } else {
+            log_line("solid_rocket_draw: address not resolved; its moving mesh is not painted");
+        }
+        if let Some(rva) = a.rudder_draw {
+            let at = base + rva;
+            if !(crate::hook::verify(at, &[]) && swml::hook_address!(at, rudder_draw_detour, ORIGINAL_RUDDER_DRAW)) {
+                log_line(&format!("rudder_draw hook failed at {at:#x}; its moving mesh is not painted"));
+            }
+        } else {
+            log_line("rudder_draw: address not resolved; its moving mesh is not painted");
+        }
+    }
 }
 
 thread_local! {
@@ -223,6 +275,7 @@ static IBO_BITS: [[AtomicU64; 64]; 2] = [const { [const { AtomicU64::new(0) }; 6
 type DrawElements = unsafe extern "system" fn(u32, i32, u32, *const c_void);
 type MultiDrawElements = unsafe extern "system" fn(u32, *const i32, u32, *const *const c_void, i32);
 pub static ORIGINAL_DRAW_ELEMENTS: crate::hook::Original<DrawElements> = crate::hook::Original::new();
+static DRAW_ELEMENTS_HOOKED: AtomicBool = AtomicBool::new(false);
 /// Off once a batched draw did not reach `glDrawElements`: each run is then drawn on its own.
 static BATCH_OK: AtomicBool = AtomicBool::new(true);
 
@@ -230,7 +283,7 @@ static BATCH_OK: AtomicBool = AtomicBool::new(true);
 /// draw call (its state and uniforms set) draws all of them in one `glMultiDrawElements`, from
 /// the same base offset the game used for its own first index.
 pub unsafe extern "system" fn draw_elements_detour(mode: u32, count: i32, ty: u32, indices: *const c_void) {
-    let Some(orig) = ORIGINAL_DRAW_ELEMENTS.get() else { return };
+    let Some(orig) = crate::hook::get_orig(&ORIGINAL_DRAW_ELEMENTS) else { return };
     let (firsts, counts, n) = MULTI.with(|m| m.get());
     let multi = if n == 0 { None } else { gl().and_then(|g| g.multi_draw_elements) };
     let Some(multi) = multi else {
@@ -416,6 +469,7 @@ pub struct Gl {
 
 /// An OpenGL entry point: an opengl32 export, else from `wglGetProcAddress` (needs a current context).
 pub fn gl_proc(name: &std::ffi::CStr) -> Option<usize> {
+    #[cfg(feature = "standalone")]
     unsafe {
         let module = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
         if module.is_null() {
@@ -427,6 +481,11 @@ pub fn gl_proc(name: &std::ffi::CStr) -> Option<usize> {
         let wgl = GetProcAddress(module, c"wglGetProcAddress".as_ptr().cast())?;
         let wgl: unsafe extern "system" fn(*const u8) -> usize = std::mem::transmute(wgl);
         let p = wgl(name.as_ptr().cast()); // small sentinels mean "unknown"
+        (p > 0x10000).then_some(p)
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let p = swml::gl::function(name.to_str().ok()?) as usize;
         (p > 0x10000).then_some(p)
     }
 }
@@ -534,7 +593,7 @@ pub unsafe extern "system" fn chunk_draw_detour(
     a15: usize,
     wire: u8,
 ) {
-    let Some(orig) = ORIGINAL.get() else { return };
+    let Some(orig) = crate::hook::get_orig(&ORIGINAL) else { return };
     // A tinted moving mesh (`class_draw`): its colour, forced over the texture.
     if c1 == c2 && c2 == c3 && c1 & 0xFF00_0000 == TINT_MARK {
         let c = c1 | 0xFF00_0000;
@@ -687,7 +746,7 @@ unsafe fn paint(
     }
     // Batched, a mesh costs a draw per colour whatever its run count; one by one, runs are rationed.
     // `wire` makes the game draw twice per call, and only the first would take the batch.
-    let batched = wire == 0 && ORIGINAL_DRAW_ELEMENTS.get().is_some();
+    let batched = wire == 0 && DRAW_ELEMENTS_HOOKED.load(Ordering::Relaxed);
     let total: usize = runs.iter().map(|g| g.firsts.len()).sum();
     if !(batched && BATCH_OK.load(Ordering::Relaxed)) && FRAME_RUNS.fetch_add(total as u32, Ordering::Relaxed) >= MAX_RUNS_PER_FRAME {
         return;

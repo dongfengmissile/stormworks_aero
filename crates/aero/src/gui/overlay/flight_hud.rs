@@ -383,7 +383,7 @@ fn interp(prev: &[f64; 16], cur: &[f64; 16], alpha: f32) -> [f64; 16] {
     let rel = |m: &[f64; 16]| -> [f32; 16] { std::array::from_fn(|k| (if (12..15).contains(&k) { m[k] - t[k - 12] } else { m[k] }) as f32) };
     let (p, c) = (rel(prev), rel(cur));
     let mut out = [0f32; 16];
-    match crate::game::drawcap::ORIGINAL.get().or_else(|| crate::game::flight::MATRIX_INTERP.get().copied()) {
+    match stormworks_core::hook::get_orig(&crate::game::drawcap::ORIGINAL).or_else(|| crate::game::flight::MATRIX_INTERP.get().copied()) {
         Some(f) => unsafe { f(p.as_ptr(), c.as_ptr(), alpha, out.as_mut_ptr()) },
         None => out = std::array::from_fn(|k| p[k] + (c[k] - p[k]) * alpha),
     }

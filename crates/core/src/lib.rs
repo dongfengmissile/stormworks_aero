@@ -47,7 +47,7 @@ pub mod unload;
 pub mod host;
 #[cfg(windows)]
 pub mod plugin;
-#[cfg(all(windows, feature = "bind"))]
+#[cfg(all(windows, any(feature = "bind", not(feature = "standalone"))))]
 pub mod bind;
-#[cfg(all(windows, feature = "bind"))]
+#[cfg(all(windows, any(feature = "bind", not(feature = "standalone"))))]
 pub mod overlay;

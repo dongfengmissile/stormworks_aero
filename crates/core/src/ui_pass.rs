@@ -141,7 +141,7 @@ type UiRootDraw = unsafe extern "system" fn(usize, usize);
 static ORIGINAL: crate::hook::Original<UiRootDraw> = crate::hook::Original::new();
 
 unsafe extern "system" fn ui_root_draw_detour(ui_root: usize, gl_ctx: usize) {
-    let Some(orig) = ORIGINAL.get() else { return };
+    let Some(orig) = crate::hook::get_orig(&ORIGINAL) else { return };
     let _ = std::panic::catch_unwind(|| {
         let _fault = crate::fault::enter(crate::fault::stage::OVERLAY_RENDER);
         pre_ui(ui_root);
@@ -155,5 +155,20 @@ pub unsafe fn install(workbench: Option<PreUiFn>, flight: Option<PreUiFn>) -> Re
     let _ = WORKBENCH_CB.set(workbench);
     let _ = FLIGHT_CB.set(flight);
     let base = MODULE_BASE.load(Ordering::SeqCst);
-    crate::hook::install_rva("ui_root_draw", base, crate::addrs::get().ui_root_draw, ui_root_draw_detour as *mut std::ffi::c_void, &ORIGINAL).map(|_| ())
+    #[cfg(feature = "standalone")]
+    {
+        crate::hook::install_rva("ui_root_draw", base, crate::addrs::get().ui_root_draw, ui_root_draw_detour as *mut std::ffi::c_void, &ORIGINAL).map(|_| ())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let Some(rva) = crate::addrs::get().ui_root_draw else {
+            return Err("ui_root_draw: address not resolved".into());
+        };
+        let at = base + rva;
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, ui_root_draw_detour, ORIGINAL) {
+            Ok(())
+        } else {
+            Err(format!("ui_root_draw hook failed at {at:#x}"))
+        }
+    }
 }

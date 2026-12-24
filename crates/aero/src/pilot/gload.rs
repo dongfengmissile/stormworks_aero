@@ -393,7 +393,7 @@ static O_APPLY_SEAT_INPUT: stormworks_core::hook::Original<ApplySeatInput> = sto
 /// no buttons (so no trim change, hotkey or trigger) and no axes, and the seat's smoothed axes
 /// cleared, so its outputs are the trim alone. Recovering: the live axes scaled down.
 unsafe extern "system" fn apply_seat_input_detour(player: usize, seat: usize, a3: usize, a4: usize) -> usize {
-    let Some(orig) = O_APPLY_SEAT_INPUT.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&O_APPLY_SEAT_INPUT) else { return 0 };
     let state = if seat != 0 && ptr_ok(seat, OFF_SEAT_RAW + 32) { char_id_of(player).and_then(applied) } else { None };
     let Some(s) = state.filter(|s| s.out || s.control < 0.999) else { return orig(player, seat, a3, a4) };
     if !s.out {
@@ -423,7 +423,7 @@ static O_DETACH: stormworks_core::hook::Original<DetachFromSeat> = stormworks_co
 /// `sim_apply_detach_character_from_seat(.., peer, char_id, ..)`, every machine: an unconscious
 /// pilot does not leave the seat.
 unsafe extern "system" fn detach_detour(a1: usize, a2: usize, peer: usize, char_id: u32, a5: usize) -> usize {
-    let Some(orig) = O_DETACH.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&O_DETACH) else { return 0 };
     if applied(char_id).is_some_and(|s| s.out) {
         return 0;
     }
@@ -439,7 +439,7 @@ const ACTION_TOGGLE_MAP: i32 = 0x6F;
 /// `sim_on_key_event(.., action, state)`: this machine's player presses nothing while out cold,
 /// except toggling the map.
 unsafe extern "system" fn key_event_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, action: i32, state: i32) -> usize {
-    let Some(orig) = O_KEY_EVENT.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&O_KEY_EVENT) else { return 0 };
     if state != 0 && action != ACTION_TOGGLE_MAP && LOCAL_OUT.load(Ordering::Relaxed) && now_ms().saturating_sub(LOCAL_OUT_MS.load(Ordering::Relaxed)) <= STALE_MS {
         return 0;
     }
@@ -453,7 +453,7 @@ static O_PLAYER_HEALTH: stormworks_core::hook::Original<PlayerHealth> = stormwor
 /// player add the g damage as a health rate (the game zeroes it after each tick, and syncs the
 /// result to clients). Only runs with the game's player damage on.
 unsafe extern "system" fn player_health_detour(a1: usize, a2: usize, a3: usize, a4: usize, player: usize, a6: usize, a7: usize) -> usize {
-    let Some(orig) = O_PLAYER_HEALTH.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&O_PLAYER_HEALTH) else { return 0 };
     if !crate::game::flight::net_client() && ptr_ok(player + OFF_PLAYER_DAMAGE_RATE, 4) {
         if let Some(s) = char_id_of(player).and_then(applied).filter(|s| s.damage > 0.0) {
             // The game's one other writer (a -1200 hp/s kill) must not be softened.
@@ -487,7 +487,7 @@ static O_VIEW_PUBLISH: stormworks_core::hook::Original<ViewPublish> = stormworks
 /// `view_slot_reset_destroy_old(slot, view)`: build_frame publishing this tick's view to the
 /// render thread. Our vision goes into its vignette and desaturation first.
 unsafe extern "system" fn view_publish_detour(slot: usize, view: usize) -> usize {
-    let Some(orig) = O_VIEW_PUBLISH.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&O_VIEW_PUBLISH) else { return 0 };
     let s = BUILDING.load(Ordering::Relaxed);
     if s != 0 && slot == s + OFF_SIM_VIEW_SLOT && view != 0 && ptr_ok(view + OFF_VIEW_VIGNETTE_RGBA, 4) {
         edit_view(view);
@@ -526,23 +526,56 @@ unsafe fn edit_view(view: usize) {
 /// # Safety
 /// Hooks the game.
 pub(crate) unsafe fn install() {
-    use crate::hook::install_rva;
-    use std::ffi::c_void;
     let base = MODULE_BASE.load(Ordering::SeqCst);
     let a = stormworks_core::addrs::get();
-    let results = [
-        ("seat input", install_rva("player_apply_input_to_seat", base, a.apply_seat_input, apply_seat_input_detour as *mut c_void, &O_APPLY_SEAT_INPUT), "G-LOC does not cut a pilot's controls"),
-        ("leave seat", install_rva("sim_apply_detach_character_from_seat", base, a.detach_from_seat, detach_detour as *mut c_void, &O_DETACH), "an unconscious pilot can leave the seat"),
-        ("keys", install_rva("sim_on_key_event", base, a.key_event, key_event_detour as *mut c_void, &O_KEY_EVENT), "keys work while unconscious"),
-        ("health", install_rva("character_tick_player_health", base, a.player_health, player_health_detour as *mut c_void, &O_PLAYER_HEALTH), "no g damage"),
-        ("view", install_rva("view_slot_reset_destroy_old", base, a.view_publish, view_publish_detour as *mut c_void, &O_VIEW_PUBLISH), "no g vision effects"),
-    ];
-    let mut ok = Vec::new();
-    for (name, r, lost) in results {
-        match r {
-            Ok(_) => ok.push(name),
-            Err(e) => log_line(&format!("{e}; {lost}")),
+    #[cfg(feature = "standalone")]
+    {
+        use crate::hook::install_rva;
+        use std::ffi::c_void;
+        let results = [
+            ("seat input", install_rva("player_apply_input_to_seat", base, a.apply_seat_input, apply_seat_input_detour as *mut c_void, &O_APPLY_SEAT_INPUT), "G-LOC does not cut a pilot's controls"),
+            ("leave seat", install_rva("sim_apply_detach_character_from_seat", base, a.detach_from_seat, detach_detour as *mut c_void, &O_DETACH), "an unconscious pilot can leave the seat"),
+            ("keys", install_rva("sim_on_key_event", base, a.key_event, key_event_detour as *mut c_void, &O_KEY_EVENT), "keys work while unconscious"),
+            ("health", install_rva("character_tick_player_health", base, a.player_health, player_health_detour as *mut c_void, &O_PLAYER_HEALTH), "no g damage"),
+            ("view", install_rva("view_slot_reset_destroy_old", base, a.view_publish, view_publish_detour as *mut c_void, &O_VIEW_PUBLISH), "no g vision effects"),
+        ];
+        let mut ok = Vec::new();
+        for (name, r, lost) in results {
+            match r {
+                Ok(_) => ok.push(name),
+                Err(e) => log_line(&format!("{e}; {lost}")),
+            }
         }
+        log_line(&format!("g-force hooks installed: {}", ok.join(", ")));
     }
-    log_line(&format!("g-force hooks installed: {}", ok.join(", ")));
+    #[cfg(not(feature = "standalone"))]
+    {
+        let mut ok = Vec::new();
+        if a.apply_seat_input.is_some_and(|r| crate::hook::verify(base + r, &[]) && swml::hook_address!(base + r, apply_seat_input_detour, O_APPLY_SEAT_INPUT)) {
+            ok.push("seat input");
+        } else {
+            log_line("player_apply_input_to_seat hook failed; G-LOC does not cut a pilot's controls");
+        }
+        if a.detach_from_seat.is_some_and(|r| crate::hook::verify(base + r, &[]) && swml::hook_address!(base + r, detach_detour, O_DETACH)) {
+            ok.push("leave seat");
+        } else {
+            log_line("sim_apply_detach_character_from_seat hook failed; an unconscious pilot can leave the seat");
+        }
+        if a.key_event.is_some_and(|r| crate::hook::verify(base + r, &[]) && swml::hook_address!(base + r, key_event_detour, O_KEY_EVENT)) {
+            ok.push("keys");
+        } else {
+            log_line("sim_on_key_event hook failed; keys work while unconscious");
+        }
+        if a.player_health.is_some_and(|r| crate::hook::verify(base + r, &[]) && swml::hook_address!(base + r, player_health_detour, O_PLAYER_HEALTH)) {
+            ok.push("health");
+        } else {
+            log_line("character_tick_player_health hook failed; no g damage");
+        }
+        if a.view_publish.is_some_and(|r| crate::hook::verify(base + r, &[]) && swml::hook_address!(base + r, view_publish_detour, O_VIEW_PUBLISH)) {
+            ok.push("view");
+        } else {
+            log_line("view_slot_reset_destroy_old hook failed; no g vision effects");
+        }
+        log_line(&format!("g-force hooks installed: {}", ok.join(", ")));
+    }
 }

@@ -134,7 +134,8 @@ vec2 density(vec3 q) {
     // The shock's line wavers a little along the span, and is a few percent of the chord deep.
     float sp0 = f_par2.z + er;
     vec2 st = station(x, f_par.w + 0.05 * (noise(vec2(sp0 * 0.7, 3.1)) - 0.5));
-    float col = st.x * min(x * 16.0, 1.0) * exp(-max(x - 0.9375, 0.0) * c / max(f_par2.w, 0.01));
+    float tail_fade = f_par3.y > 0.0 ? 1.0 - smoothstep(0.55 * f_par3.y, f_par3.y, aft) : 1.0;
+    float col = st.x * min(x * 16.0, 1.0) * exp(-max(x - 0.9375, 0.0) * c / max(f_par2.w, 0.01)) * tail_fade;
     // Above the highest lumps there (most of the box, where it rises over the wake): nothing,
     // before the noise, which is most of the cost.
     float l0 = 4.0 * max(st.y, 0.005) * mix(0.3, 1.0, tip);

@@ -2,9 +2,8 @@
 
 #[cfg(all(feature = "standalone", feature = "swml"))]
 compile_error!("enable either `standalone` or `swml`, not both");
-#[cfg(not(any(feature = "standalone", feature = "swml")))]
-compile_error!("enable either `standalone` or `swml`");
 
+#[cfg(feature = "standalone")]
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -13,15 +12,21 @@ use std::thread;
 
 use stormworks_core::host;
 use stormworks_core::plugin::{appdata, disabled, exe_dir};
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::Foundation::HINSTANCE;
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 
 use crate::logging::log_line;
 use crate::offsets::GAME_BUILD_LABEL;
+#[cfg(feature = "standalone")]
 use crate::state::SELF_MODULE;
 
 /// Compile-time stamp of THIS binary, logged at bootstrap: tells which DLL the game loaded.
+#[cfg(feature = "standalone")]
 const PLUGIN_BUILD_LABEL: &str = env!("AERO_BUILD_STAMP");
+#[cfg(not(feature = "standalone"))]
+const PLUGIN_BUILD_LABEL: &str = "1.2.5";
 
 static TOOLBAR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn toolbar_disabled() -> bool {
@@ -66,6 +71,9 @@ fn bootstrap() -> bool {
         let game = exe_dir().unwrap_or_else(|| plugin_dir.clone());
         let _ = crate::game::flight::PATHS.set((game, appdata()));
         crate::settings::load();
+        crate::settings::install_keys();
+        #[cfg(not(feature = "standalone"))]
+        crate::game::mechlink::install();
     }
     if disabled(&plugin_dir, "aero_disable_flight", "AERO_NO_FLIGHT") {
         log_line("in-game flight forces disabled by request (aero_disable_flight / AERO_NO_FLIGHT)");
@@ -162,7 +170,7 @@ fn start_overlay(game: PathBuf, appdata: PathBuf) {
     stormworks_core::unload::OVERLAY_UP.store(true, Ordering::SeqCst);
 }
 
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 fn start_overlay(game: PathBuf, appdata: PathBuf) {
     let overlay = crate::gui::overlay::Overlay::new(game, appdata);
     match stormworks_core::host::swml::install_overlay(overlay) {
@@ -206,37 +214,32 @@ mod standalone {
     }
 }
 
-/// Native SWML entry point (omitted from `standalone` builds).
-#[cfg(feature = "swml")]
-mod swml {
-    use std::ffi::c_void;
+/// Official SWML Rust template entry point (`api = 4`, `pub static PARTS`).
+#[cfg(not(feature = "standalone"))]
+pub use swml_entry::PARTS;
 
+#[cfg(not(feature = "standalone"))]
+mod swml_entry {
     use super::bootstrap;
 
-    /// # Safety
-    /// Called once by SWML with its API table and this mod's handle.
-    #[no_mangle]
-    pub unsafe extern "C" fn swml_mod_init(api: *const stormworks_core::host::swml::Api, module: *mut c_void) -> std::ffi::c_int {
-        stormworks_core::host::swml::init(api, module, bootstrap)
-    }
+    pub static PARTS: &[swml::Part] = &[
+        swml::Part::new(c"aero", bootstrap).on(swml::Side::Client),
+    ];
 }
 
+#[cfg(feature = "standalone")]
 #[no_mangle]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     const DLL_PROCESS_DETACH: u32 = 0;
-    #[cfg(feature = "standalone")]
     if reason == DLL_PROCESS_DETACH {
         crate::fault::note_detach(!reserved.is_null());
     }
-    #[cfg(not(feature = "standalone"))]
-    let _ = (DLL_PROCESS_DETACH, reserved);
     if reason == DLL_PROCESS_ATTACH {
         unsafe {
             let _ = DisableThreadLibraryCalls(module);
         }
         SELF_MODULE.store(module as usize, Ordering::SeqCst);
-        #[cfg(feature = "standalone")]
         standalone::on_attach();
     }
     1

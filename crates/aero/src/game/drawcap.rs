@@ -18,6 +18,22 @@ use crate::offsets::OFF_SIM_FRAME;
 pub(crate) type MatrixInterp = unsafe extern "system" fn(*const f32, *const f32, f32, *mut f32);
 pub(crate) static ORIGINAL: stormworks_core::hook::Original<MatrixInterp> = stormworks_core::hook::Original::new();
 
+pub(crate) unsafe fn install(base: usize, rva: usize) -> Result<(), String> {
+    #[cfg(feature = "standalone")]
+    {
+        crate::hook::install_rva("draw capture", base, Some(rva), interp_detour as *mut std::ffi::c_void, &ORIGINAL).map(|_| ())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let at = base + rva;
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, interp_detour, ORIGINAL) {
+            Ok(())
+        } else {
+            Err(format!("draw capture hook failed at {at:#x}"))
+        }
+    }
+}
+
 /// Bodies to look for, published by the overlay (arrows) and the effects (`fx::draw`).
 pub(crate) static TRACK: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub(crate) static TRACK_FX: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -147,7 +163,7 @@ fn err(item: &[f32; 16], origin: &[f64; 3], m: &[f64; 16]) -> f64 {
 }
 
 pub(crate) unsafe extern "system" fn interp_detour(prev: *const f32, cur: *const f32, alpha: f32, out: *mut f32) {
-    let Some(original) = ORIGINAL.get() else { return };
+    let Some(original) = stormworks_core::hook::get_orig(&ORIGINAL) else { return };
     original(prev, cur, alpha, out);
     if !IN_DRAW.with(|d| d.get()) || prev.is_null() || cur.is_null() || out.is_null() {
         return;

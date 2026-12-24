@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+#[cfg(not(feature = "standalone"))]
+use crate::host::win32_min::GetModuleFileNameW;
 
 /// Kill switch: `<dir>/<marker>` file or `<env>=1`, so a crash can be bisected without a rebuild.
 pub fn disabled(dir: &Path, marker: &str, env: &str) -> bool {

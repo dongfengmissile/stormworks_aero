@@ -17,12 +17,76 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+#[cfg(feature = "standalone")]
 use serde_json::Value;
+#[cfg(not(feature = "standalone"))]
+use swml::json::Value;
+
+#[cfg(feature = "standalone")]
+mod jv {
+    use super::Value;
+    pub fn parse(b: &[u8]) -> Result<Value, String> {
+        serde_json::from_slice(b).map_err(|e| e.to_string())
+    }
+    pub fn key<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+        v.get(k)
+    }
+    pub fn idx<'a>(v: &'a Value, i: usize) -> Option<&'a Value> {
+        v.get(i)
+    }
+    pub fn as_u64(v: &Value) -> Option<u64> {
+        v.as_u64()
+    }
+    pub fn as_f64(v: &Value) -> Option<f64> {
+        v.as_f64()
+    }
+    pub fn as_str(v: &Value) -> Option<&str> {
+        v.as_str()
+    }
+    pub fn as_bool(v: &Value) -> Option<bool> {
+        v.as_bool()
+    }
+    pub fn as_array(v: &Value) -> Option<&[Value]> {
+        v.as_array().map(|a| a.as_slice())
+    }
+}
+
+#[cfg(not(feature = "standalone"))]
+mod jv {
+    use super::Value;
+    pub fn parse(b: &[u8]) -> Result<Value, String> {
+        let s = std::str::from_utf8(b).map_err(|e| e.to_string())?;
+        swml::json::parse(s).map_err(|e| e.to_string())
+    }
+    pub fn key<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+        v.get(k)
+    }
+    pub fn idx<'a>(v: &'a Value, i: usize) -> Option<&'a Value> {
+        v.at(i)
+    }
+    pub fn as_u64(v: &Value) -> Option<u64> {
+        let n = v.as_f64()?;
+        (n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64).then_some(n as u64)
+    }
+    pub fn as_f64(v: &Value) -> Option<f64> {
+        v.as_f64()
+    }
+    pub fn as_str(v: &Value) -> Option<&str> {
+        v.as_str()
+    }
+    pub fn as_bool(v: &Value) -> Option<bool> {
+        v.as_bool()
+    }
+    pub fn as_array(v: &Value) -> Option<&[Value]> {
+        v.as_array()
+    }
+}
 
 use super::m::*;
 use super::shape::{Mesh, Rgba};
 
 /// The files, by the name their pieces are looked up under (`<file>/<piece>`).
+#[cfg(feature = "standalone")]
 const FILES: [(&str, &[u8]); 5] = [
     ("common", include_bytes!("../../../assets/hubs/common.glb")),
     ("swash", include_bytes!("../../../assets/hubs/swash.glb")),
@@ -30,6 +94,8 @@ const FILES: [(&str, &[u8]); 5] = [
     ("teeter", include_bytes!("../../../assets/hubs/teeter.glb")),
     ("hingeless", include_bytes!("../../../assets/hubs/hingeless.glb")),
 ];
+#[cfg(not(feature = "standalone"))]
+const FILE_NAMES: [&str; 5] = ["common", "swash", "hinged", "teeter", "hingeless"];
 
 /// One part: triangles in its own frame and its marks.
 #[derive(Clone, Debug, Default)]
@@ -127,6 +193,7 @@ pub fn library() -> &'static HashMap<String, Piece> {
     static LIB: OnceLock<HashMap<String, Piece>> = OnceLock::new();
     LIB.get_or_init(|| {
         let mut all = HashMap::new();
+        #[cfg(feature = "standalone")]
         for (file, bytes) in FILES {
             match parse(bytes) {
                 Ok(pieces) => {
@@ -136,6 +203,21 @@ pub fn library() -> &'static HashMap<String, Piece> {
                 }
                 Err(e) => {
                     debug_assert!(false, "hub asset {file}.glb: {e}");
+                }
+            }
+        }
+        #[cfg(not(feature = "standalone"))]
+        for file in FILE_NAMES {
+            if let Some(bytes) = swml::assets::read(&format!("hubs/{file}.glb")) {
+                match parse(&bytes) {
+                    Ok(pieces) => {
+                        for (name, p) in pieces {
+                            all.insert(format!("{file}/{name}"), p);
+                        }
+                    }
+                    Err(e) => {
+                        debug_assert!(false, "hub asset {file}.glb: {e}");
+                    }
                 }
             }
         }
@@ -168,24 +250,25 @@ pub fn parse(b: &[u8]) -> Result<Vec<(String, Piece)>, String> {
     if jtype != 0x4E4F_534A {
         return Err("first chunk is not JSON".into());
     }
-    let json: Value = serde_json::from_slice(b.get(20..20 + jlen).ok_or("truncated JSON")?).map_err(|e| e.to_string())?;
+    let json: Value = jv::parse(b.get(20..20 + jlen).ok_or("truncated JSON")?)?;
     let mut bin: &[u8] = &[];
     let o = 20 + jlen;
     if o + 8 <= b.len() && rd(o + 4)? == 0x004E_4942 {
         bin = b.get(o + 8..o + 8 + rd(o)?).ok_or("truncated BIN")?;
     }
     let d = Doc { j: &json, bin };
-    let nodes = json["nodes"].as_array().cloned().unwrap_or_default();
+    let nodes = jv::key(&json, "nodes").and_then(jv::as_array).unwrap_or(&[]);
     let mut child = vec![false; nodes.len()];
-    for n in &nodes {
-        for c in n["children"].as_array().into_iter().flatten() {
-            if let Some(c) = c.as_u64().and_then(|c| child.get_mut(c as usize)) {
+    for n in nodes {
+        for c in jv::key(n, "children").and_then(jv::as_array).into_iter().flatten() {
+            if let Some(c) = jv::as_u64(c).and_then(|c| child.get_mut(c as usize)) {
                 *c = true;
             }
         }
     }
-    let roots: Vec<usize> = match json["scenes"][json["scene"].as_u64().unwrap_or(0) as usize]["nodes"].as_array() {
-        Some(r) => r.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect(),
+    let scene_idx = jv::key(&json, "scene").and_then(jv::as_u64).unwrap_or(0) as usize;
+    let roots: Vec<usize> = match jv::key(&json, "scenes").and_then(|s| jv::idx(s, scene_idx)).and_then(|s| jv::key(s, "nodes")).and_then(jv::as_array) {
+        Some(r) => r.iter().filter_map(jv::as_u64).map(|v| v as usize).collect(),
         None => (0..nodes.len()).filter(|&i| !child[i]).collect(),
     };
     let mut out = Vec::new();
@@ -202,11 +285,7 @@ struct Doc<'a> {
 
 impl Doc<'_> {
     fn node(&self, i: usize) -> Result<&Value, String> {
-        let n = &self.j["nodes"][i];
-        if n.is_null() {
-            return Err(format!("node {i} missing"));
-        }
-        Ok(n)
+        jv::key(self.j, "nodes").and_then(|n| jv::idx(n, i)).ok_or_else(|| format!("node {i} missing"))
     }
 
     /// Pieces at and under node `i` (not inside a piece).
@@ -215,14 +294,14 @@ impl Doc<'_> {
             return Err("node tree too deep".into());
         }
         let n = self.node(i)?;
-        if n["mesh"].is_u64() {
-            let name = n["name"].as_str().unwrap_or("").to_string();
+        if jv::key(n, "mesh").and_then(jv::as_u64).is_some() {
+            let name = jv::key(n, "name").and_then(jv::as_str).unwrap_or("").to_string();
             let mut p = Piece::default();
             self.gather(i, Xf::ID, &mut p, &name, 0)?;
             out.push((name, p));
             return Ok(());
         }
-        for c in n["children"].as_array().into_iter().flatten().filter_map(|c| c.as_u64()) {
+        for c in jv::key(n, "children").and_then(jv::as_array).into_iter().flatten().filter_map(jv::as_u64) {
             self.find(c as usize, out, depth + 1)?;
         }
         Ok(())
@@ -234,17 +313,17 @@ impl Doc<'_> {
             return Err("node tree too deep".into());
         }
         let n = self.node(i)?;
-        match n["mesh"].as_u64() {
+        match jv::key(n, "mesh").and_then(jv::as_u64) {
             Some(m) => self.mesh(m as usize, &xf, &mut p.mesh)?,
             None if depth > 0 => {
-                let name = n["name"].as_str().unwrap_or("");
+                let name = jv::key(n, "name").and_then(jv::as_str).unwrap_or("");
                 let short = name.rsplit(':').next().unwrap_or(name);
                 let short = if short == name { name.strip_prefix(piece).map_or(name, |s| s.trim_start_matches(['.', '_'])) } else { short };
                 p.marks.push((short.to_string(), xf.p([0.0; 3])));
             }
             None => {}
         }
-        for c in n["children"].as_array().into_iter().flatten().filter_map(|c| c.as_u64()) {
+        for c in jv::key(n, "children").and_then(jv::as_array).into_iter().flatten().filter_map(jv::as_u64) {
             let cx = xf * local(self.node(c as usize)?);
             self.gather(c as usize, cx, p, piece, depth + 1)?;
         }
@@ -253,25 +332,29 @@ impl Doc<'_> {
 
     fn mesh(&self, m: usize, xf: &Xf, out: &mut Mesh) -> Result<(), String> {
         let flip = det(xf) < 0.0;
-        for prim in self.j["meshes"][m]["primitives"].as_array().into_iter().flatten() {
-            if prim["mode"].as_u64().unwrap_or(4) != 4 {
+        for prim in jv::key(self.j, "meshes").and_then(|ms| jv::idx(ms, m)).and_then(|m| jv::key(m, "primitives")).and_then(jv::as_array).into_iter().flatten() {
+            if jv::key(prim, "mode").and_then(jv::as_u64).unwrap_or(4) != 4 {
                 continue; // points and lines are not drawn
             }
-            let at = &prim["attributes"];
-            let pos = self.accessor(at["POSITION"].as_u64().ok_or("primitive without POSITION")? as usize)?;
-            let nrm = match at["NORMAL"].as_u64() {
+            let at = jv::key(prim, "attributes").ok_or("primitive without attributes")?;
+            let pos = self.accessor(jv::key(at, "POSITION").and_then(jv::as_u64).ok_or("primitive without POSITION")? as usize)?;
+            let nrm = match jv::key(at, "NORMAL").and_then(jv::as_u64) {
                 Some(a) => Some(self.accessor(a as usize)?),
                 None => None,
             };
-            let base = self.j["materials"][prim["material"].as_u64().unwrap_or(u64::MAX) as usize]["pbrMetallicRoughness"]["baseColorFactor"]
-                .as_array()
-                .map(|c| [0, 1, 2].map(|k| c.get(k).and_then(|v| v.as_f64()).unwrap_or(1.0)))
+            let mat_i = jv::key(prim, "material").and_then(jv::as_u64).unwrap_or(u64::MAX) as usize;
+            let base = jv::key(self.j, "materials")
+                .and_then(|ms| jv::idx(ms, mat_i))
+                .and_then(|m| jv::key(m, "pbrMetallicRoughness"))
+                .and_then(|p| jv::key(p, "baseColorFactor"))
+                .and_then(jv::as_array)
+                .map(|c| [0, 1, 2].map(|k| c.get(k).and_then(jv::as_f64).unwrap_or(1.0)))
                 .unwrap_or([1.0; 3]);
-            let col: Vec<Rgba> = match at["COLOR_0"].as_u64() {
+            let col: Vec<Rgba> = match jv::key(at, "COLOR_0").and_then(jv::as_u64) {
                 Some(a) => self.accessor(a as usize)?.iter().map(|c| [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), 0xFF]).collect(),
                 None => vec![[linear_to_srgb(base[0]), linear_to_srgb(base[1]), linear_to_srgb(base[2]), 0xFF]; pos.len()],
             };
-            let idx: Vec<usize> = match prim["indices"].as_u64() {
+            let idx: Vec<usize> = match jv::key(prim, "indices").and_then(jv::as_u64) {
                 Some(a) => self.accessor(a as usize)?.iter().map(|v| v[0] as usize).collect(),
                 None => (0..pos.len()).collect(),
             };
@@ -295,27 +378,27 @@ impl Doc<'_> {
 
     /// An accessor's elements as up to four f64 each (normalized integers scaled to 0..1).
     fn accessor(&self, i: usize) -> Result<Vec<[f64; 4]>, String> {
-        let a = &self.j["accessors"][i];
-        let count = a["count"].as_u64().ok_or("accessor without count")? as usize;
-        let comps = match a["type"].as_str() {
+        let a = jv::key(self.j, "accessors").and_then(|as_| jv::idx(as_, i)).ok_or("accessor missing")?;
+        let count = jv::key(a, "count").and_then(jv::as_u64).ok_or("accessor without count")? as usize;
+        let comps = match jv::key(a, "type").and_then(jv::as_str) {
             Some("SCALAR") => 1,
             Some("VEC2") => 2,
             Some("VEC3") => 3,
             Some("VEC4") => 4,
             t => return Err(format!("accessor type {t:?}")),
         };
-        let ct = a["componentType"].as_u64().unwrap_or(0);
+        let ct = jv::key(a, "componentType").and_then(jv::as_u64).unwrap_or(0);
         let size = match ct {
             5120 | 5121 => 1,
             5122 | 5123 => 2,
             5125 | 5126 => 4,
             _ => return Err(format!("component type {ct}")),
         };
-        let norm = a["normalized"].as_bool().unwrap_or(false);
-        let Some(v) = a["bufferView"].as_u64() else { return Ok(vec![[0.0; 4]; count]) };
-        let bv = &self.j["bufferViews"][v as usize];
-        let start = bv["byteOffset"].as_u64().unwrap_or(0) as usize + a["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let stride = bv["byteStride"].as_u64().map_or(comps * size, |s| s as usize);
+        let norm = jv::key(a, "normalized").and_then(jv::as_bool).unwrap_or(false);
+        let Some(v) = jv::key(a, "bufferView").and_then(jv::as_u64) else { return Ok(vec![[0.0; 4]; count]) };
+        let bv = jv::key(self.j, "bufferViews").and_then(|bvs| jv::idx(bvs, v as usize)).ok_or("bufferView missing")?;
+        let start = jv::key(bv, "byteOffset").and_then(jv::as_u64).unwrap_or(0) as usize + jv::key(a, "byteOffset").and_then(jv::as_u64).unwrap_or(0) as usize;
+        let stride = jv::key(bv, "byteStride").and_then(jv::as_u64).map_or(comps * size, |s| s as usize);
         let mut out = Vec::with_capacity(count);
         for e in 0..count {
             let mut v = [0.0; 4];
@@ -344,15 +427,15 @@ fn det(x: &Xf) -> f64 {
 
 /// A node's own transform (matrix, or translation · rotation · scale).
 fn local(n: &Value) -> Xf {
-    let f = |v: &Value, k: usize, d: f64| v.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
-    if let Some(m) = n["matrix"].as_array().filter(|m| m.len() == 16) {
-        let g = |k: usize| m[k].as_f64().unwrap_or(0.0);
+    let f = |v: Option<&Value>, k: usize, d: f64| v.and_then(|v| jv::idx(v, k)).and_then(jv::as_f64).unwrap_or(d);
+    if let Some(m) = jv::key(n, "matrix").and_then(jv::as_array).filter(|m| m.len() == 16) {
+        let g = |k: usize| jv::as_f64(&m[k]).unwrap_or(0.0);
         // Column-major.
         return Xf { r: [[g(0), g(4), g(8)], [g(1), g(5), g(9)], [g(2), g(6), g(10)]], t: [g(12), g(13), g(14)] };
     }
-    let t = &n["translation"];
-    let q = &n["rotation"];
-    let s = &n["scale"];
+    let t = jv::key(n, "translation");
+    let q = jv::key(n, "rotation");
+    let s = jv::key(n, "scale");
     let (x, y, z, w) = (f(q, 0, 0.0), f(q, 1, 0.0), f(q, 2, 0.0), f(q, 3, 1.0));
     let rot = [
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],

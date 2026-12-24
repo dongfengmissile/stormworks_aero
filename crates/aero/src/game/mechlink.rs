@@ -1,8 +1,8 @@
 //! The mechanisms plugin's workbench joint settings and pose toggle.
 //! - Under `standalone`: discovers the sibling DLL by exports (`stormworks_mech_*`) and pins it
 //!   while calling so SWPML cannot free it mid-call.
-//! - Under `swml`: queries the SWML v2 service `"mechanisms.api"` (zero module scanning
-//!   or `GetProcAddress`).
+//! - Under `swml`: subscribes to `"mechanisms.marks"` and emits `"show_pose"` / `"mech_hello"`
+//!   over SWML events (zero module scanning or `GetProcAddress`).
 
 type GenFn = unsafe extern "C" fn() -> u64;
 type JointsFn = unsafe extern "C" fn(*const usize, usize, *mut f64);
@@ -73,47 +73,90 @@ mod imp {
     }
 }
 
-#[cfg(feature = "swml")]
-mod imp {
-    use std::mem::size_of;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+#[cfg(not(feature = "standalone"))]
+pub(crate) fn install() {
+    imp::install();
+}
 
-    use stormworks_core::host::swml::{service_query, ServiceHeader};
+#[cfg(not(feature = "standalone"))]
+mod imp {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{LazyLock, Mutex};
 
     use super::{GenFn, JointsFn, ShowPoseFn};
 
-    #[repr(C)]
-    struct MechService {
-        header: ServiceHeader,
-        gen: GenFn,
-        joints: JointsFn,
-        show_pose: ShowPoseFn,
+    struct State {
+        seen: bool,
+        gen: u64,
+        entries: HashMap<usize, (f64, f64, bool)>,
     }
 
-    const SERVICE_NAME: &str = "mechanisms.api";
-    const SERVICE_VERSION: u32 = 1;
-    static FOUND: Mutex<(Option<usize>, Option<Instant>)> = Mutex::new((None, None));
-    const RESCAN: Duration = Duration::from_secs(2);
+    static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+        Mutex::new(State { seen: false, gen: 0, entries: HashMap::new() })
+    });
+    static LAST_POSE: AtomicBool = AtomicBool::new(false);
+
+    fn on_marks(ev: &swml::events::Event<'_>) {
+        let d = ev.data;
+        if d.len() < 8 {
+            return;
+        }
+        let gen = u64::from_le_bytes(d[0..8].try_into().unwrap());
+        let mut entries = HashMap::new();
+        for chunk in d[8..].chunks_exact(25) {
+            let ptr = u64::from_le_bytes(chunk[0..8].try_into().unwrap()) as usize;
+            let angle = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let offset = f64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            let fixed = chunk[24] != 0;
+            entries.insert(ptr, (angle, offset, fixed));
+        }
+        let mut st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.seen {
+            crate::logging::log_line("mechanisms SWML events found: the analysis uses its workbench joint settings");
+        }
+        st.seen = true;
+        st.gen = gen;
+        st.entries = entries;
+    }
+
+    pub(super) fn install() {
+        let _ = swml::events::on("mechanisms.marks", on_marks);
+        let _ = swml::events::emit("mech_hello", &[]);
+    }
+
+    extern "C" fn ev_gen() -> u64 {
+        STATE.lock().unwrap_or_else(|p| p.into_inner()).gen
+    }
+
+    unsafe extern "C" fn ev_joints(ptrs: *const usize, n: usize, out: *mut f64) {
+        let (ptrs, out) = (std::slice::from_raw_parts(ptrs, n), std::slice::from_raw_parts_mut(out, 3 * n));
+        let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        for (p, o) in ptrs.iter().zip(out.chunks_exact_mut(3)) {
+            if let Some(&(a, off, fixed)) = st.entries.get(p) {
+                o[0] = a;
+                o[1] = off;
+                o[2] = if fixed { 1.0 } else { 0.0 };
+            } else {
+                o[0] = f64::NAN;
+                o[1] = f64::NAN;
+                o[2] = 0.0;
+            }
+        }
+    }
+
+    extern "C" fn ev_show_pose(on: u8) {
+        let on = on != 0;
+        if LAST_POSE.swap(on, Ordering::Relaxed) != on {
+            let _ = swml::events::emit("show_pose", &[on as u8]);
+        }
+    }
 
     pub(super) fn with<R>(f: impl FnOnce(GenFn, JointsFn, Option<ShowPoseFn>) -> R) -> Option<R> {
-        let ptr = {
-            let mut found = FOUND.lock().unwrap_or_else(|p| p.into_inner());
-            if found.0.is_none() {
-                if found.1.is_some_and(|t| t.elapsed() < RESCAN) {
-                    return None;
-                }
-                let queried = unsafe { service_query(SERVICE_NAME, SERVICE_VERSION, size_of::<MechService>() as u32) }.map(|p| p as usize);
-                found.0 = queried;
-                found.1 = queried.is_none().then(Instant::now);
-                if queried.is_some() {
-                    crate::logging::log_line("mechanisms SWML service found: the analysis uses its workbench joint settings");
-                }
-            }
-            found.0?
-        };
-        let svc = unsafe { &*(ptr as *const MechService) };
-        Some(f(svc.gen, svc.joints, Some(svc.show_pose)))
+        if !STATE.lock().unwrap_or_else(|p| p.into_inner()).seen {
+            return None;
+        }
+        Some(f(ev_gen, ev_joints, Some(ev_show_pose)))
     }
 }
 

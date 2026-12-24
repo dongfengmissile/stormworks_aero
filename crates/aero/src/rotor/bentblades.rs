@@ -24,6 +24,22 @@ use crate::state::MODULE_BASE;
 pub(crate) type Finalize = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
 pub(crate) static ORIGINAL_FINALIZE: stormworks_core::hook::Original<Finalize> = stormworks_core::hook::Original::new();
 
+pub(crate) unsafe fn install(base: usize, rva: usize) -> Result<(), String> {
+    #[cfg(feature = "standalone")]
+    {
+        crate::hook::install_rva("definition_finalize_variant", base, Some(rva), finalize_detour as *mut std::ffi::c_void, &ORIGINAL_FINALIZE).map(|_| ())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let at = base + rva;
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, finalize_detour, ORIGINAL_FINALIZE) {
+            Ok(())
+        } else {
+            Err(format!("definition_finalize_variant hook failed at {at:#x}"))
+        }
+    }
+}
+
 /// Mesh object: loaded flag, u16 index copy and count, vertex copy (28 B each) and count, the
 /// queue it was loaded on, its GPU holder, and per shader a ring of submeshes.
 const MESH_OBJ_LEN: usize = 0xA0;
@@ -71,7 +87,7 @@ struct Blob {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn finalize_detour(def: usize, fs: usize, evq: usize, a4: usize, a5: usize, a6: usize) -> usize {
-    let Some(orig) = ORIGINAL_FINALIZE.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_FINALIZE) else { return 0 };
     let r = orig(def, fs, evq, a4, a5, a6);
     let _ = std::panic::catch_unwind(|| crate::rotor::blur::forget_def(def));
     let _ = std::panic::catch_unwind(|| build(def, evq));

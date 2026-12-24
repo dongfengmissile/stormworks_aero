@@ -90,7 +90,7 @@ pub(crate) mod hooks {
     }
 
     unsafe extern "system" fn read_text_detour(fs: usize, mode: usize, path: usize, out: usize) -> u8 {
-        let Some(orig) = ORIGINAL_READ_TEXT.get() else { return 1 };
+        let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_READ_TEXT) else { return 1 };
         // The path is freed inside: look at it first.
         let ours = std::panic::catch_unwind(|| is_ours(path)).unwrap_or(false);
         let failed = orig(fs, mode, path, out);
@@ -144,7 +144,7 @@ pub(crate) mod hooks {
 
     unsafe extern "system" fn networks_detour(x: usize, a2: usize) -> usize {
         let _ = std::panic::catch_unwind(|| gate(x));
-        ORIGINAL_NETWORKS.get().map_or(0, |orig| orig(x, a2))
+        stormworks_core::hook::get_orig(&ORIGINAL_NETWORKS).map_or(0, |orig| orig(x, a2))
     }
 
     /// Set each Aircraft Propeller's second slot by its Pass-through setting, as the init would with
@@ -199,13 +199,34 @@ pub(crate) mod hooks {
             return;
         };
         // The gate first: a definition patched while the gate is not in would link every propeller.
-        let targets: [stormworks_core::hook::Target<'_>; 2] = [
-            ("propeller pass-through network", Some(r_net), networks_detour as *mut c_void, ORIGINAL_NETWORKS.slot()),
-            ("propeller pass-through definition", Some(r_read), read_text_detour as *mut c_void, ORIGINAL_READ_TEXT.slot()),
-        ];
-        if let Err(e) = stormworks_core::hook::install_group(base, &targets) {
-            log_line(&format!("propeller pass-through: {e}"));
-            return;
+        #[cfg(feature = "standalone")]
+        {
+            let targets: [stormworks_core::hook::Target<'_>; 2] = [
+                ("propeller pass-through network", Some(r_net), networks_detour as *mut c_void, ORIGINAL_NETWORKS.slot()),
+                ("propeller pass-through definition", Some(r_read), read_text_detour as *mut c_void, ORIGINAL_READ_TEXT.slot()),
+            ];
+            if let Err(e) = stormworks_core::hook::install_group(base, &targets) {
+                log_line(&format!("propeller pass-through: {e}"));
+                return;
+            }
+        }
+        #[cfg(not(feature = "standalone"))]
+        {
+            let _ = std::ptr::null::<c_void>();
+            let (a_net, a_read) = (base + r_net, base + r_read);
+            if !(crate::hook::verify(a_net, &[]) && crate::hook::verify(a_read, &[])) {
+                log_line("propeller pass-through: invalid address");
+                return;
+            }
+            if !swml::hook_address!(a_net, networks_detour, ORIGINAL_NETWORKS) {
+                log_line("propeller pass-through: network hook failed");
+                return;
+            }
+            if !swml::hook_address!(a_read, read_text_detour, ORIGINAL_READ_TEXT) {
+                let _ = swml::hooks::unhook(a_net);
+                log_line("propeller pass-through: definition hook failed");
+                return;
+            }
         }
         LIVE.store(true, Ordering::Relaxed);
         log_line("propeller pass-through: hooks installed");

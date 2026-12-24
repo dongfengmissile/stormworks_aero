@@ -135,9 +135,26 @@ const OFF_DEF_RANGE_OF_MOTION: usize = 0x38C;
 const OFF_DEF_CONSTRAINT_AXIS: usize = 0x388;
 
 pub(crate) unsafe extern "system" fn joint_panel_detour(comp: usize, ctx: usize, panel: usize) {
-    let Some(orig) = ORIGINAL_JOINT_PANEL.get() else { return };
+    let Some(orig) = crate::hook::get_orig(&ORIGINAL_JOINT_PANEL) else { return };
     orig(comp, ctx, panel);
     let _ = std::panic::catch_unwind(|| add_angle_row(comp, ctx, panel));
+}
+
+pub(crate) unsafe fn install_joint_panel_hook(base: usize, rva: Option<usize>) -> Result<(), String> {
+    #[cfg(feature = "standalone")]
+    {
+        crate::hook::install_rva("joint config panel", base, rva, joint_panel_detour as *mut std::ffi::c_void, &ORIGINAL_JOINT_PANEL).map(|_| ())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let Some(rva) = rva else { return Err("joint config panel: address not resolved".into()) };
+        let at = base + rva;
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, joint_panel_detour, ORIGINAL_JOINT_PANEL) {
+            Ok(())
+        } else {
+            Err(format!("joint config panel hook failed at {at:#x}"))
+        }
+    }
 }
 
 unsafe fn add_angle_row(comp: usize, ctx: usize, panel: usize) {

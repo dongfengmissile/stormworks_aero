@@ -12,16 +12,17 @@ name = "stormworks_core"
 default = ["standalone"]
 logging = []
 # Regular injectable DLL backend (works with SWPML or any DLL injector).
-standalone = ["dep:minhook"]
-# Native SWML backend (no injector/SWPML/MinHook code compiled in).
-swml = []
+standalone = ["dep:minhook", "dep:windows-sys"]
+# Official SWML Rust template backend (api = 4, zero windows-sys).
+swml = ["dep:swml"]
 # ImGui keybind support (Bind) and SWPML settings helpers.
 bind = ["dep:imgui"]
 
 [target.'cfg(windows)'.dependencies]
 imgui = { version = "0.12", optional = true }
 minhook = { version = "0.9", optional = true }
-windows-sys = { version = "0.61", features = [
+swml = { path = "../../swml/sdk", optional = true }
+windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_OpenGL",

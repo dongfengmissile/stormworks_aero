@@ -1,1 +1,9 @@
 /target
+/swml/aero/src/
+/swml/aero/assets/
+/swml/aero/Cargo.toml
+/swml/aero/LICENSE
+/swml/mechanisms/src/
+/swml/mechanisms/assets/
+/swml/mechanisms/Cargo.toml
+/swml/mechanisms/LICENSE

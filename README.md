@@ -33,11 +33,17 @@ Or with verbose diagnostic logging enabled:
 cargo build --target x86_64-pc-windows-gnu --features logging --workspace --lib
 ```
 
-For SWML (requires Python 3; on Windows `x86_64-pc-windows-msvc` also works with static CRT configured in `.cargo/config.toml`):
+For SWML (`api = 4`, requires Windows, Python 3.11+, CMake, Visual Studio 2022 C++ Build Tools, and [swml-rust-template](https://github.com/kiVts/swml-rust-template)):
 
 ```sh
-cargo build --target x86_64-pc-windows-gnu --profile swml --no-default-features --features swml --workspace --lib
-python3 swml/package.py target/x86_64-pc-windows-gnu/swml target/swml-packages
+cargo fetch --locked
+python swml/stage.py all
+```
+
+Then build each staged mod (`swml/aero` and `swml/mechanisms`) using `swml-rust-template`'s `tools/rust_build.py` and CMake (`tools/rust1`), and package the resulting DLLs with `python swml/package.py <dll_dir> <out_dir>` (see `.github/workflows/build.yml` for the exact CI commands). To type-check the SWML backend locally without linking:
+
+```sh
+cargo check --target x86_64-pc-windows-gnu --no-default-features --features swml --workspace --lib
 ```
 
 ## Credits & License

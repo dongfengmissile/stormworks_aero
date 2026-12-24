@@ -108,6 +108,7 @@ pub(crate) fn take_click() -> Option<[f32; 2]> {
 
 /// Our icons (tools/icons.py): DXT5 mips 64..4 px, written into the free lower half of the game's
 /// icon atlas (1024², DXT5, 11 mips) on a 64-aligned grid so every mip stays block aligned.
+#[cfg(feature = "standalone")]
 const ICONS: [(&str, &[u8]); 23] = [
     ("aero_foil", include_bytes!("../../assets/icons/aero_foil.bc3")),
     ("aero_x1", include_bytes!("../../assets/icons/aero_x1.bc3")),
@@ -132,6 +133,13 @@ const ICONS: [(&str, &[u8]); 23] = [
     ("aero_m_sidewinder", include_bytes!("../../assets/icons/aero_m_sidewinder.bc3")),
     ("aero_m_hellfire", include_bytes!("../../assets/icons/aero_m_hellfire.bc3")),
     ("aero_m_rocket", include_bytes!("../../assets/icons/aero_m_rocket.bc3")),
+];
+#[cfg(not(feature = "standalone"))]
+const ICON_NAMES: [&str; 23] = [
+    "aero_foil", "aero_x1", "aero_twinotter", "aero_cessna", "aero_spitfire", "aero_extra",
+    "aero_f86", "aero_a320", "aero_f4", "aero_f104", "aero_role_none", "aero_pitch",
+    "aero_roll", "aero_yaw", "aero_flap", "aero_wingblocks", "aero_detect", "aero_missile",
+    "aero_m_sparrow", "aero_m_amraam", "aero_m_sidewinder", "aero_m_hellfire", "aero_m_rocket",
 ];
 /// Aircraft / missile icon per aerofoil, in `AEROFOILS` order (the grid section is not offered).
 const FOIL_ICONS: [&str; 15] = [
@@ -170,7 +178,11 @@ unsafe fn register_icons(f: &Fns, ctx: usize) -> bool {
         log_line("toolbar: icon atlas is not the expected 1024² texture; stock icons");
         return false;
     }
-    for (i, (name, _)) in ICONS.iter().enumerate() {
+    #[cfg(feature = "standalone")]
+    let names = ICONS.iter().map(|(n, _)| *n);
+    #[cfg(not(feature = "standalone"))]
+    let names = ICON_NAMES.iter().copied();
+    for (i, name) in names.enumerate() {
         if (f.icon_find)(ctx, &mut gstr(f, name)) == 0 {
             let (x, y) = icon_origin(i);
             (f.icon_add_region)(ctx, &mut gstr(f, name), tex, x, x + 64, y, y + 64);
@@ -207,6 +219,8 @@ pub(crate) fn upload_icons() {
         (gl.get_integerv)(0x88EF, &mut pbo); // GL_PIXEL_UNPACK_BUFFER_BINDING: a bound PBO turns our pointer into an offset
         (gl.bind_buffer)(0x88EC, 0);
         (gl.bind_texture)(0x0DE1, tex);
+        let mut uploaded = 0usize;
+        #[cfg(feature = "standalone")]
         for (i, (_, data)) in ICONS.iter().enumerate() {
             let (x0, y0) = icon_origin(i);
             let mut off = 0usize;
@@ -229,11 +243,40 @@ pub(crate) fn upload_icons() {
                 );
                 off += len;
             }
+            uploaded += 1;
+        }
+        #[cfg(not(feature = "standalone"))]
+        for (i, name) in ICON_NAMES.iter().enumerate() {
+            let Some(data) = swml::assets::read(&format!("icons/{name}.bc3")) else {
+                continue;
+            };
+            let (x0, y0) = icon_origin(i);
+            let mut off = 0usize;
+            for k in 0..5 {
+                let side = 64u32 >> k;
+                let len = (side as usize / 4).pow(2) * 16;
+                let Some(level) = data.get(off..off + len) else {
+                    break;
+                };
+                (gl.compressed_tex_sub_image_2d)(
+                    0x0DE1,
+                    k as i32,
+                    (x0 >> k) as i32,
+                    (y0 >> k) as i32,
+                    side as i32,
+                    side as i32,
+                    0x83F3,
+                    len as i32,
+                    level.as_ptr().cast(),
+                );
+                off += len;
+            }
+            uploaded += 1;
         }
         (gl.bind_texture)(0x0DE1, prev as u32);
         (gl.bind_buffer)(0x88EC, pbo as u32);
+        log_line(&format!("toolbar: {uploaded} icons written into atlas texture {tex}"));
     }
-    log_line(&format!("toolbar: {} icons written into atlas texture {tex}", ICONS.len()));
 }
 
 /// The three side shelves for the current interface (game thread, after it finished building).
@@ -502,6 +545,22 @@ pub(crate) unsafe fn install() {
     }
 }
 
+pub(crate) unsafe fn install_prop_panel(base: usize, rva: usize) -> Result<(), String> {
+    #[cfg(feature = "standalone")]
+    {
+        crate::hook::install_rva("prop panel", base, Some(rva), prop_panel_detour as *mut std::ffi::c_void, &ORIGINAL_PROP_PANEL).map(|_| ())
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let at = base + rva;
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, prop_panel_detour, ORIGINAL_PROP_PANEL) {
+            Ok(())
+        } else {
+            Err(format!("prop panel hook failed at {at:#x}"))
+        }
+    }
+}
+
 // --- Blade width row in the part's configuration panel (knowledge/editor-ui.md "Component
 // configuration panel").
 
@@ -540,7 +599,7 @@ const DEF_FLAG_LENGTH_ROW: u32 = 0x4000_0000;
 const DEF_FLAG_WATER: u32 = 2;
 
 pub(crate) unsafe extern "system" fn prop_panel_detour(comp: usize, ctx: usize, panel: usize) {
-    let Some(orig) = ORIGINAL_PROP_PANEL.get() else { return };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_PROP_PANEL) else { return };
     // The game's own Blade Length row (coaxial rotors, 0..100 %) would clamp a longer blade and
     // write it back every frame: its flag is cleared while the game builds the panel and ours is
     // added instead. The workbench builds panels on the main thread, with the sim stopped.

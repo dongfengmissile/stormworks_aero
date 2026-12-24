@@ -1,11 +1,11 @@
-//! Native SWML Dear ImGui overlay driver on `api.on_present` + OpenGL 3 + `SetWindowSubclass`.
+//! Native SWML Dear ImGui overlay driver on `swml::events::on_present` + OpenGL 3 + WndProc.
 //!
 //! Avoids `hudhook` and its bundled MinHook / DirectX / WinRT imports in SWML builds: SWML owns
 //! the `SwapBuffers` hook and invokes `present_cb` on the render thread with the game's OpenGL
 //! context current.
 
 use std::ffi::{c_char, c_void, CStr};
-use std::mem::{offset_of, size_of};
+use std::mem::offset_of;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,15 +14,7 @@ use std::time::{Duration, Instant};
 
 use imgui::internal::RawWrapper;
 use imgui::{Context, DrawCmd, DrawData, DrawIdx, DrawVert, Io, Key, MouseButton, TextureId};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{WindowFromDC, HDC};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Input::{
-    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
-};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use crate::host::win32_min::*;
 
 use crate::logging::log_line;
 use crate::overlay::{InputFilter, OverlayApp, TextureStore};
@@ -85,22 +77,10 @@ const GL_COMPILE_STATUS: GLenum = 0x8B81;
 const GL_LINK_STATUS: GLenum = 0x8B82;
 const GL_CURRENT_PROGRAM: GLenum = 0x8B8D;
 
-type WglGetProcAddress = unsafe extern "system" fn(*const u8) -> *const c_void;
-
 unsafe fn gl_proc(name: &CStr) -> Option<*const c_void> {
-    let gl32 = GetModuleHandleA(c"opengl32.dll".as_ptr().cast());
-    if gl32.is_null() {
-        return None;
-    }
-    if let Some(wgl) = GetProcAddress(gl32, c"wglGetProcAddress".as_ptr().cast()) {
-        let wgl: WglGetProcAddress = std::mem::transmute(wgl);
-        let p = wgl(name.as_ptr().cast());
-        let a = p as usize;
-        if a > 3 && a != usize::MAX {
-            return Some(p);
-        }
-    }
-    GetProcAddress(gl32, name.as_ptr().cast()).map(|f| f as *const c_void)
+    let p = swml::gl::function(name.to_str().ok()?);
+    let a = p as usize;
+    (a > 3 && a != usize::MAX).then_some(p)
 }
 
 struct Gl {
@@ -528,7 +508,6 @@ impl StateBackup {
 
 enum InputEvent {
     MousePos([f32; 2]),
-    MouseDelta([f32; 2]),
     MouseButton(MouseButton, bool),
     MouseWheel([f32; 2]),
     Key(Key, bool),
@@ -680,89 +659,8 @@ fn vk_to_imgui(vk: u16) -> Option<Key> {
     })
 }
 
-fn push_raw_mouse(tx: &Sender<InputEvent>, m: &RAWMOUSE) {
-    let (flags, data) = unsafe { (m.Anonymous.Anonymous.usButtonFlags as u32, m.Anonymous.Anonymous.usButtonData) };
-    let btn = |mask, button, down| {
-        if flags & mask != 0 {
-            let _ = tx.send(InputEvent::MouseButton(button, down));
-        }
-    };
-    btn(RI_MOUSE_LEFT_BUTTON_DOWN, MouseButton::Left, true);
-    btn(RI_MOUSE_LEFT_BUTTON_UP, MouseButton::Left, false);
-    btn(RI_MOUSE_RIGHT_BUTTON_DOWN, MouseButton::Right, true);
-    btn(RI_MOUSE_RIGHT_BUTTON_UP, MouseButton::Right, false);
-    btn(RI_MOUSE_MIDDLE_BUTTON_DOWN, MouseButton::Middle, true);
-    btn(RI_MOUSE_MIDDLE_BUTTON_UP, MouseButton::Middle, false);
-    btn(RI_MOUSE_BUTTON_4_DOWN, MouseButton::Extra1, true);
-    btn(RI_MOUSE_BUTTON_4_UP, MouseButton::Extra1, false);
-    btn(RI_MOUSE_BUTTON_5_DOWN, MouseButton::Extra2, true);
-    btn(RI_MOUSE_BUTTON_5_UP, MouseButton::Extra2, false);
-    if flags & RI_MOUSE_WHEEL != 0 {
-        let _ = tx.send(InputEvent::MouseWheel([0.0, (data as i16) as f32 / WHEEL_DELTA as f32]));
-    }
-    if flags & RI_MOUSE_HWHEEL != 0 {
-        let _ = tx.send(InputEvent::MouseWheel([(data as i16) as f32 / WHEEL_DELTA as f32, 0.0]));
-    }
-    if m.lLastX != 0 || m.lLastY != 0 {
-        let pt = [m.lLastX as f32, m.lLastY as f32];
-        if (m.usFlags & MOUSE_MOVE_ABSOLUTE) != 0 {
-            let _ = tx.send(InputEvent::MousePos(pt));
-        } else {
-            let _ = tx.send(InputEvent::MouseDelta(pt));
-        }
-    }
-}
-
-fn push_raw_keyboard(tx: &Sender<InputEvent>, kb: &RAWKEYBOARD) {
-    if kb.VKey == 0 {
-        return;
-    }
-    let flags = kb.Flags as u32;
-    let mut sc = kb.MakeCode as u32;
-    if flags & RI_KEY_E0 != 0 {
-        sc |= 0xE000;
-    }
-    if flags & RI_KEY_E1 != 0 {
-        sc |= 0xE100;
-    }
-    let vk = match kb.VKey {
-        v @ (VK_SHIFT | VK_CONTROL | VK_MENU) => unsafe {
-            match MapVirtualKeyW(sc, MAPVK_VSC_TO_VK_EX) {
-                0 => v,
-                mapped => mapped as u16,
-            }
-        },
-        v => v,
-    };
-    if let Some(key) = vk_to_imgui(vk) {
-        if flags == RI_KEY_MAKE {
-            let _ = tx.send(InputEvent::Key(key, true));
-        } else if flags & RI_KEY_BREAK != 0 {
-            let _ = tx.send(InputEvent::Key(key, false));
-        }
-    }
-}
-
-fn push_raw_input(tx: &Sender<InputEvent>, wparam: WPARAM, lparam: LPARAM) {
-    if (wparam as u32 & 0xFF) != RIM_INPUT {
-        return;
-    }
-    let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
-    let mut size = size_of::<RAWINPUT>() as u32;
-    let r = unsafe { GetRawInputData(lparam as HRAWINPUT, RID_INPUT, (&raw mut raw).cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32) };
-    if r == u32::MAX {
-        return;
-    }
-    match raw.header.dwType {
-        RIM_TYPEMOUSE => push_raw_mouse(tx, unsafe { &raw.data.mouse }),
-        RIM_TYPEKEYBOARD => push_raw_keyboard(tx, unsafe { &raw.data.keyboard }),
-        _ => {}
-    }
-}
-
 fn push_message(tx: &Sender<InputEvent>, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     match msg {
-        WM_INPUT => push_raw_input(tx, wparam, lparam),
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if wparam < 256 => {
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let vk = map_vkey(wparam as u16, lparam as usize);
@@ -855,7 +753,11 @@ fn filter_blocks(filter: InputFilter, msg: u32) -> bool {
     }
 }
 
-unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, ref_data: usize) -> LRESULT {
+static PREV_WNDPROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHARED_INPUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ref_data = SHARED_INPUT.load(Ordering::Acquire);
     if ref_data != 0 {
         let shared = &*(ref_data as *const SharedInput);
         push_message(&shared.tx, msg, wparam, lparam);
@@ -864,13 +766,18 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return 1;
         }
     }
-    DefSubclassProc(hwnd, msg, wparam, lparam)
+    let prev = PREV_WNDPROC.load(Ordering::Acquire);
+    if prev != 0 {
+        let prev_fn: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = std::mem::transmute(prev);
+        CallWindowProcW(Some(prev_fn), hwnd, msg, wparam, lparam)
+    } else {
+        0
+    }
 }
 
 fn apply_event(io: &mut Io, event: InputEvent) {
     match event {
         InputEvent::MousePos(p) => io.add_mouse_pos_event(p),
-        InputEvent::MouseDelta([dx, dy]) => io.add_mouse_pos_event([io.mouse_pos[0] + dx, io.mouse_pos[1] + dy]),
         InputEvent::MouseButton(b, down) => io.add_mouse_button_event(b, down),
         InputEvent::MouseWheel(w) => io.add_mouse_wheel_event(w),
         InputEvent::Key(k, down) => io.add_key_event(k, down),
@@ -932,9 +839,12 @@ unsafe fn activate(hwnd: HWND, size: (f32, f32), mut app: Box<dyn OverlayApp>) -
     let (tx, rx) = mpsc::channel();
     let shared: &'static SharedInput = Box::leak(Box::new(SharedInput { filter: AtomicU32::new(0), tx }));
     let id = (shared as *const SharedInput) as usize;
-    if SetWindowSubclass(hwnd, Some(subclass_proc), id, id) == 0 {
-        return Err("SetWindowSubclass failed".into());
+    SHARED_INPUT.store(id, Ordering::Release);
+    let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wnd_proc as *const () as usize as isize);
+    if prev == 0 {
+        return Err("SetWindowLongPtrW(GWLP_WNDPROC) failed".into());
     }
+    PREV_WNDPROC.store(prev as usize, Ordering::Release);
     Ok(ActiveOverlay { hwnd, ctx, renderer, app, rx, shared, last_frame: Instant::now() })
 }
 
@@ -985,21 +895,17 @@ fn step_present(hdc: HDC) {
     unsafe { ov.renderer.render(draw_data) };
 }
 
-unsafe extern "C" fn present_cb(hdc: *mut c_void, _ctx: *mut c_void) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !hdc.is_null() {
-            step_present(hdc as HDC);
-        }
-    }));
+fn present_cb(_screen: &swml::draw::Screen) {
+    let hdc = unsafe { wglGetCurrentDC() };
+    if !hdc.is_null() {
+        step_present(hdc);
+    }
 }
 
 pub(super) fn install<T: OverlayApp>(app: T) -> Result<(), String> {
     if OVERLAY.set(Mutex::new(OverlaySlot::Pending(Box::new(app)))).is_err() {
         return Err("SWML overlay already registered".into());
     }
-    if unsafe { super::swml::register_present(present_cb, ptr::null_mut()) } {
-        Ok(())
-    } else {
-        Err("SWML on_present unavailable".into())
-    }
+    swml::events::on_present(present_cb);
+    Ok(())
 }

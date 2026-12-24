@@ -30,4 +30,6 @@ mod sound;
 mod toolbar;
 #[cfg(windows)]
 mod ui;
+#[cfg(all(windows, not(feature = "standalone")))]
+pub use plugin::PARTS;
 

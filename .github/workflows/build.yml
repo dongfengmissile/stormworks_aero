@@ -31,9 +31,6 @@ jobs:
             directory: release
             suffix: ""
             flags: ""
-          - profile: swml
-            directory: swml
-            flags: --no-default-features --features swml
     env:
       # The overlay compiles Dear ImGui (C++) and links libstdc++ / winpthreads statically
       # (.cargo/config.toml): use the posix-thread mingw toolchain with lld (--icf=safe).
@@ -94,7 +91,6 @@ jobs:
       # Release assets need unique names: the debug DLLs get a _debug suffix.
       # MinGW embeds DWARF debug info inside the DLL; split it out into a separate symbol artifact
       - name: Collect the DLLs
-        if: matrix.profile != 'swml'
         env:
           BUILD_DIRECTORY: ${{ matrix.directory }}
           SUFFIX: ${{ matrix.suffix }}
@@ -111,15 +107,6 @@ jobs:
             fi
           done
           ls -lh dist/ symbols/
-
-      - name: Package native SWML mods
-        if: matrix.profile == 'swml'
-        run: |
-          dll_dir=target/x86_64-pc-windows-gnu/swml
-          for name in aero mechanisms; do
-            x86_64-w64-mingw32-objdump -p "$dll_dir/$name.dll" | grep -E '[[:space:]]swml_mod_init$'
-          done
-          python3 swml/package.py "$dll_dir" dist
 
       - name: Upload the packages
         uses: actions/upload-artifact@v7
@@ -139,9 +126,102 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-swml:
+    name: Build swml (api 4)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Clone SWML Rust template
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/kiVts/swml-rust-template.git .swml-template
+
+      - name: Cache Cargo registry and SWML tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            .swml-tools
+          key: swml-api4-${{ runner.os }}-${{ hashFiles('Cargo.lock', '.swml-template/tools/rust_toolchain.py', '.swml-template/build.py') }}
+          restore-keys: |
+            swml-api4-${{ runner.os }}-
+
+      - name: Fetch crates and stage SWML mod trees
+        shell: pwsh
+        run: |
+          cargo fetch --locked
+          python swml/stage.py all
+
+      - name: Build and audit SWML mods (rust_build.py + CMake)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prep = @'
+          import shutil, sys
+          from pathlib import Path
+          tmpl = Path('.swml-template').resolve()
+          sys.path.insert(0, str(tmpl))
+          sys.path.insert(0, str(tmpl / 'tools'))
+          import build as tmpl_build
+          import rust_toolchain
+          tools = Path('.swml-tools').resolve()
+          tc = tools / ('rust-' + rust_toolchain.VERSION)
+          if not tc.is_dir():
+              part = tc.with_name(tc.name + '.part')
+              shutil.rmtree(part, ignore_errors=True)
+              rust_toolchain.install(part, None)
+              part.rename(tc)
+          sdk = tools / tmpl_build.SDK_TAG
+          if not (sdk / 'SwmlMod.cmake').is_file():
+              tmpl_build.get_sdk(sdk)
+          print(f'TOOLCHAIN={tc}')
+          print(f'SDK={sdk}')
+          '@
+          $prepOut = $prep | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($line in $prepOut) {
+            if ($line -match '^([^=]+)=(.+)$') {
+              Set-Variable -Name $Matches[1] -Value $Matches[2]
+            }
+          }
+
+          $root = (Get-Location).Path
+          $template = Join-Path $root '.swml-template/tools/rust1'
+          $dllDir = Join-Path $root 'build/dlls'
+          New-Item -ItemType Directory -Force -Path $dllDir | Out-Null
+
+          foreach ($mod in @('aero', 'mechanisms')) {
+            $modDir = Join-Path $root "swml/$mod"
+            $rustOut = Join-Path $root "build/$mod/rust"
+            $linkOut = Join-Path $root "build/$mod/link"
+            if (Test-Path $rustOut) { Remove-Item -Recurse -Force $rustOut }
+            python .swml-template/tools/rust_build.py --mod $modDir --template $template --toolchain $TOOLCHAIN --out $rustOut
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake -S $template -B $linkOut -A x64 "-DMOD_ID=$mod" "-DMOD_DIR=$modDir" "-DMOD_RUST_DIR=$rustOut" "-DSWML_SDK_DIR=$SDK"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build $linkOut --config Release --parallel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item (Join-Path $linkOut "Release/$mod.dll") (Join-Path $dllDir "$mod.dll")
+          }
+
+          python swml/package.py $dllDir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
+
+      - name: Upload SWML packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaged-swml-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
   publish:
     name: Update latest-build prerelease
-    needs: build
+    needs: [build, build-swml]
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     permissions:

@@ -15,7 +15,7 @@ pub(crate) static FREE_CURSOR: AtomicBool = AtomicBool::new(false);
 
 /// While `FREE_CURSOR`, the game's per-frame "hide and lock" becomes "normal cursor".
 pub(crate) unsafe extern "system" fn set_cursor_detour(w: usize, disabled: usize) -> usize {
-    let Some(orig) = ORIGINAL_SET_CURSOR.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_SET_CURSOR) else { return 0 };
     orig(w, if FREE_CURSOR.load(Ordering::Relaxed) { 0 } else { disabled })
 }
 
@@ -178,7 +178,7 @@ unsafe fn write_anchor(base: usize, now: V3, before: V3) {
 /// tick, and zeroes yaw/pitch when its flags disagree with `C`'s (a seated player's first-person
 /// look). So the watch flags go into the block, and `C` and the block always agree.
 pub(crate) unsafe extern "system" fn sync_detour(c: usize, block: usize, a3: usize, a4: usize) -> usize {
-    let Some(orig) = ORIGINAL_SYNC.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_SYNC) else { return 0 };
     let _ = std::panic::catch_unwind(|| unsafe {
         if let Some((now, before)) = anchor() {
             if c == crate::game::flight::sim_state() + OFF_SIM_CAMERA_CTRL && readable(block, 0x110) {
@@ -198,7 +198,7 @@ pub(crate) unsafe extern "system" fn sync_detour(c: usize, block: usize, a3: usi
 /// detail however far the player is; the player's own anchor is put back right after (tile
 /// streaming and the listener read it outside this call).
 pub(crate) unsafe extern "system" fn build_frame_detour(s: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> usize {
-    let Some(orig) = ORIGINAL_BUILD_FRAME.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_BUILD_FRAME) else { return 0 };
     // The g-force vision edits the view this call publishes.
     let _building = crate::pilot::gload::BuildFrame::enter(s);
     let at = (s + OFF_SIM_SCENE_ANCHOR_POS) as *mut [f64; 3];
@@ -219,7 +219,7 @@ pub(crate) unsafe extern "system" fn build_frame_detour(s: usize, a2: usize, a3:
 /// held. While watching it counts as held, so the mouse orbits; every other condition (menus,
 /// dialogs, the map) is still the game's.
 pub(crate) unsafe extern "system" fn look_detour(g: usize, a2: usize, a3: usize, a4: usize) -> u8 {
-    let Some(orig) = ORIGINAL_LOOK.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_LOOK) else { return 0 };
     let held = (g + OFF_SIM_LOOK_BUTTON) as *mut u8;
     if !ACTIVE.load(Ordering::Relaxed) || g != crate::game::flight::sim_state() || !readable(g + OFF_SIM_LOOK_BUTTON, 1) {
         return orig(g, a2, a3, a4);
@@ -234,7 +234,7 @@ pub(crate) unsafe extern "system" fn look_detour(g: usize, a2: usize, a3: usize,
 
 /// `camera_ctrl_step` (render thread, `C` = camera controller, dt in xmm2).
 pub(crate) unsafe extern "system" fn step_detour(c: usize, flag: usize, dt: f32, a4: usize) -> usize {
-    let Some(orig) = ORIGINAL_STEP.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_STEP) else { return 0 };
     let on = std::panic::catch_unwind(|| unsafe { take_over(c) }).unwrap_or(false);
     ACTIVE.store(on, Ordering::Relaxed);
     orig(c, flag, dt, a4)
@@ -261,9 +261,110 @@ unsafe fn take_over(c: usize) -> bool {
 /// `camera_ctrl_send_status`: skipped while watching, so the orbit neither turns the player
 /// nor moves the audio listener to the missile.
 pub(crate) unsafe extern "system" fn status_detour(c: usize, a2: usize, a3: usize, a4: usize) -> usize {
-    let Some(orig) = ORIGINAL_STATUS.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_STATUS) else { return 0 };
     if ACTIVE.load(Ordering::Relaxed) {
         return 0;
     }
     orig(c, a2, a3, a4)
+}
+
+pub(crate) unsafe fn install_watch_hooks(base: usize) {
+    let a = stormworks_core::addrs::get();
+    let (Some(r_step), Some(r_status), Some(r_sync), Some(r_look)) = (a.camera_step, a.camera_status, a.camera_sync, a.mouse_look_allowed) else {
+        crate::logging::log_line("camera controller addresses not resolved; watch camera off");
+        return;
+    };
+    #[cfg(feature = "standalone")]
+    {
+        use std::ffi::c_void;
+        let targets: [stormworks_core::hook::Target<'_>; 4] = [
+            ("watch status", Some(r_status), status_detour as *mut c_void, ORIGINAL_STATUS.slot()),
+            ("watch look", Some(r_look), look_detour as *mut c_void, ORIGINAL_LOOK.slot()),
+            ("watch sync", Some(r_sync), sync_detour as *mut c_void, ORIGINAL_SYNC.slot()),
+            ("watch step", Some(r_step), step_detour as *mut c_void, ORIGINAL_STEP.slot()),
+        ];
+        match stormworks_core::hook::install_group(base, &targets) {
+            Ok(()) => {
+                AVAILABLE.store(true, Ordering::Relaxed);
+                crate::logging::log_line("watch camera hooks installed");
+            }
+            Err(e) => crate::logging::log_line(&format!("watch camera hooks: {e}")),
+        }
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let (a_status, a_look, a_sync, a_step) = (base + r_status, base + r_look, base + r_sync, base + r_step);
+        let ok = crate::hook::verify(a_status, &[])
+            && crate::hook::verify(a_look, &[])
+            && crate::hook::verify(a_sync, &[])
+            && crate::hook::verify(a_step, &[]);
+        if !ok {
+            crate::logging::log_line("watch camera hooks: invalid address");
+            return;
+        }
+        if !swml::hook_address!(a_status, status_detour, ORIGINAL_STATUS) {
+            crate::logging::log_line("watch camera hooks: watch status failed");
+            return;
+        }
+        if !swml::hook_address!(a_look, look_detour, ORIGINAL_LOOK) {
+            let _ = swml::hooks::unhook(a_status);
+            crate::logging::log_line("watch camera hooks: watch look failed");
+            return;
+        }
+        if !swml::hook_address!(a_sync, sync_detour, ORIGINAL_SYNC) {
+            let _ = swml::hooks::unhook(a_look);
+            let _ = swml::hooks::unhook(a_status);
+            crate::logging::log_line("watch camera hooks: watch sync failed");
+            return;
+        }
+        if !swml::hook_address!(a_step, step_detour, ORIGINAL_STEP) {
+            let _ = swml::hooks::unhook(a_sync);
+            let _ = swml::hooks::unhook(a_look);
+            let _ = swml::hooks::unhook(a_status);
+            crate::logging::log_line("watch camera hooks: watch step failed");
+            return;
+        }
+        AVAILABLE.store(true, Ordering::Relaxed);
+        crate::logging::log_line("watch camera hooks installed");
+    }
+}
+
+pub(crate) unsafe fn install_lod_hook(base: usize) {
+    let rva = stormworks_core::addrs::get().build_frame;
+    #[cfg(feature = "standalone")]
+    match crate::hook::install_rva("build_frame", base, rva, build_frame_detour as *mut std::ffi::c_void, &ORIGINAL_BUILD_FRAME) {
+        Ok(_) => crate::logging::log_line("watch detail hook installed"),
+        Err(e) => crate::logging::log_line(&format!("{e}; watched vehicles lose part detail past 750 m")),
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        if let Some(rva) = rva {
+            let at = base + rva;
+            if crate::hook::verify(at, &[]) && swml::hook_address!(at, build_frame_detour, ORIGINAL_BUILD_FRAME) {
+                crate::logging::log_line("watch detail hook installed");
+                return;
+            }
+        }
+        crate::logging::log_line("build_frame hook failed; watched vehicles lose part detail past 750 m");
+    }
+}
+
+pub(crate) unsafe fn install_cursor_hook(base: usize) {
+    let rva = stormworks_core::addrs::get().set_cursor_disabled;
+    #[cfg(feature = "standalone")]
+    match crate::hook::install_rva("set_cursor_disabled", base, rva, set_cursor_detour as *mut std::ffi::c_void, &ORIGINAL_SET_CURSOR) {
+        Ok(_) => crate::logging::log_line("cursor hook installed"),
+        Err(e) => crate::logging::log_line(&format!("{e}; F8 list keeps the game's cursor")),
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        if let Some(rva) = rva {
+            let at = base + rva;
+            if crate::hook::verify(at, &[]) && swml::hook_address!(at, set_cursor_detour, ORIGINAL_SET_CURSOR) {
+                crate::logging::log_line("cursor hook installed");
+                return;
+            }
+        }
+        crate::logging::log_line("set_cursor_disabled hook failed; F8 list keeps the game's cursor");
+    }
 }

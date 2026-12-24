@@ -12,11 +12,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "standalone")]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-use crate::hook::{install_group, Original};
+#[cfg(feature = "standalone")]
+use crate::hook::install_group;
+use crate::hook::{get_orig, Original};
 
 use crate::editor::{ptr_ok, ring};
 use crate::logging::log_line;
@@ -63,6 +66,7 @@ static O_UNDO_FROM_COMP: Original<Fn3> = Original::new();
 static O_UNDO_COPY: Original<Fn2> = Original::new();
 static O_UNDO_APPLY: Original<Fn6> = Original::new();
 static O_VEHICLE_SER: Original<Fn4> = Original::new();
+static VEHICLE_SER_HOOKED: AtomicBool = AtomicBool::new(false);
 static O_PLAYER_SPAWN: Original<Fn5> = Original::new();
 /// The plugin's mark text with its player tag added (`tag_player_spawns`).
 static PLAYER_TAG: OnceLock<fn(&str) -> String> = OnceLock::new();
@@ -162,7 +166,7 @@ fn once(flag: &AtomicBool, msg: impl FnOnce() -> String) {
 }
 
 unsafe extern "system" fn body_ser_xml_detour(body: usize, ctx: usize, ser: usize, node: usize, compact: usize) -> usize {
-    let Some(o) = O_BODY_SER_XML.get() else {
+    let Some(o) = get_orig(&O_BODY_SER_XML) else {
         return 0;
     };
     let _ = std::panic::catch_unwind(|| {
@@ -198,7 +202,7 @@ unsafe fn same_def(src: usize, comp: usize) -> bool {
 }
 
 unsafe extern "system" fn def_ref_ser_detour(src: usize, a2: usize, ser: usize, node: usize, compact: usize) -> usize {
-    let Some(o) = O_DEF_REF_SER.get() else {
+    let Some(o) = get_orig(&O_DEF_REF_SER) else {
         return 0;
     };
     let r = o(src, a2, ser, node, compact);
@@ -271,7 +275,7 @@ unsafe fn attr_text(node: usize, name: &[u8]) -> Option<String> {
 }
 
 unsafe extern "system" fn create_by_class_detour(body: usize, class: usize) -> usize {
-    let Some(o) = O_CREATE_BY_CLASS.get() else {
+    let Some(o) = get_orig(&O_CREATE_BY_CLASS) else {
         return 0;
     };
     let comp = o(body, class);
@@ -289,7 +293,7 @@ unsafe extern "system" fn create_by_class_detour(body: usize, class: usize) -> u
 }
 
 unsafe extern "system" fn body_ser_bin_detour(body: usize, ctx: usize, ser: usize, node: usize, compact: usize) -> usize {
-    let Some(o) = O_BODY_SER_BIN.get() else {
+    let Some(o) = get_orig(&O_BODY_SER_BIN) else {
         return 0;
     };
     let (write, before) = std::panic::catch_unwind(|| {
@@ -336,7 +340,7 @@ unsafe extern "system" fn body_ser_bin_detour(body: usize, ctx: usize, ser: usiz
 /// Around every binary vehicle write and read: the bodies' marks go after the vehicle's data, and
 /// come back from there onto the parts the read made (over what the signature cache gave them).
 unsafe extern "system" fn vehicle_ser_detour(vehicle: usize, ctx: usize, ser: usize, node: usize) -> usize {
-    let Some(o) = O_VEHICLE_SER.get() else { return 0 };
+    let Some(o) = get_orig(&O_VEHICLE_SER) else { return 0 };
     let write = std::panic::catch_unwind(|| {
         let w = ser_write_flag(ser);
         (w <= 1 && ser_is(ser, 1, w)).then_some(w)
@@ -381,7 +385,7 @@ fn tag_player(read: &[Option<Vec<usize>>], tag: fn(&str) -> String) {
 }
 
 unsafe extern "system" fn player_spawn_detour(a1: usize, a2: usize, a3: usize, a4: usize, msg: usize) -> usize {
-    let Some(o) = O_PLAYER_SPAWN.get() else { return 0 };
+    let Some(o) = get_orig(&O_PLAYER_SPAWN) else { return 0 };
     let was = PLAYER_SPAWN.with(|p| p.replace(true));
     let r = o(a1, a2, a3, a4, msg);
     PLAYER_SPAWN.with(|p| p.set(was));
@@ -394,15 +398,27 @@ unsafe extern "system" fn player_spawn_detour(a1: usize, a2: usize, a3: usize, a
 /// # Safety
 /// Hooks the game; call once at bootstrap, after `install`.
 pub unsafe fn tag_player_spawns(tag: fn(&str) -> String) {
-    if O_VEHICLE_SER.get().is_none() {
+    if !VEHICLE_SER_HOOKED.load(Ordering::Relaxed) {
         log_line("player spawns not tagged: the vehicle data hook is not installed");
         return;
     }
     let _ = PLAYER_TAG.set(tag);
     let base = MODULE_BASE.load(Ordering::SeqCst);
+    #[cfg(feature = "standalone")]
     match crate::hook::install_rva("host_handle_request_spawn_vehicle_msg", base, crate::addrs::get().player_spawn, player_spawn_detour as *mut c_void, &O_PLAYER_SPAWN) {
         Ok(_) => log_line("player spawn hook installed (vehicles players spawn are tagged)"),
         Err(e) => log_line(&format!("{e}; vehicles players spawn are not tagged")),
+    }
+    #[cfg(not(feature = "standalone"))]
+    if let Some(rva) = crate::addrs::get().player_spawn {
+        let at = base + rva;
+        if crate::hook::verify(at, &[]) && swml::hook_address!(at, player_spawn_detour, O_PLAYER_SPAWN) {
+            log_line("player spawn hook installed (vehicles players spawn are tagged)");
+        } else {
+            log_line("host_handle_request_spawn_vehicle_msg hook failed; vehicles players spawn are not tagged");
+        }
+    } else {
+        log_line("host_handle_request_spawn_vehicle_msg: address not resolved; vehicles players spawn are not tagged");
     }
 }
 
@@ -466,7 +482,7 @@ unsafe fn apply(ser: usize, attr: &str, read: &[Option<Vec<usize>>]) {
 }
 
 unsafe extern "system" fn factory_detour(def: usize, placement: usize, uid: usize) -> usize {
-    let Some(o) = O_FACTORY.get() else { return 0 };
+    let Some(o) = get_orig(&O_FACTORY) else { return 0 };
     let comp = o(def, placement, uid);
     if comp != 0 {
         let _ = std::panic::catch_unwind(|| {
@@ -482,7 +498,7 @@ unsafe extern "system" fn factory_detour(def: usize, placement: usize, uid: usiz
 }
 
 unsafe extern "system" fn clone_state_detour(dst: usize, src: usize, ser: usize, ctx: usize) -> usize {
-    let Some(o) = O_CLONE_STATE.get() else {
+    let Some(o) = get_orig(&O_CLONE_STATE) else {
         return 0;
     };
     let r = o(dst, src, ser, ctx);
@@ -495,7 +511,7 @@ fn records() -> std::sync::MutexGuard<'static, HashMap<usize, String>> {
 }
 
 unsafe extern "system" fn undo_from_comp_detour(rec: usize, src: usize, ser: usize) -> usize {
-    let Some(o) = O_UNDO_FROM_COMP.get() else {
+    let Some(o) = get_orig(&O_UNDO_FROM_COMP) else {
         return 0;
     };
     let r = o(rec, src, ser);
@@ -509,7 +525,7 @@ unsafe extern "system" fn undo_from_comp_detour(rec: usize, src: usize, ser: usi
 }
 
 unsafe extern "system" fn undo_copy_detour(dst: usize, src: usize) -> usize {
-    let Some(o) = O_UNDO_COPY.get() else { return 0 };
+    let Some(o) = get_orig(&O_UNDO_COPY) else { return 0 };
     let r = o(dst, src);
     let _ = std::panic::catch_unwind(|| {
         let mut t = records();
@@ -522,7 +538,7 @@ unsafe extern "system" fn undo_copy_detour(dst: usize, src: usize) -> usize {
 }
 
 unsafe extern "system" fn undo_apply_detour(a1: usize, a2: usize, a3: usize, a4: usize, rec: usize, editor: usize) -> usize {
-    let Some(o) = O_UNDO_APPLY.get() else {
+    let Some(o) = get_orig(&O_UNDO_APPLY) else {
         return 0;
     };
     let outer = std::panic::catch_unwind(|| UNDO.with(|u| u.replace(Some((rec, Vec::new()))))).ok().flatten();
@@ -550,31 +566,89 @@ pub unsafe fn install(attr: &'static [u8], legacy: Option<(&'static [u8], fn(&st
     };
     let _ = SER_STRING_FIELD.set(std::mem::transmute::<usize, SerStringField>(base + rva_ser_str));
     let _ = ATTR_FIND.set(std::mem::transmute::<usize, AttrFind>(base + rva_attr_find));
-    if let Err(e) = install_group(base, &[
-        ("body_serialize_components", addrs.body_ser_xml, body_ser_xml_detour as *mut c_void, O_BODY_SER_XML.slot()),
-        ("component_def_ref_serialize", addrs.def_ref_ser, def_ref_ser_detour as *mut c_void, O_DEF_REF_SER.slot()),
-        ("body_create_component_by_class", addrs.create_by_class, create_by_class_detour as *mut c_void, O_CREATE_BY_CLASS.slot()),
-        ("body_serialize_components_binary", addrs.body_ser_bin, body_ser_bin_detour as *mut c_void, O_BODY_SER_BIN.slot()),
-        ("veh_component_factory", addrs.factory, factory_detour as *mut c_void, O_FACTORY.slot()),
-        ("component_clone_state", addrs.clone_state, clone_state_detour as *mut c_void, O_CLONE_STATE.slot()),
-    ]) {
-        log_line(&format!("{e}; designations are not stored in vehicle files"));
-        return;
-    }
-    HOOKED.store(true, Ordering::Relaxed);
-    log_line("mark hooks installed (designations stored in vehicle files)");
+    #[cfg(feature = "standalone")]
+    {
+        if let Err(e) = install_group(base, &[
+            ("body_serialize_components", addrs.body_ser_xml, body_ser_xml_detour as *mut c_void, O_BODY_SER_XML.slot()),
+            ("component_def_ref_serialize", addrs.def_ref_ser, def_ref_ser_detour as *mut c_void, O_DEF_REF_SER.slot()),
+            ("body_create_component_by_class", addrs.create_by_class, create_by_class_detour as *mut c_void, O_CREATE_BY_CLASS.slot()),
+            ("body_serialize_components_binary", addrs.body_ser_bin, body_ser_bin_detour as *mut c_void, O_BODY_SER_BIN.slot()),
+            ("veh_component_factory", addrs.factory, factory_detour as *mut c_void, O_FACTORY.slot()),
+            ("component_clone_state", addrs.clone_state, clone_state_detour as *mut c_void, O_CLONE_STATE.slot()),
+        ]) {
+            log_line(&format!("{e}; designations are not stored in vehicle files"));
+            return;
+        }
+        HOOKED.store(true, Ordering::Relaxed);
+        log_line("mark hooks installed (designations stored in vehicle files)");
 
-    match crate::hook::install_rva("vehicle_serialize_xml", base, addrs.vehicle_ser, vehicle_ser_detour as *mut c_void, &O_VEHICLE_SER) {
-        Ok(_) => log_line("vehicle data hook installed (designations travel with a spawned vehicle)"),
-        Err(e) => log_line(&format!("{e}; a multiplayer host does not get a client's designations")),
-    }
+        match crate::hook::install_rva("vehicle_serialize_xml", base, addrs.vehicle_ser, vehicle_ser_detour as *mut c_void, &O_VEHICLE_SER) {
+            Ok(_) => {
+                VEHICLE_SER_HOOKED.store(true, Ordering::Relaxed);
+                log_line("vehicle data hook installed (designations travel with a spawned vehicle)");
+            }
+            Err(e) => log_line(&format!("{e}; a multiplayer host does not get a client's designations")),
+        }
 
-    if let Err(e) = install_group(base, &[
-        ("undo_record_from_component", addrs.undo_from_comp, undo_from_comp_detour as *mut c_void, O_UNDO_FROM_COMP.slot()),
-        ("undo_record_copy", addrs.undo_copy, undo_copy_detour as *mut c_void, O_UNDO_COPY.slot()),
-        ("undo_record_apply_component", addrs.undo_apply, undo_apply_detour as *mut c_void, O_UNDO_APPLY.slot()),
-    ]) {
-        log_line(&format!("{e}; undoing a delete loses the part's designations"));
-        return;
+        if let Err(e) = install_group(base, &[
+            ("undo_record_from_component", addrs.undo_from_comp, undo_from_comp_detour as *mut c_void, O_UNDO_FROM_COMP.slot()),
+            ("undo_record_copy", addrs.undo_copy, undo_copy_detour as *mut c_void, O_UNDO_COPY.slot()),
+            ("undo_record_apply_component", addrs.undo_apply, undo_apply_detour as *mut c_void, O_UNDO_APPLY.slot()),
+        ]) {
+            log_line(&format!("{e}; undoing a delete loses the part's designations"));
+            return;
+        }
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let (Some(a1), Some(a2), Some(a3), Some(a4), Some(a5), Some(a6)) = (
+            addrs.body_ser_xml,
+            addrs.def_ref_ser,
+            addrs.create_by_class,
+            addrs.body_ser_bin,
+            addrs.factory,
+            addrs.clone_state,
+        ) else {
+            log_line("mark hooks: address not resolved; designations are not stored in vehicle files");
+            return;
+        };
+        let mut installed = Vec::new();
+        let ok = swml::hook_address!(base + a1, body_ser_xml_detour, O_BODY_SER_XML) && { installed.push(base + a1); true }
+            && swml::hook_address!(base + a2, def_ref_ser_detour, O_DEF_REF_SER) && { installed.push(base + a2); true }
+            && swml::hook_address!(base + a3, create_by_class_detour, O_CREATE_BY_CLASS) && { installed.push(base + a3); true }
+            && swml::hook_address!(base + a4, body_ser_bin_detour, O_BODY_SER_BIN) && { installed.push(base + a4); true }
+            && swml::hook_address!(base + a5, factory_detour, O_FACTORY) && { installed.push(base + a5); true }
+            && swml::hook_address!(base + a6, clone_state_detour, O_CLONE_STATE) && { installed.push(base + a6); true };
+        if !ok {
+            for at in installed.into_iter().rev() {
+                let _ = swml::hooks::unhook(at);
+            }
+            log_line("mark hooks install failed; designations are not stored in vehicle files");
+            return;
+        }
+        HOOKED.store(true, Ordering::Relaxed);
+        log_line("mark hooks installed (designations stored in vehicle files)");
+
+        if let Some(rva) = addrs.vehicle_ser {
+            if swml::hook_address!(base + rva, vehicle_ser_detour, O_VEHICLE_SER) {
+                VEHICLE_SER_HOOKED.store(true, Ordering::Relaxed);
+                log_line("vehicle data hook installed (designations travel with a spawned vehicle)");
+            } else {
+                log_line("vehicle_serialize_xml hook failed; a multiplayer host does not get a client's designations");
+            }
+        }
+
+        if let (Some(u1), Some(u2), Some(u3)) = (addrs.undo_from_comp, addrs.undo_copy, addrs.undo_apply) {
+            let mut u_inst = Vec::new();
+            let u_ok = swml::hook_address!(base + u1, undo_from_comp_detour, O_UNDO_FROM_COMP) && { u_inst.push(base + u1); true }
+                && swml::hook_address!(base + u2, undo_copy_detour, O_UNDO_COPY) && { u_inst.push(base + u2); true }
+                && swml::hook_address!(base + u3, undo_apply_detour, O_UNDO_APPLY) && { u_inst.push(base + u3); true };
+            if !u_ok {
+                for at in u_inst.into_iter().rev() {
+                    let _ = swml::hooks::unhook(at);
+                }
+                log_line("undo hooks failed; undoing a delete loses the part's designations");
+            }
+        }
     }
 }

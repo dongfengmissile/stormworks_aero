@@ -5,7 +5,9 @@
 //! nearest propeller disc, so it is not hidden behind the vehicle's own glass).
 
 use std::ffi::{c_void, CStr, CString};
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+#[cfg(feature = "standalone")]
+use std::sync::atomic::{AtomicPtr, AtomicUsize};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 use crate::fx::Head;
@@ -13,22 +15,26 @@ use crate::logging::log_line;
 use crate::memory::{read_u32_at, read_usize_at};
 
 /// Return addresses of the pre-glass and post-glass calls the detour acts on; the trampoline to the original.
+#[cfg(feature = "standalone")]
 static RET_SITE: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(feature = "standalone")]
 static RET_SITE_POST: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Snapshots drawn, how many placed by the exact drawn pose, and how many of those a step or more
 /// off the timing model (logged every 10 s in verbose builds).
 #[cfg(feature = "logging")]
-static DRAWN: AtomicUsize = AtomicUsize::new(0);
+static DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(feature = "logging")]
-static EXACT: AtomicUsize = AtomicUsize::new(0);
+static EXACT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(feature = "logging")]
-static AHEAD: AtomicUsize = AtomicUsize::new(0);
+static AHEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(feature = "logging")]
 static AHEAD_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "standalone")]
 static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 // At both calls r12 = render target set, r15 = view state, r13 = renderer (non-volatile, still the
 // caller's on entry). Draw with them, then go on to the original with its arguments untouched.
+#[cfg(feature = "standalone")]
 std::arch::global_asm!(
     ".globl aero_fx_depth_mask_detour",
     "aero_fx_depth_mask_detour:",
@@ -72,8 +78,19 @@ std::arch::global_asm!(
     post = sym post_glass,
     orig = sym ORIGINAL,
 );
+#[cfg(feature = "standalone")]
 extern "system" {
     fn aero_fx_depth_mask_detour();
+}
+
+#[cfg(not(feature = "standalone"))]
+extern "C" fn pre_glass_mid(r: &mut swml::patch::Registers) {
+    pre_glass(r.r12 as usize, r.r15 as usize, r.r13 as usize);
+}
+
+#[cfg(not(feature = "standalone"))]
+extern "C" fn post_glass_mid(r: &mut swml::patch::Registers) {
+    post_glass(r.r12 as usize, r.r15 as usize, r.r13 as usize);
 }
 
 /// Hooks `gl_set_depth_test_mask` for the effects. `Err`: the log line.
@@ -86,15 +103,30 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
         return Err("effects: gl_set_depth_test_mask or its call site not resolved; no effects drawn".to_string());
     };
     let (at, site) = (base + rva_gl, base + rva_site);
-    // `45 33 C0 B2 01 49 8B CE E8 <rel32>` is 13 bytes; return address is right after the call.
-    RET_SITE.store(site + 13, Ordering::SeqCst);
-    // Without the post-glass site the near dust is never drawn; everything else still is.
     let post = a.fx_call_site_post.map(|p| base + p);
-    if let Some(p) = post {
-        RET_SITE_POST.store(p + 13, Ordering::SeqCst);
+    #[cfg(feature = "standalone")]
+    {
+        // `45 33 C0 B2 01 49 8B CE E8 <rel32>` is 13 bytes; return address is right after the call.
+        RET_SITE.store(site + 13, Ordering::SeqCst);
+        // Without the post-glass site the near dust is never drawn; everything else still is.
+        if let Some(p) = post {
+            RET_SITE_POST.store(p + 13, Ordering::SeqCst);
+        }
+        stormworks_core::hook::install_raw("aero fx depth mask", at, &[], aero_fx_depth_mask_detour as *mut c_void, &ORIGINAL)
+            .map_err(|e| format!("effects: {e}"))?;
     }
-    stormworks_core::hook::install_raw("aero fx depth mask", at, &[], aero_fx_depth_mask_detour as *mut c_void, &ORIGINAL)
-        .map_err(|e| format!("effects: {e}"))?;
+    #[cfg(not(feature = "standalone"))]
+    {
+        let _ = at;
+        if !swml::mid_hook!(site, [0x45, 0x33, 0xC0, 0xB2, 0x01, 0x49, 0x8B, 0xCE], pre_glass_mid) {
+            return Err(format!("effects: pre-glass mid-hook failed at {site:#x}"));
+        }
+        if let Some(p) = post {
+            if !swml::mid_hook!(p, [0x45, 0x33, 0xC0, 0xB2, 0x01, 0x49, 0x8B, 0xCE], post_glass_mid) {
+                log_line(&format!("effects: post-glass mid-hook failed at {p:#x}; near dust disabled"));
+            }
+        }
+    }
     log_line(&format!("effects: drawing at {site:#x}, near dust at {post:#x?}"));
     INSTALLED.store(true, Ordering::Relaxed);
     Ok(())

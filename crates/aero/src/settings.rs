@@ -29,6 +29,64 @@ pub fn decode_f32(text: &str, name: &str) -> Option<f32> {
     crate::xml::tags(text).find(|t| t.name == "aero" && !t.close)?.get(name)?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
+/// Converts an SWML `swml_input::format` chord (e.g. `"F7"`, `"Ctrl+num0"`, `"mouse4"`, `"None"`)
+/// into the `stormworks_core::bind` key syntax. Returns `None` for keys not in `imgui::Key`
+/// (e.g. `F13`..`F24` or `Super+` chords).
+pub fn swml_binding_to_bind(chord: &str) -> Option<String> {
+    let chord = chord.trim();
+    if chord.is_empty() || chord.eq_ignore_ascii_case("none") {
+        return Some(String::from("None"));
+    }
+    let mut out = String::new();
+    let mut parts = chord.split('+').map(str::trim).peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_some() {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" => out.push_str("Ctrl+"),
+                "shift" => out.push_str("Shift+"),
+                "alt" => out.push_str("Alt+"),
+                _ => return None,
+            }
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        let mapped: &str = match lower.as_str() {
+            "a" => "A", "b" => "B", "c" => "C", "d" => "D", "e" => "E", "f" => "F", "g" => "G",
+            "h" => "H", "i" => "I", "j" => "J", "k" => "K", "l" => "L", "m" => "M", "n" => "N",
+            "o" => "O", "p" => "P", "q" => "Q", "r" => "R", "s" => "S", "t" => "T", "u" => "U",
+            "v" => "V", "w" => "W", "x" => "X", "y" => "Y", "z" => "Z",
+            "0" => "Alpha0", "1" => "Alpha1", "2" => "Alpha2", "3" => "Alpha3", "4" => "Alpha4",
+            "5" => "Alpha5", "6" => "Alpha6", "7" => "Alpha7", "8" => "Alpha8", "9" => "Alpha9",
+            "f1" => "F1", "f2" => "F2", "f3" => "F3", "f4" => "F4", "f5" => "F5", "f6" => "F6",
+            "f7" => "F7", "f8" => "F8", "f9" => "F9", "f10" => "F10", "f11" => "F11", "f12" => "F12",
+            "mouse1" => "MouseLeft", "mouse2" => "MouseRight", "mouse3" => "MouseMiddle",
+            "mouse4" => "MouseX1", "mouse5" => "MouseX2",
+            "backspace" => "Backspace", "tab" => "Tab", "enter" => "Enter", "escape" => "Escape",
+            "space" => "Space", "pageup" => "PageUp", "pagedown" => "PageDown", "end" => "End",
+            "home" => "Home", "left" => "LeftArrow", "up" => "UpArrow", "right" => "RightArrow",
+            "down" => "DownArrow", "insert" => "Insert", "delete" => "Delete", "plus" => "Equal",
+            "minus" => "Minus", "comma" => "Comma", "period" => "Period", "pause" => "Pause",
+            "capslock" => "CapsLock", "printscreen" => "PrintScreen",
+            "lsuper" => "LeftSuper", "rsuper" => "RightSuper", "menu" => "Menu",
+            "num0" => "Keypad0", "num1" => "Keypad1", "num2" => "Keypad2", "num3" => "Keypad3",
+            "num4" => "Keypad4", "num5" => "Keypad5", "num6" => "Keypad6", "num7" => "Keypad7",
+            "num8" => "Keypad8", "num9" => "Keypad9",
+            "nummultiply" => "KeypadMultiply", "numplus" => "KeypadAdd", "numminus" => "KeypadSubtract",
+            "numdecimal" => "KeypadDecimal", "numdivide" => "KeypadDivide",
+            "numlock" => "NumLock", "scrolllock" => "ScrollLock",
+            "lshift" => "LeftShift", "rshift" => "RightShift",
+            "lctrl" => "LeftCtrl", "rctrl" => "RightCtrl",
+            "lalt" => "LeftAlt", "ralt" => "RightAlt",
+            "semicolon" => "Semicolon", "slash" => "Slash", "grave" => "GraveAccent",
+            "lbracket" => "LeftBracket", "backslash" => "Backslash", "rbracket" => "RightBracket",
+            "apostrophe" => "Apostrophe",
+            _ => return None,
+        };
+        out.push_str(mapped);
+    }
+    Some(out)
+}
+
 #[cfg(windows)]
 mod file {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -246,9 +304,141 @@ mod file {
             log_line(&e);
         }
     }
+
+    #[cfg(not(feature = "standalone"))]
+    mod swml_keys {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        use super::{ANALYSIS_KEY, FLIGHT_DATA_KEY, VEHICLES_KEY};
+        use crate::logging::log_line;
+
+        const VK_F7: u32 = 0x76;
+        const VK_F8: u32 = 0x77;
+        const VK_F9: u32 = 0x78;
+
+        static USE_FALLBACK_ANALYSIS: AtomicBool = AtomicBool::new(false);
+        static USE_FALLBACK_VEHICLES: AtomicBool = AtomicBool::new(false);
+        static USE_FALLBACK_FLIGHT: AtomicBool = AtomicBool::new(false);
+        static FALLBACK_ANALYSIS: AtomicBool = AtomicBool::new(false);
+        static FALLBACK_VEHICLES: AtomicBool = AtomicBool::new(false);
+        static FALLBACK_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+        static WAS_PAUSED: AtomicBool = AtomicBool::new(false);
+        static SYNC_TICKS: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" {
+            fn aero_shim_action_list(out: *mut u8, cap: u32) -> u32;
+        }
+
+        fn on_analysis(down: bool) {
+            if down && USE_FALLBACK_ANALYSIS.load(Ordering::Relaxed) {
+                FALLBACK_ANALYSIS.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn on_vehicles(down: bool) {
+            if down && USE_FALLBACK_VEHICLES.load(Ordering::Relaxed) {
+                FALLBACK_VEHICLES.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn on_flight(down: bool) {
+            if down && USE_FALLBACK_FLIGHT.load(Ordering::Relaxed) {
+                FALLBACK_FLIGHT.store(true, Ordering::Relaxed);
+            }
+        }
+
+        pub(crate) fn install_keys() {
+            let after = c"action_photo_mode";
+            let k_analysis = swml::input::Key { name: "analysis_window", key: VK_F7, label: c"Aero: Analysis window", after };
+            let k_vehicles = swml::input::Key { name: "vehicle_list", key: VK_F8, label: c"Aero: Vehicle list", after };
+            let k_flight = swml::input::Key { name: "flight_data", key: VK_F9, label: c"Aero: Flight data", after };
+            let ok_a = swml::input::on_key(&k_analysis, on_analysis);
+            let ok_v = swml::input::on_key(&k_vehicles, on_vehicles);
+            let ok_f = swml::input::on_key(&k_flight, on_flight);
+            if ok_a && ok_v && ok_f {
+                log_line("swml keybinds registered (F7/F8/F9 in Settings > Controls)");
+                sync_keys();
+            } else {
+                log_line(&format!("swml keybinds registration partial/unavailable (analysis={ok_a} vehicles={ok_v} flight={ok_f})"));
+            }
+        }
+
+        fn apply_binding(chord: &str, bind: &stormworks_core::bind::Bind, fallback: &AtomicBool) {
+            if let Some(mapped) = crate::settings::swml_binding_to_bind(chord) {
+                if bind.set(&mapped) {
+                    fallback.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+            // Key outside imgui::Key (e.g. F13-F24 or Super+ chord): let SWML's action callback drive it.
+            let _ = bind.set("None");
+            fallback.store(true, Ordering::Relaxed);
+        }
+
+        fn sync_keys() {
+            let need = unsafe { aero_shim_action_list(std::ptr::null_mut(), 0) };
+            if need == 0 || need > 1 << 20 {
+                return;
+            }
+            let mut buf = vec![0u8; need as usize];
+            let got = unsafe { aero_shim_action_list(buf.as_mut_ptr(), buf.len() as u32) };
+            if got == 0 {
+                return;
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let Ok(text) = std::str::from_utf8(&buf[..end]) else { return };
+            let Ok(val) = swml::json::parse(text) else { return };
+            let Some(items) = val.as_array() else { return };
+            for item in items {
+                let (Some(name), Some(binding)) = (item.get("name").and_then(|v| v.as_str()), item.get("binding").and_then(|v| v.as_str())) else {
+                    continue;
+                };
+                match name {
+                    "aero.analysis_window" => apply_binding(binding, &ANALYSIS_KEY, &USE_FALLBACK_ANALYSIS),
+                    "aero.vehicle_list" => apply_binding(binding, &VEHICLES_KEY, &USE_FALLBACK_VEHICLES),
+                    "aero.flight_data" => apply_binding(binding, &FLIGHT_DATA_KEY, &USE_FALLBACK_FLIGHT),
+                    _ => {}
+                }
+            }
+        }
+
+        pub(crate) fn poll_keys() {
+            let paused = stormworks_core::ui_pass::pause_open();
+            let left_pause = WAS_PAUSED.swap(paused, Ordering::Relaxed) && !paused;
+            let tick = SYNC_TICKS.fetch_add(1, Ordering::Relaxed);
+            if left_pause || tick % 60 == 0 {
+                sync_keys();
+            }
+        }
+
+        pub(crate) fn take_fallback_analysis() -> bool {
+            FALLBACK_ANALYSIS.swap(false, Ordering::Relaxed)
+        }
+        pub(crate) fn take_fallback_vehicles() -> bool {
+            FALLBACK_VEHICLES.swap(false, Ordering::Relaxed)
+        }
+        pub(crate) fn take_fallback_flight_data() -> bool {
+            FALLBACK_FLIGHT.swap(false, Ordering::Relaxed)
+        }
+    }
+
+    #[cfg(feature = "standalone")]
+    mod swml_keys {
+        pub(crate) fn install_keys() {}
+        pub(crate) fn poll_keys() {}
+        pub(crate) fn take_fallback_analysis() -> bool { false }
+        pub(crate) fn take_fallback_vehicles() -> bool { false }
+        pub(crate) fn take_fallback_flight_data() -> bool { false }
+    }
+
+    pub(crate) use swml_keys::{install_keys, poll_keys, take_fallback_analysis, take_fallback_flight_data, take_fallback_vehicles};
 }
 #[cfg(windows)]
-pub(crate) use file::{load, save, ANALYSIS_KEY, FLIGHT_DATA_KEY, UNDO_KEY, VEHICLES_KEY, WING_PICK_KEY, WING_SELECT_KEY};
+pub(crate) use file::{
+    install_keys, load, poll_keys, save, take_fallback_analysis, take_fallback_flight_data, take_fallback_vehicles, ANALYSIS_KEY, FLIGHT_DATA_KEY, UNDO_KEY, VEHICLES_KEY, WING_PICK_KEY,
+    WING_SELECT_KEY,
+};
 
 #[cfg(test)]
 mod tests {
@@ -266,5 +456,27 @@ mod tests {
         let with_f = encode_all(&[("flight_model", true)], &[("g_force_intensity", 1.5)]);
         assert_eq!(decode_f32(&with_f, "g_force_intensity"), Some(1.5));
         assert_eq!(decode_f32(&with_f, "missing"), None);
+    }
+
+    #[test]
+    fn swml_bindings_map_to_valid_imgui_binds() {
+        for (swml_chord, expected) in [
+            ("F7", "F7"),
+            ("None", "None"),
+            ("Ctrl+F6", "Ctrl+F6"),
+            ("Shift+0", "Shift+Alpha0"),
+            ("Alt+left", "Alt+LeftArrow"),
+            ("num0", "Keypad0"),
+            ("plus", "Equal"),
+            ("mouse4", "MouseX1"),
+            ("K", "K"),
+        ] {
+            let mapped = swml_binding_to_bind(swml_chord).expect(swml_chord);
+            assert_eq!(mapped, expected);
+            #[cfg(windows)]
+            assert!(stormworks_core::bind::parse(&mapped).is_some(), "unparseable bind: {mapped}");
+        }
+        assert_eq!(swml_binding_to_bind("F13"), None);
+        assert_eq!(swml_binding_to_bind("Super+K"), None);
     }
 }

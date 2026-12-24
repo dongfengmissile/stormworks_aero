@@ -38,7 +38,7 @@ unsafe extern "system" fn connect_detour(net: usize, host: u64) -> usize {
         NET.store(net, Ordering::Relaxed);
         log_line(&format!("steam net: joining host {host}"));
     });
-    O_CONNECT.get().map_or(0, |o| o(net, host))
+    crate::hook::get_orig(&O_CONNECT).map_or(0, |o| o(net, host))
 }
 
 /// Hooks the game's connect, so that a client knows its host. Call once at bootstrap, under
@@ -47,9 +47,22 @@ unsafe extern "system" fn connect_detour(net: usize, host: u64) -> usize {
 /// Hooks the game.
 pub unsafe fn install() {
     let base = MODULE_BASE.load(Ordering::SeqCst);
+    #[cfg(feature = "standalone")]
     match crate::hook::install_rva("net_client_connect", base, crate::addrs::get().net_client_connect, connect_detour as *mut std::ffi::c_void, &O_CONNECT) {
         Ok(_) => log_line("steam net: connect hook installed (clients know their host)"),
         Err(e) => log_line(&format!("{e}; a client does not know its host, plugin messages off")),
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        imp::subscribe_all();
+        if let Some(rva) = crate::addrs::get().net_client_connect {
+            let at = base + rva;
+            if crate::hook::verify(at, &[]) && swml::hook_address!(at, connect_detour, O_CONNECT) {
+                log_line("steam net: connect hook installed (clients know their host)");
+                return;
+            }
+        }
+        log_line("net_client_connect hook failed; a client does not know its host, plugin messages off");
     }
 }
 
@@ -234,94 +247,97 @@ mod imp {
     }
 }
 
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 mod imp {
     use std::collections::HashMap;
-    use std::ffi::c_void;
-    use std::mem::size_of;
     use std::sync::atomic::{AtomicU8, Ordering};
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::{LazyLock, Mutex, Once};
 
     use super::{host_steam_id, session};
-    use crate::host::swml::{self, SwmlEvent, SwmlNetworkMessage, SwmlPeer, SWML_NET_MAX_PAYLOAD};
     use crate::hostsync::{chunk, Role};
+    use crate::logging::log_line;
 
     const MAX_INBOX: usize = 256;
+    const CH_SYNC: i32 = 0x5357_4145;
+    const CH_MOTION: i32 = 0x5357_4146;
+    const CH_GLOAD: i32 = 0x5357_4147;
+    const CH_FLEX: i32 = 0x5357_4148;
 
-    fn topic_for(channel: i32) -> String {
+    fn topic_name(channel: i32) -> Option<&'static str> {
         match channel {
-            0x5357_4145 => "aero.sync".into(),
-            0x5357_4146 => "aero.motion".into(),
-            0x5357_4147 => "aero.gload".into(),
-            0x5357_4148 => "aero.flex".into(),
-            c => format!("aero.ch_{:08x}", c as u32),
+            CH_SYNC => Some("sync"),
+            CH_MOTION => Some("motion"),
+            CH_GLOAD => Some("gload"),
+            CH_FLEX => Some("flex"),
+            _ => None,
         }
     }
 
-    /// Maps an opaque 16-byte SWML peer identity to a stable non-zero `u64` peer id.
-    /// When the provider stores a SteamID64 in the low 8 bytes with zero padding, returns it verbatim.
-    fn peer_id(peer: &SwmlPeer) -> u64 {
-        if peer.identity[8..16] == [0; 8] {
-            let low = u64::from_le_bytes(peer.identity[0..8].try_into().unwrap());
+    fn peer_id(peer: &swml::net::Peer) -> u64 {
+        let raw: [u8; 24] = unsafe { std::mem::transmute_copy(peer) };
+        if raw[8..16] == [0; 8] {
+            let low = u64::from_le_bytes(raw[0..8].try_into().unwrap());
             if low != 0 {
                 return low;
             }
         }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in peer.identity {
-            h ^= b as u64;
+        for b in &raw[0..16] {
+            h ^= *b as u64;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
         if h == 0 { 1 } else { h }
     }
 
-    fn find_peer(id: u64) -> Option<SwmlPeer> {
-        swml::network_peers().into_iter().find(|p| peer_id(p) == id)
+    fn find_peer(id: u64) -> Option<swml::net::Peer> {
+        swml::net::peers().into_iter().find(|p| peer_id(p) == id)
     }
 
+    #[derive(Default)]
     struct Inbox {
         reassembler: chunk::Reassembler,
         messages: Vec<(u64, Vec<u8>)>,
     }
 
-    static INBOXES: LazyLock<Mutex<HashMap<i32, &'static Mutex<Inbox>>>> = LazyLock::new(Default::default);
+    static INBOXES: LazyLock<Mutex<HashMap<i32, Inbox>>> = LazyLock::new(Default::default);
+    static SUBSCRIBED: Once = Once::new();
     static SEQ: AtomicU8 = AtomicU8::new(0);
 
-    unsafe extern "C" fn on_network_event(event: *const SwmlEvent, ctx: *mut c_void) {
-        let _ = std::panic::catch_unwind(|| {
-            if event.is_null() || ctx.is_null() {
-                return;
+    fn push_msg(channel: i32, msg: &swml::net::Message<'_>) {
+        let from = peer_id(&msg.peer);
+        let mut map = INBOXES.lock().unwrap_or_else(|p| p.into_inner());
+        let inbox = map.entry(channel).or_default();
+        if let Some(full) = inbox.reassembler.push(from, msg.data) {
+            if inbox.messages.len() >= MAX_INBOX {
+                inbox.messages.remove(0);
             }
-            let ev = &*event;
-            if ev.data.is_null() || (ev.data_size as usize) < size_of::<SwmlPeer>() + size_of::<u32>() {
-                return;
-            }
-            let msg = &*(ev.data as *const SwmlNetworkMessage);
-            let avail = (ev.data_size as usize).saturating_sub(std::mem::offset_of!(SwmlNetworkMessage, data)).min(SWML_NET_MAX_PAYLOAD);
-            let len = (msg.data_size as usize).min(avail);
-            let from = peer_id(&msg.peer);
-            let inbox = &*(ctx as *const Mutex<Inbox>);
-            let mut guard = inbox.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(full) = guard.reassembler.push(from, &msg.data[..len]) {
-                if guard.messages.len() >= MAX_INBOX {
-                    guard.messages.remove(0);
-                }
-                guard.messages.push((from, full));
-            }
-        });
+            inbox.messages.push((from, full));
+        }
     }
 
-    fn inbox_for(channel: i32) -> &'static Mutex<Inbox> {
-        let mut map = INBOXES.lock().unwrap_or_else(|p| p.into_inner());
-        *map.entry(channel).or_insert_with(|| {
-            let inbox: &'static Mutex<Inbox> = Box::leak(Box::new(Mutex::new(Inbox {
-                reassembler: chunk::Reassembler::default(),
-                messages: Vec::new(),
-            })));
-            let topic = topic_for(channel);
-            let _ = unsafe { swml::subscribe(&topic, on_network_event, (inbox as *const Mutex<Inbox>) as *mut c_void) };
-            inbox
-        })
+    fn on_sync(m: &swml::net::Message<'_>) {
+        push_msg(CH_SYNC, m);
+    }
+    fn on_motion(m: &swml::net::Message<'_>) {
+        push_msg(CH_MOTION, m);
+    }
+    fn on_gload(m: &swml::net::Message<'_>) {
+        push_msg(CH_GLOAD, m);
+    }
+    fn on_flex(m: &swml::net::Message<'_>) {
+        push_msg(CH_FLEX, m);
+    }
+
+    pub(super) fn subscribe_all() {
+        SUBSCRIBED.call_once(|| {
+            let ok = swml::net::on_message("sync", on_sync)
+                && swml::net::on_message("motion", on_motion)
+                && swml::net::on_message("gload", on_gload)
+                && swml::net::on_message("flex", on_flex);
+            if !ok {
+                log_line("swml net: failed to subscribe to one or more message topics");
+            }
+        });
     }
 
     pub(super) fn connected(peer: u64) -> bool {
@@ -332,7 +348,7 @@ mod imp {
         match session() {
             Some((true, true)) => Role::Host,
             Some((true, false)) => {
-                let peers = swml::network_peers();
+                let peers = swml::net::peers();
                 if let Some(host) = host_steam_id() {
                     if peers.iter().any(|p| peer_id(p) == host) {
                         return Role::Client(host);
@@ -353,14 +369,12 @@ mod imp {
     }
 
     pub(super) fn send_reliable(channel: i32, to: u64, data: &[u8]) -> bool {
+        subscribe_all();
+        let Some(name) = topic_name(channel) else { return false };
         let Some(peer) = find_peer(to) else { return false };
-        let topic = topic_for(channel);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let pkts = chunk::encode(seq, data, SWML_NET_MAX_PAYLOAD);
-        if pkts.is_empty() {
-            return false;
-        }
-        pkts.iter().all(|pkt| swml::network_send(&peer, &topic, pkt))
+        let pkts = chunk::encode(seq, data, swml::net::MAX_MESSAGE);
+        !pkts.is_empty() && pkts.iter().all(|pkt| swml::net::send(&peer, name, pkt))
     }
 
     pub(super) fn send_unreliable(channel: i32, to: u64, data: &[u8]) -> i32 {
@@ -368,8 +382,8 @@ mod imp {
     }
 
     pub(super) fn receive(channel: i32) -> Vec<(u64, Vec<u8>)> {
-        let inbox = inbox_for(channel);
-        let mut guard = inbox.lock().unwrap_or_else(|p| p.into_inner());
-        std::mem::take(&mut guard.messages)
+        subscribe_all();
+        let mut map = INBOXES.lock().unwrap_or_else(|p| p.into_inner());
+        map.get_mut(&channel).map(|i| std::mem::take(&mut i.messages)).unwrap_or_default()
     }
 }

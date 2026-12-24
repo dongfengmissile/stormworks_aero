@@ -44,15 +44,185 @@ pub(crate) static PUSH_DITHER: OnceLock<PushDither> = OnceLock::new();
 /// spare forwarded unread: a detour that passes fewer leaves the opacity as stack garbage.
 pub(crate) type DitherDraw = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 pub(crate) static ORIGINAL_DITHER_DRAW: stormworks_core::hook::Original<DitherDraw> = stormworks_core::hook::Original::new();
-/// `render_scene_with_cameras`' trampoline, for `render_scene_shim`.
+/// `render_scene_with_cameras`' trampoline, for `render_scene_shim` / `render_scene_detour`.
+#[cfg(feature = "standalone")]
 pub(crate) static ORIGINAL_RENDER_SCENE: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+#[cfg(not(feature = "standalone"))]
+type RenderScene = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+#[cfg(not(feature = "standalone"))]
+static ORIGINAL_RENDER_SCENE: stormworks_core::hook::Original<RenderScene> = stormworks_core::hook::Original::new();
 /// The frame state of the view being drawn (render thread).
 static RENDER_VIEW: AtomicUsize = AtomicUsize::new(0);
 
 /// `render_scene_with_cameras` entry: note its view (r8), then on to the original, arguments untouched.
+#[cfg(feature = "standalone")]
 #[unsafe(naked)]
 pub(crate) unsafe extern "system" fn render_scene_shim() {
     core::arch::naked_asm!("mov [rip + {view}], r8", "jmp qword ptr [rip + {orig}]", view = sym RENDER_VIEW, orig = sym ORIGINAL_RENDER_SCENE);
+}
+
+#[cfg(not(feature = "standalone"))]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn render_scene_detour(
+    a1: usize,
+    a2: usize,
+    view: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+) -> usize {
+    RENDER_VIEW.store(view, Ordering::Relaxed);
+    stormworks_core::hook::get_orig(&ORIGINAL_RENDER_SCENE).map_or(0, |o| o(a1, a2, view, a4, a5, a6, a7, a8))
+}
+
+/// Rotor blur: the three pushes first (they route tagged items), the draw last, all or nothing,
+/// since tagged colours reaching an unhooked push would draw wrong.
+pub(crate) unsafe fn install_blur_hooks(base: usize) {
+    let a = stormworks_core::addrs::get();
+    let (Some(r_push232), Some(r_sh_a), Some(r_sh_b), Some(r_push_dither), Some(r_fe_draw)) =
+        (a.push_232, a.push_shadow_a, a.push_shadow_b, a.push_dither, a.force_emitter_draw)
+    else {
+        log_line("rotor blur: addresses not resolved, blades drawn sharp");
+        return;
+    };
+    let _ = PUSH_DITHER.set(std::mem::transmute::<usize, _>(base + r_push_dither));
+    // Core blur hooks (3 pushes + force_emitter_draw): create all 4 before enabling any, rolling back
+    // if one fails so tagged colours never reach an unhooked push.
+    #[cfg(feature = "standalone")]
+    {
+        use std::ffi::c_void;
+        let core_targets: [stormworks_core::hook::Target<'_>; 4] = [
+            ("rotor blur push232", Some(r_push232), push232_detour as *mut c_void, ORIGINAL_232.slot()),
+            ("rotor blur shadow_a", Some(r_sh_a), shadow_a_detour as *mut c_void, ORIGINAL_SHADOW_A.slot()),
+            ("rotor blur shadow_b", Some(r_sh_b), shadow_b_detour as *mut c_void, ORIGINAL_SHADOW_B.slot()),
+            ("rotor blur draw", Some(r_fe_draw), draw_detour as *mut c_void, ORIGINAL_DRAW.slot()),
+        ];
+        if let Err(e) = stormworks_core::hook::install_group(base, &core_targets) {
+            log_line(&format!("rotor blur: {e}"));
+            return;
+        }
+        if let (Some(r_dither), Some(r_render)) = (a.dither_draw, a.render_scene) {
+            if let Err(e) = stormworks_core::hook::install_raw(
+                "rotor blur render scene",
+                base + r_render,
+                &[],
+                render_scene_shim as *mut c_void,
+                &ORIGINAL_RENDER_SCENE,
+            ) {
+                log_line(&format!("rotor blur: {e}"));
+            } else if let Err(e) = crate::hook::install_rva("rotor blur dither draw", base, Some(r_dither), dither_draw_detour as *mut c_void, &ORIGINAL_DITHER_DRAW) {
+                log_line(&format!("rotor blur: {e}"));
+            }
+        } else {
+            log_line("rotor blur: dither draw not resolved; blurred blades lead the vehicle by up to a tick");
+        }
+        if let Some(r_pp) = a.prop_panel {
+            if let Err(e) = crate::gui::toolbar::install_prop_panel(base, r_pp) {
+                log_line(&format!("rotor blur: {e}"));
+            }
+        } else {
+            log_line("force emitter config panel not resolved: no Blade Width row");
+        }
+        if let Some(r_m1) = a.draw_def_mesh1 {
+            if let Err(e) = crate::hook::install_rva("draw_def_mesh1", base, Some(r_m1), mesh1_detour as *mut c_void, &ORIGINAL_MESH1) {
+                log_line(&format!("rotor blur: {e}"));
+            } else if let Some(r_ed) = a.force_emitter_editor_draw {
+                if let Err(e) = crate::hook::install_rva("force_emitter_editor_draw", base, Some(r_ed), editor_draw_detour as *mut c_void, &ORIGINAL_EDITOR_DRAW) {
+                    log_line(&format!("rotor blur: {e}"));
+                }
+            }
+        } else {
+            log_line("draw_def_mesh1 not resolved: blades drawn at their own width");
+        }
+        if let Some(r_fin) = a.finalize {
+            if let Err(e) = crate::rotor::bentblades::install(base, r_fin) {
+                log_line(&format!("rotor blur: {e}"));
+            }
+        } else {
+            log_line("definition_finalize_variant not resolved: blades drawn straight");
+        }
+        if let Some(r_m0) = a.draw_def_mesh0 {
+            if let Err(e) = crate::hook::install_rva("draw_def_mesh0", base, Some(r_m0), mesh0_detour as *mut c_void, &ORIGINAL_MESH0) {
+                log_line(&format!("rotor blur: {e}"));
+            }
+        } else {
+            log_line("draw_def_mesh0 not resolved: a tilted mast's hub is drawn upright");
+        }
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        let (a_232, a_sha, a_shb, a_draw) = (base + r_push232, base + r_sh_a, base + r_sh_b, base + r_fe_draw);
+        if !(crate::hook::verify(a_232, &[]) && crate::hook::verify(a_sha, &[]) && crate::hook::verify(a_shb, &[]) && crate::hook::verify(a_draw, &[])) {
+            log_line("rotor blur: invalid core hook address");
+            return;
+        }
+        if !swml::hook_address!(a_232, push232_detour, ORIGINAL_232) {
+            log_line("rotor blur: push232 hook failed");
+            return;
+        }
+        if !swml::hook_address!(a_sha, shadow_a_detour, ORIGINAL_SHADOW_A) {
+            let _ = swml::hooks::unhook(a_232);
+            log_line("rotor blur: shadow_a hook failed");
+            return;
+        }
+        if !swml::hook_address!(a_shb, shadow_b_detour, ORIGINAL_SHADOW_B) {
+            let _ = swml::hooks::unhook(a_sha);
+            let _ = swml::hooks::unhook(a_232);
+            log_line("rotor blur: shadow_b hook failed");
+            return;
+        }
+        if !swml::hook_address!(a_draw, draw_detour, ORIGINAL_DRAW) {
+            let _ = swml::hooks::unhook(a_shb);
+            let _ = swml::hooks::unhook(a_sha);
+            let _ = swml::hooks::unhook(a_232);
+            log_line("rotor blur: draw hook failed");
+            return;
+        }
+        if let (Some(r_dither), Some(r_render)) = (a.dither_draw, a.render_scene) {
+            if !(crate::hook::verify(base + r_render, &[]) && swml::hook_address!(base + r_render, render_scene_detour, ORIGINAL_RENDER_SCENE)) {
+                log_line("rotor blur: render_scene hook failed");
+            } else if !(crate::hook::verify(base + r_dither, &[]) && swml::hook_address!(base + r_dither, dither_draw_detour, ORIGINAL_DITHER_DRAW)) {
+                log_line("rotor blur: dither_draw hook failed");
+            }
+        } else {
+            log_line("rotor blur: dither draw not resolved; blurred blades lead the vehicle by up to a tick");
+        }
+        if let Some(r_pp) = a.prop_panel {
+            if let Err(e) = crate::gui::toolbar::install_prop_panel(base, r_pp) {
+                log_line(&format!("rotor blur: {e}"));
+            }
+        } else {
+            log_line("force emitter config panel not resolved: no Blade Width row");
+        }
+        if let Some(r_m1) = a.draw_def_mesh1 {
+            if !(crate::hook::verify(base + r_m1, &[]) && swml::hook_address!(base + r_m1, mesh1_detour, ORIGINAL_MESH1)) {
+                log_line("rotor blur: draw_def_mesh1 hook failed");
+            } else if let Some(r_ed) = a.force_emitter_editor_draw {
+                if !(crate::hook::verify(base + r_ed, &[]) && swml::hook_address!(base + r_ed, editor_draw_detour, ORIGINAL_EDITOR_DRAW)) {
+                    log_line("rotor blur: force_emitter_editor_draw hook failed");
+                }
+            }
+        } else {
+            log_line("draw_def_mesh1 not resolved: blades drawn at their own width");
+        }
+        if let Some(r_fin) = a.finalize {
+            if let Err(e) = crate::rotor::bentblades::install(base, r_fin) {
+                log_line(&format!("rotor blur: {e}"));
+            }
+        } else {
+            log_line("definition_finalize_variant not resolved: blades drawn straight");
+        }
+        if let Some(r_m0) = a.draw_def_mesh0 {
+            if !(crate::hook::verify(base + r_m0, &[]) && swml::hook_address!(base + r_m0, mesh0_detour, ORIGINAL_MESH0)) {
+                log_line("rotor blur: draw_def_mesh0 hook failed");
+            }
+        } else {
+            log_line("draw_def_mesh0 not resolved: a tilted mast's hub is drawn upright");
+        }
+    }
+    log_line("rotor blur hooks installed");
 }
 
 /// `opaque_dither_draw_item`: the game draws dither items at their current matrix, up to one physics
@@ -79,7 +249,7 @@ pub(crate) unsafe extern "system" fn dither_draw_detour(
     a15: usize,
     a16: usize,
 ) -> usize {
-    let Some(orig) = ORIGINAL_DITHER_DRAW.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_DITHER_DRAW) else { return 0 };
     if let Ok(Some(out)) = std::panic::catch_unwind(|| {
         sync_tls_world();
         let view = RENDER_VIEW.load(Ordering::Relaxed);
@@ -665,7 +835,7 @@ pub(crate) unsafe extern "system" fn draw_detour(c: usize, q: usize, ma: usize, 
         let head = flown(c);
         crate::rotor::hubdraw::headed(c, ma, mb, head, false, || tilted(c, ma, mb, || flexing(c, ma, mb, || pitched(c, ma, mb, || widened(c, || draw_part(c, q, ma, mb, a5, a6, a7, a8, a9, a10))))))
     })
-    .unwrap_or_else(|_| ORIGINAL_DRAW.get().map_or(0, |orig| orig(c, q, ma, mb, a5, a6, a7, a8, a9, a10)))
+    .unwrap_or_else(|_| stormworks_core::hook::get_orig(&ORIGINAL_DRAW).map_or(0, |orig| orig(c, q, ma, mb, a5, a6, a7, a8, a9, a10)))
 }
 
 /// A part definition's mirror signs (x, y, z: ±1), `def+0x40`.
@@ -739,7 +909,7 @@ unsafe fn flexing(c: usize, ma: usize, mb: usize, draw: impl FnOnce() -> usize) 
 /// The hub and mast (`draw_def_mesh0`): leaned with the mast while a tilted rotor draws.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn mesh0_detour(def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
-    let Some(orig) = ORIGINAL_MESH0.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_MESH0) else { return 0 };
     // A modelled head draws in the hub's place (`hubdraw`).
     match std::panic::catch_unwind(|| crate::rotor::hubdraw::draw_hub(def, q, ma, mb, a5, a6, a7, a8, a9)) {
         Ok(Some(r)) => return r,
@@ -835,7 +1005,7 @@ fn repitched(m: &[f64; 16], r1: [f64; 3], to: impl Fn(f64, [f64; 3]) -> f64) -> 
 /// and blades alike).
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn editor_draw_detour(c: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize) -> usize {
-    let Some(orig) = ORIGINAL_EDITOR_DRAW.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_EDITOR_DRAW) else { return 0 };
     std::panic::catch_unwind(|| {
         sync_tls_world();
         crate::rotor::coaxport::with_editor_comp(c, || {
@@ -862,7 +1032,7 @@ unsafe fn widened(c: usize, draw: impl FnOnce() -> usize) -> usize {
 /// and keeps the twist.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn mesh1_detour(def: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
-    let Some(orig) = ORIGINAL_MESH1.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_MESH1) else { return 0 };
     std::panic::catch_unwind(|| mesh1_inner(orig, def, q, ma, mb, a5, a6, a7, a8, a9))
         .unwrap_or_else(|_| orig(def, q, ma, mb, a5, a6, a7, a8, a9))
 }
@@ -989,7 +1159,7 @@ unsafe fn mesh1_inner(orig: Mesh1Draw, def: usize, q: usize, ma: usize, mb: usiz
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize) -> usize {
-    let Some(orig) = ORIGINAL_DRAW.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_DRAW) else { return 0 };
     let blur = std::panic::catch_unwind(|| blur_of(c)).ok().flatten();
     let phi = hinge_extra(c);
     if (blur.is_none() && phi == 0.0) || !readable(ma, 128) || !readable(mb, 128) {
@@ -1088,7 +1258,7 @@ pub(crate) unsafe extern "system" fn push232_detour(
     a15: usize,
     a16: usize,
 ) -> usize {
-    let Some(orig) = ORIGINAL_232.get() else { return 0 };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_232) else { return 0 };
     std::panic::catch_unwind(|| push232_inner(orig, a1, a2, a3, a4, ma, mb, bounds, light, c1, c2, c3, a12, a13, a14, a15, a16))
         .unwrap_or_else(|_| orig(a1, a2, a3, a4, ma, mb, bounds, light, c1, c2, c3, a12, a13, a14, a15, a16))
 }
@@ -1163,11 +1333,11 @@ unsafe fn shadow(orig: Option<PushShadow>, a1: usize, a2: usize, a3: usize, a4: 
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn shadow_a_detour(a1: usize, a2: usize, a3: usize, a4: usize, ma: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
-    shadow(ORIGINAL_SHADOW_A.get(), a1, a2, a3, a4, ma, a6, a7, a8, a9)
+    shadow(stormworks_core::hook::get_orig(&ORIGINAL_SHADOW_A), a1, a2, a3, a4, ma, a6, a7, a8, a9)
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe extern "system" fn shadow_b_detour(a1: usize, a2: usize, a3: usize, a4: usize, ma: usize, a6: usize, a7: usize, a8: usize, a9: usize) -> usize {
-    shadow(ORIGINAL_SHADOW_B.get(), a1, a2, a3, a4, ma, a6, a7, a8, a9)
+    shadow(stormworks_core::hook::get_orig(&ORIGINAL_SHADOW_B), a1, a2, a3, a4, ma, a6, a7, a8, a9)
 }
 
 

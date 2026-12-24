@@ -11,8 +11,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["standalone"]
 logging = ["stormworks_core/logging"]
-standalone = ["stormworks_core/standalone", "dep:hudhook"]
-swml = ["stormworks_core/swml"]
+standalone = ["stormworks_core/standalone", "dep:hudhook", "dep:windows-sys"]
+swml = ["stormworks_core/swml", "dep:swml"]
 
 [dependencies]
 stormworks_core = { path = "../core", default-features = false, features = ["bind"] }
@@ -20,4 +20,5 @@ stormworks_core = { path = "../core", default-features = false, features = ["bin
 [target.'cfg(windows)'.dependencies]
 imgui = { version = "0.12", features = ["tables-api"] }
 hudhook = { version = "0.7.1", default-features = false, features = ["opengl3"], optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+swml = { path = "../../swml/sdk", optional = true }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }

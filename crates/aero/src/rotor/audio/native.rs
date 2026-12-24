@@ -99,7 +99,13 @@ impl Api {
     pub(super) fn register(&self) -> Option<[[usize; 2]; 4]> {
         let mut descriptors = [[0; 2]; 4];
         for (i, bank) in BANKS.iter().enumerate() {
-            for (j, data) in bank.layers.iter().enumerate() {
+            for j in 0..2 {
+                #[cfg(feature = "standalone")]
+                let data: &[u8] = bank.layers[j];
+                #[cfg(not(feature = "standalone"))]
+                let owned = swml::assets::read(&format!("audio/{}_{}.ogg", bank.name, if j == 0 { "base" } else { "slap" }))?;
+                #[cfg(not(feature = "standalone"))]
+                let data: &[u8] = &owned;
                 let mut name = *b"aero_rotor_0.ogg\0";
                 name[11] += (2 * i + j) as u8;
                 let template = DescriptorTemplate::new(&mut name);

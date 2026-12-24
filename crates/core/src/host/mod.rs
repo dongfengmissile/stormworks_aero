@@ -3,8 +3,6 @@
 
 #[cfg(all(feature = "standalone", feature = "swml"))]
 compile_error!("enable either `standalone` or `swml`, not both");
-#[cfg(not(any(feature = "standalone", feature = "swml")))]
-compile_error!("enable either `standalone` or `swml`");
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -12,14 +10,16 @@ use std::sync::atomic::AtomicPtr;
 
 #[cfg(feature = "standalone")]
 pub mod standalone;
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 pub mod swml;
-#[cfg(all(feature = "swml", feature = "bind"))]
+#[cfg(not(feature = "standalone"))]
+pub mod win32_min;
+#[cfg(not(feature = "standalone"))]
 mod swml_overlay;
 
 #[cfg(feature = "standalone")]
 use standalone as imp;
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 use swml as imp;
 
 /// Initialise logging, fault reporting and the game's base address. Returns the plugin/mod folder

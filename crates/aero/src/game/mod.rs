@@ -1,5 +1,6 @@
 //! In-game integration: detours, the flight loop and the editor/camera hooks (Windows).
 
+#[cfg(feature = "standalone")]
 pub(crate) mod midhook;
 #[cfg(windows)]
 pub(crate) mod drawcap;

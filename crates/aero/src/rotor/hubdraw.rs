@@ -154,7 +154,10 @@ impl Head {
 }
 
 fn thread_id() -> u32 {
+    #[cfg(feature = "standalone")]
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+    #[cfg(not(feature = "standalone"))]
+    unsafe { stormworks_core::host::win32_min::GetCurrentThreadId() }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,6 +188,24 @@ fn paintable(c: usize) -> Option<(Drawing, f64)> {
 /// The Aircraft Propellers drawn in the workbench in the last second.
 pub(crate) fn paint_candidates() -> Vec<usize> {
     PAINTABLE.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|e| e.1 .2.elapsed().as_millis() < 1000).map(|e| *e.0).collect()
+}
+
+/// Matches a live painted Aircraft Propeller by its editor `mesh_0` matrix and picks on it.
+#[cfg(not(feature = "standalone"))]
+pub(crate) fn paint_pick_by_matrix(mesh0: [f64; 16], o: V3, dir: V3) -> Option<Option<(f64, shape::Rgba)>> {
+    let comp = {
+        let m = PAINTABLE.lock().unwrap_or_else(|p| p.into_inner());
+        m.iter()
+            .filter(|e| e.1 .2.elapsed().as_millis() < 1000)
+            .filter_map(|(&c, (d, _, _))| {
+                let drawn = mirrored(&d.pa, d.s);
+                let off = (12..15).map(|k| (mesh0[k] - drawn[k]).abs()).fold(0.0, f64::max);
+                (off < 0.05).then_some((off, c))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, c)| c)
+    }?;
+    paint_pick(comp, Some(mesh0), o, dir)
 }
 
 /// The nearest hit of a ray (editor world, `dir` unit) on a drawn Aircraft Propeller's pieces,
@@ -978,7 +999,7 @@ pub(crate) unsafe fn draw_hub(variant: usize, q: usize, ma: usize, mb: usize, a5
         hub_fail("hub drawn with another definition or unreadable matrices");
         return None;
     }
-    let orig = crate::rotor::blur::ORIGINAL_MESH1.get()?;
+    let orig = stormworks_core::hook::get_orig(&crate::rotor::blur::ORIGINAL_MESH1)?;
     let read = |p: usize| (p as *const [f64; 16]).read_unaligned();
     // The hub's turn: its matrix is R_hub · part (the blur's copies turned on top), drawn as
     // S·R_hub·part, which is the kit's S·R_hub·S turned through the mirrored part.
@@ -1054,7 +1075,7 @@ pub(crate) unsafe fn draw_hub(variant: usize, q: usize, ma: usize, mb: usize, a5
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_rest(variant: usize, q: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize) {
     let Some((v, pa, pb, s)) = REST.with(|x| x.borrow().clone()) else { return };
-    let Some(orig) = crate::rotor::blur::ORIGINAL_MESH1.get() else { return };
+    let Some(orig) = stormworks_core::hook::get_orig(&crate::rotor::blur::ORIGINAL_MESH1) else { return };
     if v == variant {
         let _ = with_variant(variant, s.rest.block, |v| orig(v, q, pa.as_ptr() as usize, pb.as_ptr() as usize, a5, a6, a7, a8, a9));
     }

@@ -331,6 +331,7 @@ dependencies = [
  "imgui",
  "serde_json",
  "stormworks_core",
+ "swml",
  "windows-sys",
 ]
 
@@ -340,6 +341,7 @@ version = "0.1.0"
 dependencies = [
  "imgui",
  "minhook",
+ "swml",
  "windows-sys",
 ]
 
@@ -350,8 +352,13 @@ dependencies = [
  "hudhook",
  "imgui",
  "stormworks_core",
+ "swml",
  "windows-sys",
 ]
+
+[[package]]
+name = "swml"
+version = "5.1.0"
 
 [[package]]
 name = "syn"

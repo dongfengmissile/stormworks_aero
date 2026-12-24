@@ -4,10 +4,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::Foundation::HINSTANCE;
-
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+#[cfg(not(feature = "standalone"))]
+use crate::host::win32_min::{GetModuleFileNameW, VirtualQuery, HINSTANCE, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
 
 
 /// Plausible userland pointer range for a game object: below `PTR_MIN` is the

@@ -35,3 +35,6 @@ pub mod settings;
 
 #[cfg(windows)]
 mod plugin;
+
+#[cfg(all(windows, not(feature = "standalone")))]
+pub use plugin::PARTS;

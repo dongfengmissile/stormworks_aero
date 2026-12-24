@@ -11,6 +11,7 @@ use crate::offsets::{OFF_COMP_POS, OFF_OBJ_WORLD};
 
 /// `advanced_wheel_tick(comp, a2, a3, a4, phys_obj, body_origin, dt, physics_scene, ...)` (25 args):
 /// raycasts suspension and applies tire forces using `phys_obj + OFF_OBJ_WORLD`.
+#[cfg(feature = "standalone")]
 type WheelTick = unsafe extern "system" fn(
     usize,
     usize,
@@ -38,12 +39,34 @@ type WheelTick = unsafe extern "system" fn(
     usize,
     usize,
 ) -> usize;
+#[cfg(feature = "standalone")]
 static ORIGINAL_WHEEL_TICK: stormworks_core::hook::Original<WheelTick> = stormworks_core::hook::Original::new();
 
+#[cfg(not(feature = "standalone"))]
+extern "C" {
+    fn aero_shim_install_wheel_tick(
+        live: usize,
+        enter: unsafe extern "C" fn(usize, usize, *const f32, *mut usize, *mut f64) -> u8,
+        leave: unsafe extern "C" fn(usize, *const f64),
+    ) -> bool;
+}
+
 pub(super) unsafe fn install(base: usize) {
+    #[cfg(feature = "standalone")]
     match crate::hook::install_rva("wheel raycast flex", base, stormworks_core::addrs::get().wheel_tick, wheel_tick_detour as *mut std::ffi::c_void, &ORIGINAL_WHEEL_TICK) {
         Ok(at) => log_line(&format!("wheel raycast flex hook installed ({at:#x})")),
         Err(e) => log_line(&format!("{e}; wheel raycasts unbent")),
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        if let Some(rva) = stormworks_core::addrs::get().wheel_tick {
+            let at = base + rva;
+            if crate::hook::verify(at, &[]) && aero_shim_install_wheel_tick(at, wheel_tick_enter, wheel_tick_leave) {
+                log_line(&format!("wheel raycast flex hook installed ({at:#x})"));
+                return;
+            }
+        }
+        log_line("wheel raycast flex hook failed; wheel raycasts unbent");
     }
 }
 
@@ -64,47 +87,19 @@ fn grid_flex_to_com(m_grid: &[f64; 16], o: [f64; 3]) -> [f64; 16] {
 }
 
 /// RAII guard restoring `phys_obj + OFF_OBJ_WORLD` after `advanced_wheel_tick` even on unwind.
+#[cfg(feature = "standalone")]
 struct WorldMatGuard {
     at: *mut [f64; 16],
     orig: [f64; 16],
 }
+#[cfg(feature = "standalone")]
 impl Drop for WorldMatGuard {
     fn drop(&mut self) {
         unsafe { self.at.write_unaligned(self.orig) };
     }
 }
 
-/// Detour of `advanced_wheel_tick` (update thread, 25-arg component tick): aligns
-/// the wheel's suspension raycast and ground-contact force point with wing flex and sub-grid rides.
-#[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn wheel_tick_detour(
-    comp: usize,
-    a2: usize,
-    a3: usize,
-    a4: usize,
-    phys_obj: usize,
-    body_origin: *const f32,
-    a7: usize,
-    a8: usize,
-    a9: usize,
-    a10: usize,
-    a11: usize,
-    a12: usize,
-    a13: usize,
-    a14: usize,
-    a15: usize,
-    a16: usize,
-    a17: usize,
-    a18: usize,
-    a19: usize,
-    a20: usize,
-    a21: usize,
-    a22: usize,
-    a23: usize,
-    a24: usize,
-    a25: usize,
-) -> usize {
-    let Some(orig) = ORIGINAL_WHEEL_TICK.get() else { return 0 };
+unsafe fn compute_wheel_flex(comp: usize, phys_obj: usize, body_origin: *const f32) -> Option<(*mut [f64; 16], [f64; 16], [f64; 16])> {
     if stormworks_core::unload::STOP.load(Ordering::Relaxed)
         || !FLEX_ACTIVE[0].load(Ordering::Relaxed)
         || !FLEX_WHEEL_DYNAMIC.load(Ordering::Relaxed)
@@ -112,13 +107,13 @@ unsafe extern "system" fn wheel_tick_detour(
         || phys_obj < PTR_MIN
         || body_origin.is_null()
     {
-        return orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
+        return None;
     }
     let (pw, pb) = bloom_ptr_idx(phys_obj);
     if FLEX_PHYS_BITS[pw].load(Ordering::Relaxed) & pb == 0 {
-        return orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25);
+        return None;
     }
-    let adjusted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let snap = tls_flex_snap(0)?;
         let &body = snap.phys_to_body.get(&phys_obj)?;
         let fb = snap.by_body.get(&body)?;
@@ -159,8 +154,62 @@ unsafe extern "system" fn wheel_tick_detour(
         flex_world.iter().all(|v| v.is_finite()).then_some((world_ptr, orig_world, flex_world))
     }))
     .ok()
-    .flatten();
-    if let Some((world_ptr, orig_world, flex_world)) = adjusted {
+    .flatten()
+}
+
+#[cfg(not(feature = "standalone"))]
+unsafe extern "C" fn wheel_tick_enter(comp: usize, phys_obj: usize, body_origin: *const f32, out_ptr: *mut usize, out_orig: *mut f64) -> u8 {
+    let Some((world_ptr, orig_world, flex_world)) = compute_wheel_flex(comp, phys_obj, body_origin) else {
+        return 0;
+    };
+    *out_ptr = world_ptr as usize;
+    std::ptr::copy_nonoverlapping(orig_world.as_ptr(), out_orig, 16);
+    world_ptr.write_unaligned(flex_world);
+    1
+}
+
+#[cfg(not(feature = "standalone"))]
+unsafe extern "C" fn wheel_tick_leave(world_ptr: usize, orig_world: *const f64) {
+    if world_ptr != 0 && !orig_world.is_null() {
+        let mut m = [0.0f64; 16];
+        std::ptr::copy_nonoverlapping(orig_world, m.as_mut_ptr(), 16);
+        (world_ptr as *mut [f64; 16]).write_unaligned(m);
+    }
+}
+
+/// Detour of `advanced_wheel_tick` (update thread, 25-arg component tick): aligns
+/// the wheel's suspension raycast and ground-contact force point with wing flex and sub-grid rides.
+#[cfg(feature = "standalone")]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn wheel_tick_detour(
+    comp: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    phys_obj: usize,
+    body_origin: *const f32,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
+    a11: usize,
+    a12: usize,
+    a13: usize,
+    a14: usize,
+    a15: usize,
+    a16: usize,
+    a17: usize,
+    a18: usize,
+    a19: usize,
+    a20: usize,
+    a21: usize,
+    a22: usize,
+    a23: usize,
+    a24: usize,
+    a25: usize,
+) -> usize {
+    let Some(orig) = ORIGINAL_WHEEL_TICK.get() else { return 0 };
+    if let Some((world_ptr, orig_world, flex_world)) = compute_wheel_flex(comp, phys_obj, body_origin) {
         let _guard = WorldMatGuard { at: world_ptr, orig: orig_world };
         world_ptr.write_unaligned(flex_world);
         orig(comp, a2, a3, a4, phys_obj, body_origin, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25)

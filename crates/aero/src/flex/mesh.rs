@@ -16,9 +16,21 @@ type DepthDraw = unsafe extern "system" fn(usize, usize, u32, u32, *const f32);
 static ORIGINAL_DEPTH: stormworks_core::hook::Original<DepthDraw> = stormworks_core::hook::Original::new();
 
 pub(super) unsafe fn install(base: usize) {
+    #[cfg(feature = "standalone")]
     match crate::hook::install_rva("depth shadow flex", base, stormworks_core::addrs::get().depth_chunk_draw_item, depth_draw_detour as *mut std::ffi::c_void, &ORIGINAL_DEPTH) {
         Ok(at) => log_line(&format!("depth shadow flex hook installed ({at:#x})")),
         Err(e) => log_line(&format!("{e}; shadow pass unbent")),
+    }
+    #[cfg(not(feature = "standalone"))]
+    {
+        if let Some(rva) = stormworks_core::addrs::get().depth_chunk_draw_item {
+            let at = base + rva;
+            if crate::hook::verify(at, &[]) && swml::hook_address!(at, depth_draw_detour, ORIGINAL_DEPTH) {
+                log_line(&format!("depth shadow flex hook installed ({at:#x})"));
+                return;
+            }
+        }
+        log_line("depth shadow flex hook failed; shadow pass unbent");
     }
 }
 
@@ -233,7 +245,7 @@ pub(super) unsafe fn remap_run(orig_mesh: usize, orig_vbo: u32, first: u32, coun
 /// Shadow-map depth pass (`depth_chunk_draw_item`): applies the exact same shadow VBO/IBO and sub-grid
 /// `ride` matrix as `before_chunk_draw` so flexed wings never self-shadow against an unbent shadow map.
 unsafe extern "system" fn depth_draw_detour(a1: usize, mesh: usize, first: u32, count: u32, m: *const f32) {
-    let Some(orig) = ORIGINAL_DEPTH.get() else { return };
+    let Some(orig) = stormworks_core::hook::get_orig(&ORIGINAL_DEPTH) else { return };
     if stormworks_core::unload::STOP.load(Ordering::Relaxed) || mesh < PTR_MIN {
         return orig(a1, mesh, first, count, m);
     }

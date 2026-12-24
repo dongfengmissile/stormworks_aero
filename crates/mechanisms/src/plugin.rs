@@ -2,9 +2,8 @@
 
 #[cfg(all(feature = "standalone", feature = "swml"))]
 compile_error!("enable either `standalone` or `swml`, not both");
-#[cfg(not(any(feature = "standalone", feature = "swml")))]
-compile_error!("enable either `standalone` or `swml`");
 
+#[cfg(feature = "standalone")]
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -15,15 +14,21 @@ use std::thread;
 use stormworks_core::bind::Bind;
 use stormworks_core::host;
 use stormworks_core::plugin::{appdata, disabled, exe_dir};
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::Foundation::HINSTANCE;
+#[cfg(feature = "standalone")]
 use windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls;
 
 use crate::logging::log_line;
 use crate::offsets::GAME_BUILD_LABEL;
+#[cfg(feature = "standalone")]
 use crate::state::SELF_MODULE;
 
 /// Compile-time stamp of THIS binary, logged at bootstrap: tells which DLL the game loaded.
+#[cfg(feature = "standalone")]
 const PLUGIN_BUILD_LABEL: &str = env!("MECH_BUILD_STAMP");
+#[cfg(not(feature = "standalone"))]
+const PLUGIN_BUILD_LABEL: &str = "1.2.5";
 
 pub(crate) static MECH_KEY: Bind = Bind::new("Shift");
 pub(crate) static PLAY_KEY: Bind = Bind::new("Space");
@@ -65,8 +70,8 @@ fn bootstrap() -> bool {
     } else {
         start_overlay();
     }
-    #[cfg(feature = "swml")]
-    swml::publish_service();
+    #[cfg(not(feature = "standalone"))]
+    swml_entry::install_events();
     drop(installing);
     drop(booted);
     host::set_status(if hooks_ok { "OK" } else { "failed: editor hooks unavailable" });
@@ -124,7 +129,7 @@ fn start_overlay() {
     stormworks_core::unload::OVERLAY_UP.store(true, Ordering::SeqCst);
 }
 
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 fn start_overlay() {
     match stormworks_core::host::swml::install_overlay(crate::overlay::Overlay::default()) {
         Ok(()) => log_line("overlay registered on SWML present"),
@@ -229,61 +234,95 @@ mod standalone {
     }
 }
 
-/// Native SWML entry point and v2 service registration (omitted from `standalone` builds).
-#[cfg(feature = "swml")]
-mod swml {
-    use std::ffi::c_void;
-    use std::mem::size_of;
+/// Official SWML Rust template entry point (`api = 4`, `pub static PARTS`).
+#[cfg(not(feature = "standalone"))]
+pub use swml_entry::PARTS;
 
-    use stormworks_core::host::swml::{service_publish, Api, ServiceHeader};
+#[cfg(not(feature = "standalone"))]
+pub(crate) use swml_entry::sync_events_tick;
+
+#[cfg(not(feature = "standalone"))]
+mod swml_entry {
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{bootstrap, mech_gen, mech_joints, mech_show_pose};
 
-    #[repr(C)]
-    struct MechService {
-        header: ServiceHeader,
-        gen: extern "C" fn() -> u64,
-        joints: unsafe extern "C" fn(*const usize, usize, *mut f64),
-        show_pose: extern "C" fn(u8),
+    pub static PARTS: &[swml::Part] = &[
+        swml::Part::new(c"mechanisms", bootstrap).on(swml::Side::Client),
+    ];
+
+    static LAST_EMITTED_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    fn emit_marks() {
+        let gen = crate::marks::GEN.load(Ordering::Relaxed);
+        let t = stormworks_core::marks::table();
+        let mut buf = Vec::with_capacity(8 + t.len() * 25);
+        buf.extend_from_slice(&gen.to_le_bytes());
+        for (&ptr, raw) in t.iter() {
+            let m = crate::marks::Mark::decode(raw);
+            buf.extend_from_slice(&(ptr as u64).to_le_bytes());
+            buf.extend_from_slice(&m.joint_angle.map_or(f64::NAN, |a| a as f64).to_le_bytes());
+            buf.extend_from_slice(&m.joint_offset.map_or(f64::NAN, |a| a as f64).to_le_bytes());
+            buf.push(u8::from(m.fixed));
+        }
+        let _ = swml::events::emit("marks", &buf);
+        LAST_EMITTED_GEN.store(gen, Ordering::Relaxed);
     }
 
-    static SERVICE: MechService = MechService {
-        header: ServiceHeader { version: 1, size: size_of::<MechService>() as u32 },
-        gen: mech_gen,
-        joints: mech_joints,
-        show_pose: mech_show_pose,
-    };
-
-    pub(super) fn publish_service() {
-        if unsafe { service_publish("mechanisms.api", &SERVICE.header) } {
-            crate::logging::log_line("published SWML service mechanisms.api");
+    fn on_show_pose(ev: &swml::events::Event<'_>) {
+        if let Some(&b) = ev.data.first() {
+            mech_show_pose(b);
         }
     }
 
-    /// # Safety
-    /// Called once by SWML with its API table and this mod's handle.
+    fn on_hello(_: &swml::events::Event<'_>) {
+        emit_marks();
+    }
+
+    pub(super) fn install_events() {
+        let _ = swml::events::on("aero.show_pose", on_show_pose);
+        let _ = swml::events::on("aero.mech_hello", on_hello);
+        emit_marks();
+    }
+
+    pub(crate) fn sync_events_tick() {
+        let gen = crate::marks::GEN.load(Ordering::Relaxed);
+        if LAST_EMITTED_GEN.load(Ordering::Relaxed) != gen {
+            emit_marks();
+        }
+    }
+
     #[no_mangle]
-    pub unsafe extern "C" fn swml_mod_init(api: *const Api, module: *mut c_void) -> std::ffi::c_int {
-        stormworks_core::host::swml::init(api, module, bootstrap)
+    pub extern "C" fn mechanisms_gen() -> u64 {
+        mech_gen()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn mechanisms_show_pose(on: u8) {
+        mech_show_pose(on)
+    }
+
+    /// # Safety
+    /// `ptrs` holds `n` component pointers and `out` room for `3 * n` values.
+    #[no_mangle]
+    pub unsafe extern "C" fn mechanisms_joints(ptrs: *const usize, n: usize, out: *mut f64) {
+        mech_joints(ptrs, n, out)
     }
 }
 
+#[cfg(feature = "standalone")]
 #[no_mangle]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     const DLL_PROCESS_DETACH: u32 = 0;
-    #[cfg(feature = "standalone")]
     if reason == DLL_PROCESS_DETACH {
         crate::fault::note_detach(!reserved.is_null());
     }
-    #[cfg(not(feature = "standalone"))]
-    let _ = (DLL_PROCESS_DETACH, reserved);
     if reason == DLL_PROCESS_ATTACH {
         unsafe {
             let _ = DisableThreadLibraryCalls(module);
         }
         SELF_MODULE.store(module as usize, Ordering::SeqCst);
-        #[cfg(feature = "standalone")]
         standalone::on_attach();
     }
     1

@@ -698,16 +698,17 @@ impl Overlay {
         // imgui-rs builds the draw-list slice from a null pointer when a frame draws nothing,
         // which panics under debug assertions (and is UB anyway): always emit one invisible quad.
         ui.get_foreground_draw_list().add_rect([-4.0, -4.0], [-3.0, -3.0], [0.0, 0.0, 0.0, 0.01]).filled(true).build();
-        let hotkeys = self.hotkeys_allowed();
-        if hotkeys && crate::settings::ANALYSIS_KEY.pressed(ui) {
+        crate::settings::poll_keys();
+        let hotkeys = self.hotkeys_allowed() && !ui.io().want_text_input;
+        if (hotkeys && crate::settings::ANALYSIS_KEY.pressed(ui)) || crate::settings::take_fallback_analysis() {
             self.open = !self.open;
         }
-        if hotkeys && crate::settings::FLIGHT_DATA_KEY.pressed(ui) {
+        if (hotkeys && crate::settings::FLIGHT_DATA_KEY.pressed(ui)) || crate::settings::take_fallback_flight_data() {
             self.flight_data = !self.flight_data;
         }
         crate::game::flight::DEBUG_WANTED.store(self.flight_data, Ordering::Relaxed);
         flight_hud::FLIGHT_DATA_ON.store(self.flight_data, Ordering::Relaxed);
-        if hotkeys && crate::settings::VEHICLES_KEY.pressed(ui) {
+        if (hotkeys && crate::settings::VEHICLES_KEY.pressed(ui)) || crate::settings::take_fallback_vehicles() {
             self.vehicles = !self.vehicles;
         }
         let vehicles = self.vehicles_visible();

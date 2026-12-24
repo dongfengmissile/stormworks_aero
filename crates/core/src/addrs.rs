@@ -200,6 +200,7 @@ pub struct Resolved {
     pub fx_call_site_post: Option<usize>,
     pub pass_a: Option<(usize, usize, usize)>,
     pub pass_b: Option<(usize, usize, usize)>,
+    pub pass_b_cmp: Option<usize>,
     pub ret_mesh0: Option<usize>,
     pub ret_paint: Option<usize>,
     pub blade_row_test: Option<usize>,
@@ -724,6 +725,12 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     });
     r.pass_b = pass_b;
     record("pass_b", pass_b.map(|x| x.0));
+    let pass_b_cmp = pass_b.and_then(|(site, _, _)| {
+        let p = parse_sig("41 03 C9 41 03 4F 18 41 3B 0C 24");
+        let h = pe.find_in_range(site, 0x100, &p);
+        (h.len() == 1).then(|| h[0])
+    });
+    r.pass_b_cmp = record("pass_b_cmp", pass_b_cmp);
 
     let ret_mesh0 = r.editor_update.zip(r.raycast).and_then(|(eu, rc)| {
         let c = pe.find_calls_to(eu, 0x2800, rc);

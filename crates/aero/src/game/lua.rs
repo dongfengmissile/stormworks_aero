@@ -289,11 +289,11 @@ mod game {
         reg(context, &name, pairs.as_ptr(), context + 0x28);
     }
 
-    type Registrar = unsafe extern "C" fn(usize);
+    type Registrar = unsafe extern "system" fn(usize);
     static ORIGINAL_REGISTRAR: stormworks_core::hook::Original<Registrar> = stormworks_core::hook::Original::new();
 
-    unsafe extern "C" fn registrar_detour(context: usize) {
-        if let Some(original) = ORIGINAL_REGISTRAR.get() {
+    unsafe extern "system" fn registrar_detour(context: usize) {
+        if let Some(original) = stormworks_core::hook::get_orig(&ORIGINAL_REGISTRAR) {
             original(context);
         }
         if context != 0 && !stormworks_core::unload::STOP.load(Ordering::Relaxed) {
@@ -307,9 +307,21 @@ mod game {
         if a.lua_arg_slot.is_none() || a.lua_string_alloc.is_none() || a.lua_string_fill.is_none() || a.lua_register_table.is_none() {
             return log_line("component Lua helpers not resolved: no `aero` Lua table for sensor parts");
         }
+        #[cfg(feature = "standalone")]
         match crate::hook::install_rva("component Lua registrar", base, a.component_lua_registrar, registrar_detour as *mut c_void, &ORIGINAL_REGISTRAR) {
             Ok(at) => log_line(&format!("`aero` Lua table for sensor parts registered through {at:#x}")),
             Err(e) => log_line(&format!("{e}: no `aero` Lua table for sensor parts")),
+        }
+        #[cfg(not(feature = "standalone"))]
+        {
+            if let Some(rva) = a.component_lua_registrar {
+                let at = base + rva;
+                if crate::hook::verify(at, &[]) && swml::hook_address!(at, registrar_detour, ORIGINAL_REGISTRAR) {
+                    log_line(&format!("`aero` Lua table for sensor parts registered through {at:#x}"));
+                    return;
+                }
+            }
+            log_line("component Lua registrar hook failed: no `aero` Lua table for sensor parts");
         }
     }
 }

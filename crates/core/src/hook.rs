@@ -2,11 +2,14 @@
 //! and share verified prologues so MinHook can chain a sibling's jump. Under `swml`, SWML handles
 //! hook chaining and enables hooks together after every mod initializes.
 
+#[cfg(feature = "standalone")]
 use std::ffi::c_void;
+#[cfg(feature = "standalone")]
 use std::marker::PhantomData;
+#[cfg(feature = "standalone")]
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 use crate::memory::bytes_match;
 
 #[cfg(feature = "standalone")]
@@ -103,10 +106,10 @@ mod standalone_lock {
 #[cfg(feature = "standalone")]
 pub use standalone_lock::Exclusive;
 
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 pub struct Exclusive;
 
-#[cfg(feature = "swml")]
+#[cfg(not(feature = "standalone"))]
 impl Exclusive {
     pub fn take() -> Exclusive {
         Exclusive
@@ -119,15 +122,17 @@ pub fn verify(addr: usize, prologue: &[u8]) -> bool {
     {
         standalone_lock::verify(addr, prologue)
     }
-    #[cfg(feature = "swml")]
+    #[cfg(not(feature = "standalone"))]
     {
         bytes_match(addr, prologue)
     }
 }
 
 /// The next function in a detour chain. SWML can update the pointer when a lower link is removed.
+#[cfg(feature = "standalone")]
 pub struct Original<T>(AtomicPtr<c_void>, PhantomData<T>);
 
+#[cfg(feature = "standalone")]
 impl<T: Copy> Original<T> {
     pub const fn new() -> Self {
         Self(AtomicPtr::new(std::ptr::null_mut()), PhantomData)
@@ -146,7 +151,23 @@ impl<T: Copy> Original<T> {
     }
 }
 
+#[cfg(feature = "standalone")]
+#[inline]
+pub fn get_orig<T: Copy>(o: &Original<T>) -> Option<T> {
+    o.get()
+}
+
+#[cfg(not(feature = "standalone"))]
+pub use swml::hooks::Original;
+
+#[cfg(not(feature = "standalone"))]
+#[inline]
+pub fn get_orig<F: swml::hooks::Function>(o: &Original<F>) -> Option<F> {
+    Some(o.get())
+}
+
 /// Hooks `at` after `verify`, storing the original pointer in `slot`.
+#[cfg(feature = "standalone")]
 pub unsafe fn install_raw(
     name: &str, at: usize, prologue: &[u8], detour: *mut c_void, slot: &'static AtomicPtr<c_void>,
 ) -> Result<(), String> {
@@ -158,15 +179,18 @@ pub unsafe fn install_raw(
 }
 
 /// Hooks `at` after `verify`, storing the original in `slot` (a fn pointer type).
+#[cfg(feature = "standalone")]
 pub unsafe fn install<T: Copy>(
     name: &str, at: usize, prologue: &[u8], detour: *mut c_void, slot: &'static Original<T>,
 ) -> Result<(), String> {
     install_raw(name, at, prologue, detour, slot.slot())
 }
 
+#[cfg(feature = "standalone")]
 pub type Target<'a> = (&'a str, Option<usize>, *mut c_void, &'static AtomicPtr<c_void>);
 
 /// Installs a group of dependent detours, rolling back the whole group on failure.
+#[cfg(feature = "standalone")]
 pub unsafe fn install_group(base: usize, targets: &[Target<'_>]) -> Result<(), String> {
     let mut resolved = Vec::with_capacity(targets.len());
     for &(name, rva, detour, slot) in targets {
@@ -190,6 +214,7 @@ pub unsafe fn install_group(base: usize, targets: &[Target<'_>]) -> Result<(), S
 
 /// Hooks `base + rva` (from `crate::addrs::get()`), storing the original in `slot`. Returns the
 /// hooked virtual address on success.
+#[cfg(feature = "standalone")]
 pub unsafe fn install_rva<T: Copy>(
     name: &str,
     base: usize,

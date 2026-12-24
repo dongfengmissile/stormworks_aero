@@ -34,9 +34,13 @@ pub(crate) fn emitter_volume(pos: usize, volume: f32) -> f32 {
 
 struct Bank {
     bpf: f64,
+    #[cfg(feature = "standalone")]
     layers: [&'static [u8]; 2],
+    #[cfg(not(feature = "standalone"))]
+    name: &'static str,
 }
 
+#[cfg(feature = "standalone")]
 macro_rules! bank {
     ($name:literal, $bpf:literal) => {
         Bank {
@@ -46,6 +50,13 @@ macro_rules! bank {
                 include_bytes!(concat!("../../assets/audio/", $name, "_slap.ogg")),
             ],
         }
+    };
+}
+
+#[cfg(not(feature = "standalone"))]
+macro_rules! bank {
+    ($name:literal, $bpf:literal) => {
+        Bank { bpf: $bpf, name: $name }
     };
 }
 

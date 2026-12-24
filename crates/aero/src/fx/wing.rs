@@ -213,6 +213,12 @@ pub fn condense(ratio: [f64; STATIONS], shock: f64, clear: f64, chord: f64, beta
     (col, mean, wake)
 }
 
+/// Behind the trailing edge, warm pressure-side air and wake turbulence mix into the suction-side
+/// mist and dissolve it much faster than over the wing surface.
+const WAKE_FADE_SCALE: f64 = 0.25;
+const WAKE_FADE_MAX_CHORDS: f64 = 0.22;
+const WAKE_MAX_CHORDS: f64 = 0.6;
+
 /// One panel's condensation this tick.
 #[derive(Clone, Debug)]
 pub struct Cloud {
@@ -342,7 +348,8 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
         let (c_root, lambda) = (c0 + ext, (c0 * lambda0 + ext) / (c0 + ext));
         let c_max = c_root * lambda.max(1.0);
         let (col, mean, wake) = condense(mist.ratio[j], shock, clear, p.mac + ext, beta, fade, &grow);
-        let wake = wake.min(3.0 * c_max);
+        let wake_fade = (fade * WAKE_FADE_SCALE).min(WAKE_FADE_MAX_CHORDS * c_max);
+        let wake = (wake * (wake_fade / fade.max(1e-6))).min(WAKE_MAX_CHORDS * c_max);
         // The shader's layer ends at 4 mean heights, lumps thickening it by up to LUMP.
         // shortcut: the 2D field reaches up about a chord near Mach 1; a finite wing's relief
         // keeps the blanket under half its chord (transonic photos), so it is squeezed under that.
@@ -378,7 +385,7 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
             height: height + slope * wake,
             thick,
             shock,
-            fade,
+            fade: wake_fade,
             wake,
             slope,
             free_tip: p.tip_next.is_none(),
