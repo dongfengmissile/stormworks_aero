@@ -151,6 +151,8 @@ pub struct EngineInputs {
     pub alt_m: f64,
     /// Angle between intake forward axis and relative airflow, radians.
     pub aoa_rad: f64,
+    /// Ambient relative humidity (`0..=fx::MAX_RH`).
+    pub humidity: f64,
     /// Submergence fraction (`0.0` dry, `1.0` underwater).
     pub submerged: f64,
     /// Combustor direct fuel valve command (`0..1`).
@@ -190,6 +192,7 @@ impl Default for EngineInputs {
             mach: 0.0,
             alt_m: 0.0,
             aoa_rad: 0.0,
+            humidity: crate::fx::MAX_RH,
             submerged: 0.0,
             throttle: 0.0,
             ignition: false,
@@ -1252,7 +1255,9 @@ impl EngineState {
             self.unburnt_vapor
         };
         let contrail = if self.lit {
-            smooth_ramp(-ambient_c, 26.0, 42.0) * (fuel / RATED_FUEL + 0.35 * self.ab_frac).min(1.0)
+            let rh = smooth_ramp(inp.humidity, 0.12, crate::fx::MAX_RH);
+            let t_lo = 26.0 + 10.0 * (1.0 - rh);
+            rh * smooth_ramp(-ambient_c, t_lo, 42.0) * (fuel / RATED_FUEL + 0.35 * self.ab_frac).min(1.0)
         } else {
             0.0
         };
@@ -1546,6 +1551,12 @@ mod tests {
             let out = spec.predict_steady(0.0, alt_m, false);
             assert!((out.contrail - expected).abs() < 0.001);
         }
+        let dry_hi = st.clone().step(&spec, &EngineInputs { alt_m: 9000.0, humidity: 0.0, ..inp });
+        let mod_hi = st.clone().step(&spec, &EngineInputs { alt_m: 9000.0, humidity: 0.4, ..inp });
+        let wet_hi = st.clone().step(&spec, &EngineInputs { alt_m: 9000.0, humidity: crate::fx::MAX_RH, ..inp });
+        assert_eq!(dry_hi.contrail, 0.0);
+        assert!(mod_hi.contrail > 0.1 && mod_hi.contrail < wet_hi.contrail);
+        assert!(wet_hi.contrail > 0.99);
         let cut = EngineInputs { fuel_core_avail: 0.0, alt_m: 9000.0, ..inp };
         let out = st.step(&spec, &cut);
         assert!(out.smoke_white > 0.8 && out.contrail == 0.0 && out.smoke_soot == 0.0);

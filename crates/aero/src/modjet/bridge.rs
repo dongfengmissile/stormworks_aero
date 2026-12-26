@@ -370,7 +370,7 @@ unsafe fn body_rb_obj(body: usize) -> Option<(usize, usize)> {
 }
 
 /// Read world-space airflow conditions at `world_pos` on `body`.
-unsafe fn sample_air_cond(body: usize, world_pos: V3, forward_world: V3) -> (f64, f64, f64) {
+unsafe fn sample_air_cond(body: usize, world_pos: V3, forward_world: V3) -> (f64, f64, f64, f64) {
     if let Some(air) = crate::game::flight::sample_sensor_air(body, world_pos) {
         let speed = air.rel_vel.len();
         let mach = if air.speed_of_sound > 1.0 { speed / air.speed_of_sound } else { 0.0 };
@@ -380,9 +380,9 @@ unsafe fn sample_air_cond(body: usize, world_pos: V3, forward_world: V3) -> (f64
         } else {
             0.0
         };
-        (mach, world_pos.y, aoa)
+        (mach, world_pos.y, aoa, air.humidity)
     } else {
-        (0.0, world_pos.y, 0.0)
+        (0.0, world_pos.y, 0.0, crate::fx::humidity(0.0, 0.0))
     }
 }
 
@@ -435,6 +435,7 @@ pub unsafe fn lua_jet_step(
         return [0.0; 8];
     }
     let now = snap::now_ms();
+    let sim_now = snap::note_sim_tick();
     let count = body_comp_count(body);
     let veh_ptr = body_vehicle_ptr(body);
     let veh_key = if veh_ptr != 0 { veh_ptr } else { body };
@@ -453,7 +454,7 @@ pub unsafe fn lua_jet_step(
             rt.refresh_damage_flags();
         }
         rt.queued_forces.retain(|_, f| now.saturating_sub(f.seen_ms) <= 1000);
-        rt.render_anims.retain(|_, a| now.saturating_sub(a.seen_ms) <= 2000);
+        rt.render_anims.retain(|_, a| sim_now.saturating_sub(a.seen_ms) <= 2000);
         rt.telem_cache.retain(|_, t| now.saturating_sub(t.1) <= 2000);
     }
 
@@ -641,7 +642,7 @@ pub unsafe fn lua_jet_step(
     let mut audio_update: Option<EngineAudioSnap> = None;
     let mut force_updates: Vec<(usize, QueuedForce)> = Vec::new();
 
-    if let Some((core_body_ptr, core_rb_obj, comp_pos, comp_fwd, (mach, alt_m, aoa_rad), (inf_elec, inf_fuel))) =
+    if let Some((core_body_ptr, core_rb_obj, comp_pos, comp_fwd, (mach, alt_m, aoa_rad, humidity), (inf_elec, inf_fuel))) =
         sample.filter(|_| eng.should_step(step, comp))
     {
         eng.last_step = step;
@@ -746,6 +747,7 @@ pub unsafe fn lua_jet_step(
             mach,
             alt_m,
             aoa_rad,
+            humidity,
             submerged,
             throttle,
             ignition,
@@ -1066,7 +1068,7 @@ pub unsafe fn lua_jet_step(
     for (nc, qf) in force_updates {
         rt.queued_forces.insert(nc, qf);
     }
-    rt.render_anims.insert(comp, RenderAnim { vals: anim, seen_ms: now });
+    rt.render_anims.insert(comp, RenderAnim { vals: anim, seen_ms: sim_now });
     rt.telem_cache.insert(comp, (telem, now));
     drop(rt);
 
@@ -1112,11 +1114,11 @@ pub fn lua_jet_render(comp: usize) -> [f64; 4] {
 
 /// Live animation channels for `comp` if it was stepped in flight recently (`None` in workbench editor).
 pub fn part_anim_live(comp: usize) -> Option<[f64; 4]> {
-    let now = snap::now_ms();
+    let sim_now = snap::sim_clock_ms();
     let rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
     rt.render_anims
         .get(&comp)
-        .filter(|a| now.saturating_sub(a.seen_ms) <= 500)
+        .filter(|a| sim_now.saturating_sub(a.seen_ms) <= 500)
         .map(|a| a.vals)
 }
 

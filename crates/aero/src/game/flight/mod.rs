@@ -404,6 +404,8 @@ pub(crate) struct SensorAir {
     pub pressure: f64,
     pub temp_c: f64,
     pub speed_of_sound: f64,
+    /// Relative humidity (`0..=fx::MAX_RH`), respecting `fx::ANY_WEATHER`.
+    pub humidity: f64,
 }
 
 /// Air data at a point on `body`. Game memory is read with `STATE` unlocked.
@@ -412,12 +414,13 @@ pub(crate) struct SensorAir {
 pub(crate) unsafe fn sample_sensor_air(body: usize, world_pos: V3) -> Option<SensorAir> {
     let lb = body_pose(body)?;
     let mut rel_vel = lb.vel + lb.omega.cross(world_pos - lb.com) - lb.wind;
-    let wash = {
+    let (wash, scene) = {
         let st = STATE.lock().unwrap_or_else(|p| p.into_inner());
-        st.crafts.values().find(|c| c.bodies.contains(&body)).and_then(|c| {
+        let wash = st.crafts.values().find(|c| c.bodies.contains(&body)).and_then(|c| {
             let main = c.built.lock().unwrap_or_else(|p| p.into_inner()).as_ref()?.2;
             Some((c.washes.clone(), *c.bodies.get(main)?))
-        })
+        });
+        (wash, st.scene)
     };
     // Air flowing aft through a propeller adds to the speed into a forward-facing sensor. The
     // washes are in the main body's model frame: its pose now carries them along with the vehicle.
@@ -430,8 +433,16 @@ pub(crate) unsafe fn sample_sensor_air(body: usize, world_pos: V3) -> Option<Sen
         }
     }
     let atmo = crate::physics::model::atmosphere(world_pos.y);
+    let humidity = if crate::fx::ANY_WEATHER.load(Ordering::Relaxed) {
+        crate::fx::MAX_RH
+    } else if scene != 0 && ptr_ok(scene + OFF_SCENE_WEATHER, 8) {
+        let (fog, rain) = weather_at(scene, world_pos);
+        crate::fx::humidity(fog, rain)
+    } else {
+        0.0
+    };
     let ok = rel_vel.len().is_finite() && atmo.rho.is_finite();
-    ok.then(|| SensorAir { rel_vel, rho: atmo.rho, pressure: atmo.rho * 287.058 * atmo.temp, temp_c: atmo.temp - 273.15, speed_of_sound: atmo.a })
+    ok.then(|| SensorAir { rel_vel, rho: atmo.rho, pressure: atmo.rho * 287.058 * atmo.temp, temp_c: atmo.temp - 273.15, speed_of_sound: atmo.a, humidity })
 }
 
 /// The sensor's velocity on `body` at `world_pos` (body motion only, no wind), world.
@@ -1526,10 +1537,17 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         }
         APPLIED.fetch_add(1, Ordering::Relaxed);
     }
+    if stepped {
+        crate::modjet::snap::note_sim_tick();
+    }
     crate::modjet::bridge::prune_dead_bodies(&live_bodies);
     if !client {
         crate::modjet::bridge::flush_remaining_forces(physics_scene, apply_force);
-        crate::modjet::blast::apply_world(&live_bodies, scene, physics_scene, apply_force);
+        if crate::modjet::snap::sim_active() {
+            crate::modjet::blast::apply_world(&live_bodies, scene, physics_scene, apply_force);
+        } else {
+            crate::pilot::gload::set_exhaust_damage(HashMap::new());
+        }
         let explosions = crate::modjet::bridge::drain_explosions();
         if !explosions.is_empty() {
             type ExplosionPush = unsafe extern "system" fn(usize, *const [f64; 3], f32, f32, u32);

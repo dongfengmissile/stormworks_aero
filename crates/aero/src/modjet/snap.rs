@@ -12,9 +12,16 @@ use crate::marks::{JetIntakeType, JetNozzleMode};
 use crate::math::V3;
 use crate::modjet::catalog::SizeClass;
 
-/// Entries older than this (milliseconds) are dropped automatically so despawned
-/// or unloaded vehicles leave no ghost plumes or stuck audio loops.
+/// Entries older than this (milliseconds of active simulation for visuals, wall clock for audio)
+/// are dropped automatically so despawned or unloaded vehicles leave no ghost plumes or stuck loops.
 pub const STALE_MS: u64 = 1000;
+
+/// Maximum simulation-clock advance credited on one tick after a pause or stall, so resuming from
+/// a long pause neither prunes live visuals nor jumps shader animation time.
+const MAX_SIM_STEP_MS: u64 = 100;
+
+/// Wall-clock window within which a simulation tick marks the world as actively stepping.
+const SIM_ACTIVE_MS: u64 = 250;
 
 /// Visual state of one active modular jet exhaust nozzle.
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +205,41 @@ pub struct FlexTunnelSnap {
 }
 
 #[derive(Default)]
+struct SimClock {
+    sim_ms: u64,
+    last_wall_ms: u64,
+    started: bool,
+}
+
+impl SimClock {
+    fn tick(&mut self, wall: u64) -> u64 {
+        if self.started {
+            let dt = wall.saturating_sub(self.last_wall_ms).min(MAX_SIM_STEP_MS);
+            self.sim_ms = self.sim_ms.saturating_add(dt);
+        } else {
+            self.started = true;
+            self.sim_ms = self.sim_ms.max(1);
+        }
+        self.last_wall_ms = wall;
+        self.sim_ms
+    }
+
+    fn visual_ms(&self, wall: u64) -> u64 {
+        if !self.started {
+            return wall;
+        }
+        let coast = wall.saturating_sub(self.last_wall_ms).min(MAX_SIM_STEP_MS);
+        self.sim_ms.saturating_add(coast)
+    }
+
+    fn active(&self, wall: u64) -> bool {
+        self.started && wall.saturating_sub(self.last_wall_ms) <= SIM_ACTIVE_MS
+    }
+}
+
+static SIM_CLOCK: LazyLock<Mutex<SimClock>> = LazyLock::new(Default::default);
+
+#[derive(Default)]
 struct Store {
     local_visuals: HashMap<usize, NozzleVisual>,
     local_audio: HashMap<u64, EngineAudioSnap>,
@@ -205,6 +247,7 @@ struct Store {
     remote_visuals: Vec<NozzleVisual>,
     remote_audio: Vec<EngineAudioSnap>,
     remote_seen_ms: u64,
+    remote_seen_sim_ms: u64,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Default::default);
@@ -215,15 +258,36 @@ pub fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// Advance the active simulation clock when a physics or Lua component tick runs.
+pub fn note_sim_tick() -> u64 {
+    let wall = now_ms();
+    SIM_CLOCK.lock().unwrap_or_else(|p| p.into_inner()).tick(wall)
+}
+
+/// Active simulation time in milliseconds; freezes while the game or simulation time is paused.
+pub fn sim_clock_ms() -> u64 {
+    SIM_CLOCK.lock().unwrap_or_else(|p| p.into_inner()).sim_ms
+}
+
+/// Continuous visual shader time in seconds: smooth while stepping, frozen while paused, zero jump on resume.
+pub fn visual_time_s() -> f64 {
+    let wall = now_ms();
+    SIM_CLOCK.lock().unwrap_or_else(|p| p.into_inner()).visual_ms(wall) as f64 * 0.001
+}
+
+/// True when the simulation ticked recently (false while the game or simulation time is paused).
+pub fn sim_active() -> bool {
+    let wall = now_ms();
+    SIM_CLOCK.lock().unwrap_or_else(|p| p.into_inner()).active(wall)
+}
+
 /// Publish or update one local nozzle visual snapshot.
 pub fn upsert_local_visual(mut v: NozzleVisual) {
-    let now = now_ms();
-    if v.seen_ms == 0 {
-        v.seen_ms = now;
-    }
+    let sim = note_sim_tick();
+    v.seen_ms = sim;
     let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
     if s.local_visuals.len() > 512 {
-        s.local_visuals.retain(|_, e| now.saturating_sub(e.seen_ms) <= STALE_MS);
+        s.local_visuals.retain(|_, e| sim.saturating_sub(e.seen_ms) <= STALE_MS);
     }
     s.local_visuals.insert(v.comp, v);
 }
@@ -244,10 +308,13 @@ pub fn upsert_local_audio(mut a: EngineAudioSnap) {
 /// Replace remote multiplayer visuals and audio snapshots received from the host.
 pub fn push_remote_visuals(mut visuals: Vec<NozzleVisual>, mut audio: Vec<EngineAudioSnap>) {
     let now = now_ms();
+    let sim = if !visuals.is_empty() || !audio.is_empty() {
+        note_sim_tick()
+    } else {
+        sim_clock_ms()
+    };
     for v in &mut visuals {
-        if v.seen_ms == 0 {
-            v.seen_ms = now;
-        }
+        v.seen_ms = sim;
     }
     for a in &mut audio {
         if a.seen_ms == 0 {
@@ -258,16 +325,16 @@ pub fn push_remote_visuals(mut visuals: Vec<NozzleVisual>, mut audio: Vec<Engine
     s.remote_visuals = visuals;
     s.remote_audio = audio;
     s.remote_seen_ms = now;
+    s.remote_seen_sim_ms = sim;
 }
 
-/// All live nozzle visuals (local + remote), pruning stale entries.
+/// All live nozzle visuals (local + remote), pruning entries that expired during active simulation.
 pub fn snapshot_visuals() -> Vec<NozzleVisual> {
-    let now = now_ms();
+    let sim = sim_clock_ms();
     let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
-    s.local_visuals.retain(|_, e| now.saturating_sub(e.seen_ms) <= STALE_MS);
-    if now.saturating_sub(s.remote_seen_ms) > STALE_MS {
+    s.local_visuals.retain(|_, e| sim.saturating_sub(e.seen_ms) <= STALE_MS);
+    if sim.saturating_sub(s.remote_seen_sim_ms) > STALE_MS {
         s.remote_visuals.clear();
-        s.remote_audio.clear();
     }
     let mut out = Vec::with_capacity(s.local_visuals.len() + s.remote_visuals.len());
     out.extend(s.local_visuals.values().copied());
@@ -275,13 +342,12 @@ pub fn snapshot_visuals() -> Vec<NozzleVisual> {
     out
 }
 
-/// All live engine audio snapshots (local + remote), pruning stale entries.
+/// All live engine audio snapshots (local + remote), pruning stale entries by wall clock.
 pub fn snapshot_audio() -> Vec<EngineAudioSnap> {
     let now = now_ms();
     let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
     s.local_audio.retain(|_, e| now.saturating_sub(e.seen_ms) <= STALE_MS);
     if now.saturating_sub(s.remote_seen_ms) > STALE_MS {
-        s.remote_visuals.clear();
         s.remote_audio.clear();
     }
     let mut out = Vec::with_capacity(s.local_audio.len() + s.remote_audio.len());
@@ -292,9 +358,9 @@ pub fn snapshot_audio() -> Vec<EngineAudioSnap> {
 
 /// Only locally simulated nozzle visuals (for multiplayer host broadcast).
 pub fn snapshot_local_visuals() -> Vec<NozzleVisual> {
-    let now = now_ms();
+    let sim = sim_clock_ms();
     let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
-    s.local_visuals.retain(|_, e| now.saturating_sub(e.seen_ms) <= STALE_MS);
+    s.local_visuals.retain(|_, e| sim.saturating_sub(e.seen_ms) <= STALE_MS);
     s.local_visuals.values().copied().collect()
 }
 
@@ -308,13 +374,11 @@ pub fn snapshot_local_audio() -> Vec<EngineAudioSnap> {
 
 /// Publish or update one live flex-duct tunnel pairing (keyed by primary endpoint `comp_a`).
 pub fn upsert_local_tunnel(mut t: FlexTunnelSnap) {
-    let now = now_ms();
-    if t.seen_ms == 0 {
-        t.seen_ms = now;
-    }
+    let sim = note_sim_tick();
+    t.seen_ms = sim;
     let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
     if s.local_tunnels.len() > 512 {
-        s.local_tunnels.retain(|_, e| now.saturating_sub(e.seen_ms) <= STALE_MS);
+        s.local_tunnels.retain(|_, e| sim.saturating_sub(e.seen_ms) <= STALE_MS);
     }
     s.local_tunnels.insert(t.comp_a, t);
 }
@@ -326,20 +390,20 @@ pub fn remove_local_tunnel(comp_a: usize) {
 
 /// Look up an active live flex-duct tunnel whose primary endpoint is `comp_a`.
 pub fn local_tunnel_for(comp_a: usize) -> Option<FlexTunnelSnap> {
-    let now = now_ms();
+    let sim = sim_clock_ms();
     let s = STORE.lock().unwrap_or_else(|p| p.into_inner());
     s.local_tunnels
         .get(&comp_a)
         .copied()
-        .filter(|e| now.saturating_sub(e.seen_ms) <= STALE_MS)
+        .filter(|e| sim.saturating_sub(e.seen_ms) <= STALE_MS)
 }
 
 /// Look up an active live flex-duct partner for either endpoint `comp` (`comp_a` or `comp_b`).
 pub fn local_tunnel_partner(comp: usize) -> Option<(usize, SizeClass, bool)> {
-    let now = now_ms();
+    let sim = sim_clock_ms();
     let s = STORE.lock().unwrap_or_else(|p| p.into_inner());
     for e in s.local_tunnels.values() {
-        if now.saturating_sub(e.seen_ms) > STALE_MS {
+        if sim.saturating_sub(e.seen_ms) > STALE_MS {
             continue;
         }
         if e.comp_a == comp {
@@ -379,6 +443,7 @@ pub fn clear() {
     s.remote_visuals.clear();
     s.remote_audio.clear();
     s.remote_seen_ms = 0;
+    s.remote_seen_sim_ms = 0;
 }
 
 #[cfg(test)]
@@ -415,5 +480,28 @@ mod tests {
         clear();
         assert!(snapshot_visuals().is_empty());
         assert!(snapshot_audio().is_empty());
+    }
+
+    #[test]
+    fn sim_clock_freezes_while_paused_and_resumes_continuously() {
+        let mut clock = SimClock::default();
+        assert_eq!(clock.tick(1_000), 1);
+        assert_eq!(clock.tick(1_016), 17);
+        assert_eq!(clock.visual_ms(1_024), 25);
+        assert!(clock.active(1_050));
+
+        // Long pause: sim_ms stays frozen, visual_ms freezes at sim_ms + MAX_SIM_STEP_MS, active becomes false.
+        let paused_visual = clock.visual_ms(1_016 + 60_000);
+        assert_eq!(clock.sim_ms, 17);
+        assert_eq!(paused_visual, 17 + MAX_SIM_STEP_MS);
+        assert_eq!(clock.visual_ms(1_016 + 600_000), paused_visual);
+        assert!(!clock.active(1_016 + 60_000));
+
+        // First tick after resume advances by MAX_SIM_STEP_MS, matching paused_visual with zero jump.
+        let resumed = clock.tick(1_016 + 600_000);
+        assert_eq!(resumed, paused_visual);
+        assert_eq!(clock.visual_ms(1_016 + 600_000), paused_visual);
+        assert!(clock.active(1_016 + 600_000));
+        assert!(resumed.saturating_sub(17) <= STALE_MS);
     }
 }

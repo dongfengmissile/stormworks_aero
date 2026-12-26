@@ -326,7 +326,7 @@ pub(crate) unsafe fn tick(scene: usize) {
         ptr_ok,
     };
     let smoke = crate::game::hooks::JET_SMOKE.load(Ordering::Relaxed);
-    let skip = *((addr + OFF_PARTICLE_SKIP_GATE) as *const u8) != 0;
+    let skip = *((addr + OFF_PARTICLE_SKIP_GATE) as *const u8) != 0 || !super::snap::sim_active();
     advance(&reg, &super::snap::snapshot_visuals(), smoke, skip, |rb| {
         if rb != 0 && ptr_ok(rb, OFF_RB_LIN_VEL + 24) {
             let [x, y, z] = *((rb + OFF_RB_LIN_VEL) as *const [f64; 3]);

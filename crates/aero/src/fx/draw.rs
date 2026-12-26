@@ -275,7 +275,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
         .min_by(f64::total_cmp)
         .or_else(|| snaps.iter().filter_map(|s| s.pace.map(|p| (p.2 - eye).dot(p.2 - eye))).min_by(f64::total_cmp));
     let (dust_far, dust_near) = if crate::fx::DUST.load(Ordering::Relaxed) { crate::fx::dust::dust_mesh_split(&snaps, eye, alpha as f64, split_dist_sq) } else { (Vec::new(), Vec::new()) };
-    let time = crate::modjet::snap::now_ms() as f64 * 0.001;
+    let time = crate::modjet::snap::visual_time_s();
     let a_f64 = (alpha as f64).clamp(0.0, 1.0);
     for (v, opt_a) in plumes_snap.iter_mut().zip(&plume_anchors) {
         let Some(a) = opt_a else { continue };
