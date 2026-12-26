@@ -303,7 +303,10 @@ mod tests {
                 _ => panic!("unexpected category {cat} for {}", p.name),
             }
         }
-        assert_eq!(counts, [13, 12, 13]);
+        assert_eq!(counts, [14, 13, 14]);
+        assert_eq!(category_for_part("aj_flex_duct_1x1"), Some(CAT_JET_1X1));
+        assert_eq!(category_for_part("aj_flex_duct_3x3"), Some(CAT_JET_3X3));
+        assert_eq!(category_for_part("aj_flex_duct_5x5"), Some(CAT_JET_5X5));
         assert_eq!(category_for_part("aero_jets/aj_intake_1x1.bin"), Some(CAT_JET_1X1));
         assert_eq!(category_for_part("aj_intake_3x3"), Some(CAT_JET_3X3));
         assert_eq!(category_for_part("aj_nozzle_var_5x5"), Some(CAT_JET_5X5));

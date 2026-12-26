@@ -140,7 +140,9 @@ vec4 refract_tap(vec2 px, float w) {
     ivec2 hi = min(lo + 1, ivec2(target_size) - 1);
     float near_d = min(min(texelFetch(gdepth, lo, 0).r, texelFetch(gdepth, hi, 0).r),
                        min(texelFetch(gdepth, ivec2(lo.x, hi.y), 0).r, texelFetch(gdepth, ivec2(hi.x, lo.y), 0).r));
-    if (decode_w(near_d) < w) discard;
+    // interval clipped this ray to the scene. The original, unfiltered texel
+    // stays behind the column even if an adjacent bilinear tap would not.
+    if (decode_w(near_d) < w) return texelFetch(scene_copy, ivec2(gl_FragCoord.xy), 0);
     return textureLod(scene_copy, px / target_size, 0.0);
 }
 
@@ -153,16 +155,18 @@ void main() {
     // its faces change abruptly as the camera moves around the jet.
     float span = t1 - t0;
     float wet = f_state.y;
+    vec3 rise = vec3(f_x.y, f_y.y, f_z.y);
     float weight = 0.0, moment = 0.0;
     for (int i = 0; i < 8; ++i) {
         float t = t0 + span * ((float(i) + 0.5) / 8.0);
         vec3 p = o + t * d;
         float u = p.z / f_style.w;
         float radius = 1.02 + 0.34 * wet + (1.24 + 0.70 * wet) * u;
-        float feather = 1.0 - smoothstep(0.25, 0.92, length(p.xy) / radius);
+        vec2 lift = rise.xy * u * u * (0.95 - 0.75 * wet);
+        float feather = 1.0 - smoothstep(0.25, 0.92, length(p.xy - lift) / radius);
         // Dilution offsets the increasing path length across the widening cone.
-        float density = feather * feather / radius * smoothstep(0.0, 1.45, p.z)
-                      * exp2(-2.8 * u) * (1.0 - smoothstep(0.52, 1.0, u));
+        float density = feather * feather / radius * smoothstep(0.0, 0.85, p.z)
+                      * exp2(-1.85 * u) * (1.0 - smoothstep(0.58, 1.0, u));
         weight += density;
         moment += density * t;
     }
@@ -173,22 +177,32 @@ void main() {
     float focal = 0.5 * target_size.y * length(vec3(view_proj[0].y, view_proj[1].y, view_proj[2].y));
     float pixels = focal * f_geom.x / w;
     float fade = smoothstep(1.0, 7.0, pixels) * exp(-w * fog_density);
-    float column = 1.0 - exp(-weight * span * 0.13);
+    float column = 1.0 - exp(-weight * span * 0.28);
     float strength = f_state.z * column * fade;
     if (strength < 0.001) discard;
 
     // World-up drift, with streamwise eddies travelling ~19 radii/s.
     // Integer drift rates keep each octave seamless at the clock wrap.
     float time = f_style.z;
-    vec3 rise = vec3(f_x.y, f_y.y, f_z.y);
+    vec2 convection = vec2(0.0);
+    if (pixels > 10.0) {
+        vec3 world = f_x * p.x + f_y * p.y + f_z * p.z;
+        convection = flow_noise(1.7 * world - vec3(0.0, 4.0 * time, 0.0));
+    }
     vec3 q = (p - 0.08 * p.z * rise) * vec3(5.4, 5.4, 2.9);
+    q.xy += 0.65 * convection;
     q.z -= time * 56.0;
     vec2 eddy = flow_noise(q);
     vec2 ripple = flow_noise(2.0 * q + vec3(0.46 * eddy, time * 4.0));
-    vec2 fine = flow_noise(4.0 * q + vec3(0.54 * ripple, -time * 7.0));
-    vec2 bend = eddy + 0.54 * ripple + 0.28 * smoothstep(12.0, 32.0, pixels) * fine;
-    vec2 sample_px = gl_FragCoord.xy + bend * (strength * min(0.060 * pixels, 0.0043 * target_size.y));
-    vec2 blur = (vec2(0.76, 0.63) + 0.32 * eddy) * strength;
+    vec2 bend = 0.52 * convection + eddy + 0.62 * ripple;
+    if (pixels > 16.0) {
+        vec2 fine = flow_noise(4.0 * q + vec3(0.54 * ripple, -time * 7.0));
+        bend += 0.32 * smoothstep(16.0, 32.0, pixels) * fine;
+    }
+    vec2 offset = bend * strength;
+    offset /= sqrt(1.0 + dot(offset, offset));
+    vec2 sample_px = gl_FragCoord.xy + offset * min(0.155 * pixels, 0.0145 * target_size.y);
+    vec2 blur = (vec2(1.45, 1.15) + 0.55 * eddy) * strength;
     color_out = 0.5 * refract_tap(sample_px, w)
               + 0.25 * (refract_tap(sample_px - blur, w) + refract_tap(sample_px + blur, w));
 }
@@ -433,9 +447,9 @@ fn nozzle_mesh(visuals: &[NozzleVisual], eye: V3, time_s: f64, haze: bool) -> Ve
             if !v.egt_c.is_finite() || v.egt_c <= 100.0 || (dry == 0.0 && wet == 0.0) || rel.len() > 900.0 * r0 as f64 {
                 continue;
             }
-            let heat = ((v.egt_c - 100.0) / 700.0).min(1.0);
-            strength = heat * (0.24 + 0.70 * dry + 0.53 * wet);
-            4.0 + heat * (10.0 * dry + 16.0 * wet)
+            let heat = ((v.egt_c - 100.0) / 700.0).min(1.0).sqrt();
+            strength = heat * (0.66 + 0.64 * dry + 0.68 * wet);
+            6.0 + heat * (11.0 * dry + 18.0 * wet)
         } else if wet > 0.0 {
             let scale = if v.plume_scale.is_finite() { v.plume_scale.clamp(0.5, 1.75) } else { 1.0 };
             let length = (3.2 + 17.3 * wet) * (1.0 + 0.15 * mach.min(2.5)) * scale;
@@ -448,7 +462,7 @@ fn nozzle_mesh(visuals: &[NozzleVisual], eye: V3, time_s: f64, haze: bool) -> Ve
         // reverser's sheet is the only one that reaches forward of the lip.
         // The burner fade can extend 20% past the nominal shock train.
         let mut end = if haze { flow_len } else { (1.20 * flow_len).max(0.8) };
-        let mut radius = if haze { 3.30 } else { 1.24 };
+        let mut radius = if haze { 2.80 } else { 1.24 };
         if !haze && surge > 0.0 {
             end = end.max(8.5);
             radius = 2.45;
@@ -555,6 +569,7 @@ mod tests {
             plume_scale: 1.0,
             mach: 1.2,
             seen_ms: 1,
+            ..Default::default()
         }
     }
 

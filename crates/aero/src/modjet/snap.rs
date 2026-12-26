@@ -32,6 +32,11 @@ pub struct NozzleVisual {
     pub ab_frac: f32,
     pub egt_c: f32,
     pub surge_flash: f32,
+    pub smoke_soot: f32,
+    pub smoke_white: f32,
+    pub contrail: f32,
+    pub fire_intensity: f32,
+    pub health: f32,
     pub reverser: f32,
     pub nozzle_open: f32,
     pub plume_style: u8,
@@ -56,6 +61,11 @@ impl Default for NozzleVisual {
             ab_frac: 0.0,
             egt_c: 20.0,
             surge_flash: 0.0,
+            smoke_soot: 0.0,
+            smoke_white: 0.0,
+            contrail: 0.0,
+            fire_intensity: 0.0,
+            health: 1.0,
             reverser: 0.0,
             nozzle_open: 0.5,
             plume_style: 0,
@@ -176,10 +186,22 @@ impl Default for EngineAudioSnap {
     }
 }
 
+/// Active live Rope-linked flexible duct pair for bellows tunnel rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct FlexTunnelSnap {
+    pub comp_a: usize,
+    pub comp_b: usize,
+    pub vehicle_key: u64,
+    pub size: SizeClass,
+    pub show_tunnel: bool,
+    pub seen_ms: u64,
+}
+
 #[derive(Default)]
 struct Store {
     local_visuals: HashMap<usize, NozzleVisual>,
     local_audio: HashMap<u64, EngineAudioSnap>,
+    local_tunnels: HashMap<usize, FlexTunnelSnap>,
     remote_visuals: Vec<NozzleVisual>,
     remote_audio: Vec<EngineAudioSnap>,
     remote_seen_ms: u64,
@@ -284,6 +306,52 @@ pub fn snapshot_local_audio() -> Vec<EngineAudioSnap> {
     s.local_audio.values().copied().collect()
 }
 
+/// Publish or update one live flex-duct tunnel pairing (keyed by primary endpoint `comp_a`).
+pub fn upsert_local_tunnel(mut t: FlexTunnelSnap) {
+    let now = now_ms();
+    if t.seen_ms == 0 {
+        t.seen_ms = now;
+    }
+    let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    if s.local_tunnels.len() > 512 {
+        s.local_tunnels.retain(|_, e| now.saturating_sub(e.seen_ms) <= STALE_MS);
+    }
+    s.local_tunnels.insert(t.comp_a, t);
+}
+
+/// Remove a live flex-duct tunnel entry (e.g. if severed past 6 m).
+pub fn remove_local_tunnel(comp_a: usize) {
+    STORE.lock().unwrap_or_else(|p| p.into_inner()).local_tunnels.remove(&comp_a);
+}
+
+/// Look up an active live flex-duct tunnel whose primary endpoint is `comp_a`.
+pub fn local_tunnel_for(comp_a: usize) -> Option<FlexTunnelSnap> {
+    let now = now_ms();
+    let s = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    s.local_tunnels
+        .get(&comp_a)
+        .copied()
+        .filter(|e| now.saturating_sub(e.seen_ms) <= STALE_MS)
+}
+
+/// Look up an active live flex-duct partner for either endpoint `comp` (`comp_a` or `comp_b`).
+pub fn local_tunnel_partner(comp: usize) -> Option<(usize, SizeClass, bool)> {
+    let now = now_ms();
+    let s = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    for e in s.local_tunnels.values() {
+        if now.saturating_sub(e.seen_ms) > STALE_MS {
+            continue;
+        }
+        if e.comp_a == comp {
+            return Some((e.comp_b, e.size, e.show_tunnel));
+        }
+        if e.comp_b == comp {
+            return Some((e.comp_a, e.size, e.show_tunnel));
+        }
+    }
+    None
+}
+
 /// Drop local visuals and audio entries belonging to despawned or respawned bodies immediately.
 pub fn remove_local(
     dead_bodies: &std::collections::HashSet<u64>,
@@ -295,6 +363,7 @@ pub fn remove_local(
     let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
     if !dead_bodies.is_empty() {
         s.local_visuals.retain(|_, v| !dead_bodies.contains(&v.vehicle_key));
+        s.local_tunnels.retain(|_, t| !dead_bodies.contains(&t.vehicle_key));
     }
     if !dead_audio.is_empty() {
         s.local_audio.retain(|k, _| !dead_audio.contains(k));
@@ -306,6 +375,7 @@ pub fn clear() {
     let mut s = STORE.lock().unwrap_or_else(|p| p.into_inner());
     s.local_visuals.clear();
     s.local_audio.clear();
+    s.local_tunnels.clear();
     s.remote_visuals.clear();
     s.remote_audio.clear();
     s.remote_seen_ms = 0;

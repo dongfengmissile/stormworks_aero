@@ -652,6 +652,14 @@ static JET_TVC_STYLE: DropdownRow = DropdownRow::new();
 static JET_NOZZLE_MODE: DropdownRow = DropdownRow::new();
 static JET_VEC_MODE: DropdownRow = DropdownRow::new();
 static JET_MAX_ANGLE: SliderRow = SliderRow::new();
+static JET_NOZZLE_SIZE: DropdownRow = DropdownRow::new();
+static JET_OFF_X: SliderRow = SliderRow::new();
+static JET_OFF_Y: SliderRow = SliderRow::new();
+static JET_OFF_Z: SliderRow = SliderRow::new();
+static JET_CANT_P: SliderRow = SliderRow::new();
+static JET_CANT_Y: SliderRow = SliderRow::new();
+static JET_NOZZLE_CAP: CheckboxRow = CheckboxRow::new();
+static JET_SHOW_TUNNEL: CheckboxRow = CheckboxRow::new();
 /// Definition flag of the parts the game gives its own Blade Length row (the coaxial rotors).
 const DEF_FLAG_LENGTH_ROW: u32 = 0x4000_0000;
 const DEF_FLAG_WATER: u32 = 2;
@@ -814,7 +822,7 @@ fn set_jet_mark(comp: usize, f: impl FnOnce(&mut crate::marks::JetMark)) {
 /// Add native Select-menu dropdowns and sliders for modular jet (`aj_*`) parts.
 unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
     use crate::marks::*;
-    use crate::modjet::catalog::{lookup, PartKind};
+    use crate::modjet::catalog::{lookup, PartKind, SizeClass};
     if comp < PTR_MIN || !readable(comp + crate::offsets::OFF_COMP_DEF, 8) {
         return;
     }
@@ -878,6 +886,22 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
                 cur = style.default_mode();
             }
             JET_NOZZLE_MODE.add(comp, ctx, panel, "Nozzle Mode", &modes, cur.index() as u32);
+            let size_opts: &[(u32, &'static str)] = match spec.size {
+                SizeClass::Small => &[(0, "1x1"), (1, "2x2")],
+                SizeClass::Medium => &[(0, "3x3"), (1, "4x4")],
+                SizeClass::Large => &[(0, "5x5"), (1, "6x6"), (2, "7x7")],
+            };
+            let cur_extra = j.nozzle_size_extra.min(spec.size.max_nozzle_extra()) as u32;
+            JET_NOZZLE_SIZE.add(comp, ctx, panel, "Nozzle Size", size_opts, cur_extra);
+            let off = j.nozzle_offset_m();
+            let (olo, ohi) = JET_NOZZLE_OFFSET_RANGE;
+            JET_OFF_X.add(comp, ctx, panel, "Offset X", "%.3f m", off[0], (olo, ohi, JET_NOZZLE_OFFSET_STEP));
+            JET_OFF_Y.add(comp, ctx, panel, "Offset Y", "%.3f m", off[1], (olo, ohi, JET_NOZZLE_OFFSET_STEP));
+            JET_OFF_Z.add(comp, ctx, panel, "Offset Z", "%.3f m", off[2], (olo, ohi, JET_NOZZLE_OFFSET_STEP));
+            let (clo, chi) = JET_NOZZLE_CANT_RANGE;
+            JET_CANT_P.add(comp, ctx, panel, "Cant Pitch", "%.1f deg", j.nozzle_cant_pitch_deg(), (clo, chi, 0.5));
+            JET_CANT_Y.add(comp, ctx, panel, "Cant Yaw", "%.1f deg", j.nozzle_cant_yaw_deg(), (clo, chi, 0.5));
+            JET_NOZZLE_CAP.add(comp, ctx, panel, "Inner Bulkhead", j.nozzle_cap_enabled());
         }
         PartKind::NozzleTvc => {
             let style = j.tvc_style;
@@ -907,6 +931,25 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             JET_VEC_MODE.add(comp, ctx, panel, "Vector Mode", &modes, cur.index() as u32);
             let (lo, hi) = JET_MAX_ANGLE_RANGE;
             JET_MAX_ANGLE.add(comp, ctx, panel, "Max Gimbal", "%.0f deg", j.max_angle_deg(), (lo, hi, 1.0));
+            let size_opts: &[(u32, &'static str)] = match spec.size {
+                SizeClass::Small => &[(0, "1x1"), (1, "2x2")],
+                SizeClass::Medium => &[(0, "3x3"), (1, "4x4")],
+                SizeClass::Large => &[(0, "5x5"), (1, "6x6"), (2, "7x7")],
+            };
+            let cur_extra = j.nozzle_size_extra.min(spec.size.max_nozzle_extra()) as u32;
+            JET_NOZZLE_SIZE.add(comp, ctx, panel, "Nozzle Size", size_opts, cur_extra);
+            let off = j.nozzle_offset_m();
+            let (olo, ohi) = JET_NOZZLE_OFFSET_RANGE;
+            JET_OFF_X.add(comp, ctx, panel, "Offset X", "%.3f m", off[0], (olo, ohi, JET_NOZZLE_OFFSET_STEP));
+            JET_OFF_Y.add(comp, ctx, panel, "Offset Y", "%.3f m", off[1], (olo, ohi, JET_NOZZLE_OFFSET_STEP));
+            JET_OFF_Z.add(comp, ctx, panel, "Offset Z", "%.3f m", off[2], (olo, ohi, JET_NOZZLE_OFFSET_STEP));
+            let (clo, chi) = JET_NOZZLE_CANT_RANGE;
+            JET_CANT_P.add(comp, ctx, panel, "Cant Pitch", "%.1f deg", j.nozzle_cant_pitch_deg(), (clo, chi, 0.5));
+            JET_CANT_Y.add(comp, ctx, panel, "Cant Yaw", "%.1f deg", j.nozzle_cant_yaw_deg(), (clo, chi, 0.5));
+            JET_NOZZLE_CAP.add(comp, ctx, panel, "Inner Bulkhead", j.nozzle_cap_enabled());
+        }
+        PartKind::FlexDuct => {
+            JET_SHOW_TUNNEL.add(comp, ctx, panel, "Show Tunnel", !j.hide_tunnel);
         }
         PartKind::Duct | PartKind::Bend | PartKind::Splitter | PartKind::Adapter => {}
     }
@@ -1126,6 +1169,30 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
         }
         if let Some((comp, v)) = JET_MAX_ANGLE.moved(editor) {
             set_jet_mark(comp, |j| j.set_max_angle(v));
+        }
+        if let Some((comp, v)) = JET_NOZZLE_SIZE.moved(editor) {
+            set_jet_mark(comp, |j| j.set_nozzle_size_extra(v as u8));
+        }
+        if let Some((comp, v)) = JET_OFF_X.moved(editor) {
+            set_jet_mark(comp, |j| j.set_nozzle_off_x(v));
+        }
+        if let Some((comp, v)) = JET_OFF_Y.moved(editor) {
+            set_jet_mark(comp, |j| j.set_nozzle_off_y(v));
+        }
+        if let Some((comp, v)) = JET_OFF_Z.moved(editor) {
+            set_jet_mark(comp, |j| j.set_nozzle_off_z(v));
+        }
+        if let Some((comp, v)) = JET_CANT_P.moved(editor) {
+            set_jet_mark(comp, |j| j.set_nozzle_cant_pitch(v));
+        }
+        if let Some((comp, v)) = JET_CANT_Y.moved(editor) {
+            set_jet_mark(comp, |j| j.set_nozzle_cant_yaw(v));
+        }
+        if let Some((comp, on)) = JET_NOZZLE_CAP.toggled(editor) {
+            set_jet_mark(comp, |j| j.nozzle_cap = Some(on));
+        }
+        if let Some((comp, show)) = JET_SHOW_TUNNEL.toggled(editor) {
+            set_jet_mark(comp, |j| j.hide_tunnel = !show);
         }
     }
 }

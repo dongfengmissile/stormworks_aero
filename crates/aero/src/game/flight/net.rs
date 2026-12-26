@@ -181,14 +181,20 @@ pub(crate) fn poll_host_link() {
         link.role = role;
     }
     let state = host_state();
-    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::pilot::gload::CAP_GLOAD, CAP_FLEX, crate::modjet::net::CAP_MODJET, crate::modjet::net::CAP_MODJET_V2]);
+    let caps = [
+        CAP_MOTION, crate::pilot::gload::CAP_GLOAD, CAP_FLEX,
+        crate::modjet::net::CAP_MODJET, crate::modjet::net::CAP_MODJET_V2, crate::modjet::net::CAP_MODJET_V3,
+    ];
+    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &caps);
     let motion = if role == Role::Host { link.sync.clients_with(CAP_MOTION) } else { Vec::new() };
     let flex_clients = if role == Role::Host { link.sync.clients_with(CAP_FLEX) } else { Vec::new() };
     let modjet_clients = if role == Role::Host {
-        let v2 = link.sync.clients_with(crate::modjet::net::CAP_MODJET_V2);
+        let v3 = link.sync.clients_with(crate::modjet::net::CAP_MODJET_V3);
+        let mut v2 = link.sync.clients_with(crate::modjet::net::CAP_MODJET_V2);
         let mut legacy = link.sync.clients_with(crate::modjet::net::CAP_MODJET);
-        legacy.retain(|id| !v2.contains(id));
-        (legacy, v2)
+        v2.retain(|id| !v3.contains(id));
+        legacy.retain(|id| !v2.contains(id) && !v3.contains(id));
+        [legacy, v2, v3]
     } else {
         Default::default()
     };

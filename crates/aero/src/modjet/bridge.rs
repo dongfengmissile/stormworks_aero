@@ -7,19 +7,29 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, Mutex};
 
-use crate::game::editor::{body_comp_count, def_name, ptr_ok, ring};
+use crate::game::editor::{
+    body_comp_count, def_name, ptr_ok, ring, vehicle_bodies, vehicle_rope_links,
+};
 use crate::game::flight::{note_flex_force, touch};
 use crate::marks::{JetIntakeType, JetTvcStyle};
 use crate::math::{v3, V3};
 use crate::memory::{read_u32_at, read_usize_at};
 use crate::modjet::catalog::{lookup, PartKind, PartSpec};
-use crate::modjet::graph::{analyze_nodes, EngineAssembly, NodeInput};
+use crate::modjet::graph::{
+    analyze_nodes_with_links, flex_collar_endpoints, flex_duct_loss, EngineAssembly, NodeInput,
+    FLEX_DUCT_MAX_DIST_M,
+};
 use crate::modjet::sim::{intake_recovery, EngineInputs, EngineOutput, EngineState, FLAG_STARTING};
 use crate::modjet::snap::{
-    self, upsert_local_audio, upsert_local_visual, EngineAudioSnap, NozzleVisual,
+    self, remove_local_tunnel, upsert_local_audio, upsert_local_tunnel, upsert_local_visual,
+    EngineAudioSnap, FlexTunnelSnap, NozzleVisual,
 };
 use crate::offsets::*;
 use crate::state::MODULE_BASE;
+
+pub use super::particles::drain_explosions;
+pub use super::runtime_cache::{any_engine_damaged, any_engine_on_fire};
+use super::runtime_cache::{refresh_damage_flags, VehicleCache};
 
 /// Per-component latest Lua inputs and world transform.
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +93,7 @@ unsafe fn game_cheats() -> (bool, bool) {
 struct LiveEngine {
     assembly: EngineAssembly,
     state: EngineState,
+    last_explosion_event: u32,
     light_event: u16,
     ab_light_event: u16,
     ab_armed: bool,
@@ -100,19 +111,14 @@ struct LiveEngine {
     diag_last_sig: (bool, bool),
 }
 
-/// Cached topology for one live vehicle body.
-struct BodyCache {
-    comp_count: u32,
-    marks_gen: u64,
-    rb: usize,
-    vehicle_id: u32,
-    /// Map component pointer -> engine key on this body.
-    comp_to_engine: HashMap<usize, u64>,
-    seen_ms: u64,
+impl LiveEngine {
+    fn should_step(&self, step: u64, comp: usize) -> bool {
+        self.last_step != step || self.seen_this_tick.contains(&comp)
+    }
 }
 
-fn audio_key_for(body: usize, ekey: u64) -> u64 {
-    ekey ^ ((body as u64).wrapping_mul(0x9e3779b97f4a7c15))
+fn audio_key_for(veh_key: usize, ekey: u64) -> u64 {
+    ekey ^ ((veh_key as u64).wrapping_mul(0x9e3779b97f4a7c15))
 }
 
 /// Queued nozzle thrust vector waiting to be applied in `on_post_step_sync`.
@@ -134,7 +140,7 @@ struct RenderAnim {
 
 #[derive(Default)]
 struct Runtime {
-    bodies: HashMap<usize, BodyCache>,
+    vehicles: HashMap<usize, VehicleCache>,
     body_vehicle_ids: HashMap<usize, u32>,
     engines: HashMap<(usize, u64), LiveEngine>,
     queued_forces: HashMap<usize, QueuedForce>,
@@ -142,23 +148,60 @@ struct Runtime {
     telem_cache: HashMap<usize, ([f64; 9], u64)>,
 }
 
+impl Runtime {
+    fn refresh_damage_flags(&self) {
+        refresh_damage_flags(self.engines.values().map(|eng| &eng.state));
+    }
+}
+
 static RUNTIME: LazyLock<Mutex<Runtime>> = LazyLock::new(Default::default);
+
+/// Welding uses world distance so a hit can reach parts on articulated bodies.
+pub fn on_vehicle_repair(vehicle_id: u32, _body_idx: u32, _voxel_pos: Option<[i32; 3]>, world_pos: V3, amount: i32) {
+    let mut rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+    let Runtime { vehicles, engines, .. } = &mut *rt;
+    for (&(vk, _), eng) in engines {
+        if vehicle_id != 0 && !vehicles.get(&vk).is_some_and(|vc| vc.vehicle_id == vehicle_id) {
+            continue;
+        }
+        let positions = eng.parts.values().filter(|p| p.has_mat).map(|p| col(&p.world_mat, 3));
+        eng.state.repair_near(world_pos, amount, positions);
+    }
+    rt.refresh_damage_flags();
+}
+
+pub fn on_body_extinguish(body: usize, voxel_coords: [i32; 3]) {
+    let mut rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((veh_key, bi)) = rt.vehicles.iter().find_map(|(&vk, vc)| {
+        vc.body_ptrs.iter().position(|&b| b == body).map(|bi| (vk, bi as u32))
+    }) else {
+        return;
+    };
+    for (&(vk, _), eng) in &mut rt.engines {
+        if vk == veh_key {
+            eng.state.extinguish_near(bi, voxel_coords, &eng.assembly.part_voxels);
+        }
+    }
+    rt.refresh_damage_flags();
+}
 
 /// Clear all live modular jet caches (called on world unload / scene swap).
 pub fn clear() {
     let mut rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-    rt.bodies.clear();
+    rt.vehicles.clear();
     rt.body_vehicle_ids.clear();
     rt.engines.clear();
+    rt.refresh_damage_flags();
     rt.queued_forces.clear();
     rt.render_anims.clear();
     rt.telem_cache.clear();
+    drain_explosions();
     snap::clear();
 }
 
-/// Drop state for vehicles that despawned or respawned at a recycled body address.
+/// Drop state for vehicles that despawned or respawned at a recycled address.
 pub fn prune_dead_bodies(live_bodies: &HashMap<usize, u32>) {
-    let mut dead_bodies = HashSet::new();
+    let mut dead_vehs = HashSet::new();
     let mut dead_body_keys = HashSet::new();
     let mut dead_audio_keys = HashSet::new();
     let mut dead_comps = HashSet::new();
@@ -168,31 +211,41 @@ pub fn prune_dead_bodies(live_bodies: &HashMap<usize, u32>) {
         rt.body_vehicle_ids.clear();
         rt.body_vehicle_ids.extend(live_bodies.iter().map(|(&b, &id)| (b, id)));
 
-        for (&body, bc) in &mut rt.bodies {
-            match live_bodies.get(&body).copied() {
+        for (&veh_key, vc) in &mut rt.vehicles {
+            let mut matched_id = None;
+            for &b in &vc.body_ptrs {
+                if let Some(&id) = live_bodies.get(&b) {
+                    matched_id = Some(id);
+                    break;
+                }
+            }
+            match matched_id {
                 None => {
-                    dead_bodies.insert(body);
+                    dead_vehs.insert(veh_key);
                 }
-                Some(live_id) if bc.vehicle_id != 0 && bc.vehicle_id != live_id => {
-                    dead_bodies.insert(body);
+                Some(live_id) if vc.vehicle_id != 0 && vc.vehicle_id != live_id => {
+                    dead_vehs.insert(veh_key);
                 }
-                Some(live_id) if bc.vehicle_id == 0 => {
-                    bc.vehicle_id = live_id;
+                Some(live_id) if vc.vehicle_id == 0 => {
+                    vc.vehicle_id = live_id;
                 }
                 Some(_) => {}
             }
         }
 
-        if !dead_bodies.is_empty() {
-            for &body in &dead_bodies {
-                dead_body_keys.insert(body as u64);
-                if let Some(bc) = rt.bodies.remove(&body) {
-                    dead_comps.extend(bc.comp_to_engine.keys().copied());
+        if !dead_vehs.is_empty() {
+            for &veh_key in &dead_vehs {
+                dead_body_keys.insert(veh_key as u64);
+                if let Some(vc) = rt.vehicles.remove(&veh_key) {
+                    for b in vc.body_ptrs {
+                        dead_body_keys.insert(b as u64);
+                    }
+                    dead_comps.extend(vc.known_comps);
                 }
             }
-            rt.engines.retain(|&(b, ekey), eng| {
-                if dead_bodies.contains(&b) {
-                    dead_audio_keys.insert(audio_key_for(b, ekey));
+            rt.engines.retain(|&(vk, ekey), eng| {
+                if dead_vehs.contains(&vk) {
+                    dead_audio_keys.insert(audio_key_for(vk, ekey));
                     dead_comps.extend(eng.assembly.comp_ptrs.iter().copied());
                     dead_comps.extend(eng.parts.keys().copied());
                     false
@@ -200,6 +253,7 @@ pub fn prune_dead_bodies(live_bodies: &HashMap<usize, u32>) {
                     true
                 }
             });
+            rt.refresh_damage_flags();
             for c in &dead_comps {
                 rt.queued_forces.remove(c);
                 rt.render_anims.remove(c);
@@ -213,46 +267,86 @@ pub fn prune_dead_bodies(live_bodies: &HashMap<usize, u32>) {
     }
 }
 
-/// Read all `aj_*` components currently belonging to `body` and assemble engine graphs.
-unsafe fn discover_body(body: usize) -> Vec<EngineAssembly> {
-    let Some(comps) = ring(body + OFF_BODY_COMPONENTS, 1 << 20) else {
-        return Vec::new();
+/// Resolve the owning `c_scene_vehicle*` for `body`, or 0 if unavailable.
+unsafe fn body_vehicle_ptr(body: usize) -> usize {
+    if !ptr_ok(body, OFF_BODY_VEHICLE + 8) {
+        return 0;
+    }
+    let v = read_usize_at(body + OFF_BODY_VEHICLE);
+    if ptr_ok(v, 0x408) { v } else { 0 }
+}
+
+/// Read all `aj_*` components across every body of `vehicle` (plus Rope logic links) and assemble engines.
+unsafe fn discover_vehicle(
+    vehicle: usize,
+    fallback_body: usize,
+) -> (Vec<EngineAssembly>, VehicleCache) {
+    let body_ptrs = if vehicle != 0 {
+        vehicle_bodies(vehicle).unwrap_or_else(|| vec![fallback_body])
+    } else {
+        vec![fallback_body]
+    };
+    let rope_links = if vehicle != 0 {
+        vehicle_rope_links(vehicle)
+    } else {
+        Vec::new()
     };
     let mut def_names: HashMap<usize, Option<String>> = HashMap::new();
     let mut nodes = Vec::new();
-    for (idx, comp) in comps.into_iter().enumerate() {
-        if !ptr_ok(comp, OFF_COMP_DEF + 8) {
-            continue;
-        }
-        let def = read_usize_at(comp + OFF_COMP_DEF);
-        let name = def_names.entry(def).or_insert_with(|| def_name(def));
-        let Some(name_str) = name.as_deref() else {
+    let mut body_counts = Vec::with_capacity(body_ptrs.len());
+    let mut body_rbs = Vec::with_capacity(body_ptrs.len());
+    let mut idx = 0usize;
+    for (bi, &bptr) in body_ptrs.iter().enumerate() {
+        body_rbs.push(body_rb_obj(bptr).map_or(0, |x| x.0));
+        let Some(comps) = ring(bptr + OFF_BODY_COMPONENTS, 1 << 20) else {
+            body_counts.push(0);
             continue;
         };
-        if lookup(name_str).is_none() {
-            continue;
+        body_counts.push(comps.len() as u32);
+        for comp in comps {
+            let cur_idx = idx;
+            idx += 1;
+            if !ptr_ok(comp, OFF_COMP_DEF + 8) {
+                continue;
+            }
+            let def = read_usize_at(comp + OFF_COMP_DEF);
+            let name = def_names.entry(def).or_insert_with(|| {
+                def_name(def).filter(|name| lookup(name).is_some())
+            });
+            let Some(name_str) = name.as_deref() else {
+                continue;
+            };
+            let p = |o: usize| read_u32_at(comp + o) as i32;
+            let pos = [p(OFF_COMP_POS), p(OFF_COMP_POS + 4), p(OFF_COMP_POS + 8)];
+            let rot: [i32; 9] = std::array::from_fn(|k| p(OFF_COMP_ROT + k * 4));
+            let rot = if crate::vehicle::transform_ok(&rot) { rot } else { crate::vehicle::IDENTITY };
+            let mirror = if ptr_ok(def, OFF_DEF_MIRROR + 4) {
+                read_u32_at(def + OFF_DEF_MIRROR) as i32 & 7
+            } else {
+                0
+            };
+            let mark = crate::marks::get(comp).and_then(|m| m.jet).unwrap_or_default();
+            nodes.push(NodeInput {
+                index: cur_idx,
+                comp_ptr: comp,
+                def: name_str.to_string(),
+                pos,
+                rot: crate::vehicle::flipped(rot, mirror),
+                body: bi as u32,
+                mirror,
+                mark,
+            });
         }
-        let p = |o: usize| read_u32_at(comp + o) as i32;
-        let pos = [p(OFF_COMP_POS), p(OFF_COMP_POS + 4), p(OFF_COMP_POS + 8)];
-        let rot: [i32; 9] = std::array::from_fn(|k| p(OFF_COMP_ROT + k * 4));
-        let rot = if crate::vehicle::transform_ok(&rot) { rot } else { crate::vehicle::IDENTITY };
-        let mirror = if ptr_ok(def, OFF_DEF_MIRROR + 4) {
-            read_u32_at(def + OFF_DEF_MIRROR) as i32 & 7
-        } else {
-            0
-        };
-        let mark = crate::marks::get(comp).and_then(|m| m.jet).unwrap_or_default();
-        nodes.push(NodeInput {
-            index: idx,
-            comp_ptr: comp,
-            def: name_str.to_string(),
-            pos,
-            rot: crate::vehicle::flipped(rot, mirror),
-            body: 0,
-            mark,
-        });
     }
-    analyze_nodes(&nodes)
+    let asms = analyze_nodes_with_links(&nodes, &rope_links);
+    let cache = VehicleCache {
+        body_ptrs,
+        body_counts,
+        body_rbs,
+        known_comps: nodes.iter().map(|n| n.comp_ptr).collect(),
+        ..Default::default()
+    };
+    (asms, cache)
 }
 
 fn col(m: &[f64; 16], c: usize) -> V3 {
@@ -336,66 +430,88 @@ pub unsafe fn lua_jet_step(
     world_mat: [f64; 16],
     args: [f64; 8],
 ) -> [f64; 8] {
+    let _cache = crate::memory::RegionCacheScope::new();
     if comp == 0 || body == 0 || !ptr_ok(body, OFF_BODY_COMPONENTS + 0x18) {
         return [0.0; 8];
     }
     let now = snap::now_ms();
     let count = body_comp_count(body);
+    let veh_ptr = body_vehicle_ptr(body);
+    let veh_key = if veh_ptr != 0 { veh_ptr } else { body };
     let marks_gen = crate::marks::GEN.load(Ordering::Relaxed);
     let step = crate::game::flight::current_step();
-
-    // Sample air, cheats, and rigid body outside the lock so we never hold RUNTIME across game reads.
-    let (inf_elec, inf_fuel) = game_cheats();
-    let rb_obj = body_rb_obj(body);
-    let rb = rb_obj.map_or(0, |x| x.0);
-    let comp_pos = col(&world_mat, 3);
-    let comp_fwd = (-col(&world_mat, 1)).norm();
-    let (mach, alt_m, aoa_rad) = sample_air_cond(body, comp_pos, comp_fwd);
-
-    let needs_discover = {
-        let rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
-        let live_vid = rt.body_vehicle_ids.get(&body).copied().unwrap_or(0);
-        rt.bodies.get(&body).is_none_or(|b| {
-            b.comp_count != count
-                || b.marks_gen != marks_gen
-                || (rb != 0 && b.rb != rb)
-                || (live_vid != 0 && b.vehicle_id != 0 && b.vehicle_id != live_vid)
-                || !b.comp_to_engine.contains_key(&comp)
-        })
-    };
-    let discovered = if needs_discover {
-        Some(discover_body(body))
-    } else {
-        None
-    };
 
     let mut dead_body_keys = HashSet::new();
     let mut dead_audio_keys = HashSet::new();
     let mut rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
 
-    if rt.bodies.len() > 256 {
-        rt.bodies.retain(|_, b| now.saturating_sub(b.seen_ms) <= 5000);
+    if rt.vehicles.len() > 256 {
+        rt.vehicles.retain(|_, v| v.recently_seen(now));
+        let before = rt.engines.len();
         rt.engines.retain(|_, e| now.saturating_sub(e.seen_ms) <= 5000);
+        if rt.engines.len() != before {
+            rt.refresh_damage_flags();
+        }
         rt.queued_forces.retain(|_, f| now.saturating_sub(f.seen_ms) <= 1000);
         rt.render_anims.retain(|_, a| now.saturating_sub(a.seen_ms) <= 2000);
         rt.telem_cache.retain(|_, t| now.saturating_sub(t.1) <= 2000);
     }
 
-    if let Some(asms) = discovered {
+    let live_vid = rt.body_vehicle_ids.get(&body).copied().unwrap_or(0);
+    let vehicle = rt.vehicles.get(&veh_key);
+    let cached_rb = vehicle.and_then(|vc| vc.cached_rb(body, count, comp, marks_gen, live_vid));
+    let mapped = vehicle.and_then(|vc| vc.comp_to_engine.get(&comp));
+    let engine = mapped.and_then(|&key| rt.engines.get(&(veh_key, key)));
+    let needs_discover = cached_rb.is_none() || (mapped.is_some() && engine.is_none());
+    let will_step = engine.is_some_and(|eng| eng.should_step(step, comp));
+    let mut discovered = None;
+    // Keep the lock for input-only calls. Sampling can acquire flight locks, so do it outside RUNTIME.
+    let sample = if needs_discover || will_step {
+        let cached_core_body = vehicle.zip(engine).and_then(|(vc, eng)| {
+            vc.body_ptrs.get(eng.assembly.core_body as usize).copied()
+        });
+        drop(rt);
+        let rb_obj = body_rb_obj(body);
+        let core_body = if needs_discover || rb_obj.is_some_and(|(rb, _)| Some(rb) != cached_rb) {
+            let (asms, cache) = discover_vehicle(veh_ptr, body);
+            let core = asms.iter()
+                .find(|a| a.comp_ptrs.contains(&comp))
+                .and_then(|a| cache.body_ptrs.get(a.core_body as usize).copied());
+            discovered = Some((asms, cache));
+            core
+        } else {
+            cached_core_body
+        }.unwrap_or(body);
+        let core_rb_obj = if core_body == body { rb_obj } else { body_rb_obj(core_body).or(rb_obj) };
+        let comp_pos = col(&world_mat, 3);
+        let comp_fwd = (-col(&world_mat, 1)).norm();
+        let air = sample_air_cond(body, comp_pos, comp_fwd);
+        let cheats = game_cheats();
+        rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
+        Some((core_body, core_rb_obj, comp_pos, comp_fwd, air, cheats))
+    } else {
+        None
+    };
+
+    if let Some((asms, mut cache)) = discovered {
         let live_vid = rt.body_vehicle_ids.get(&body).copied().unwrap_or(0);
-        let body_replaced = rt.bodies.get(&body).is_some_and(|b| {
-            (rb != 0 && b.rb != rb)
-                || (live_vid != 0 && b.vehicle_id != 0 && b.vehicle_id != live_vid)
+        let veh_replaced = rt.vehicles.get(&veh_key).is_some_and(|vc| {
+            (live_vid != 0 && vc.vehicle_id != 0 && vc.vehicle_id != live_vid)
+                || vc.body_ptrs != cache.body_ptrs
+                || vc.body_rbs != cache.body_rbs
         });
         let mut stale_comps: Vec<usize> = Vec::new();
-        if body_replaced {
-            dead_body_keys.insert(body as u64);
-            if let Some(old_bc) = rt.bodies.remove(&body) {
-                stale_comps.extend(old_bc.comp_to_engine.keys().copied());
+        if veh_replaced {
+            dead_body_keys.insert(veh_key as u64);
+            if let Some(old_vc) = rt.vehicles.remove(&veh_key) {
+                for b in old_vc.body_ptrs {
+                    dead_body_keys.insert(b as u64);
+                }
+                stale_comps.extend(old_vc.known_comps);
             }
-            rt.engines.retain(|&(b, ekey), eng| {
-                if b == body {
-                    dead_audio_keys.insert(audio_key_for(b, ekey));
+            rt.engines.retain(|&(vk, ekey), eng| {
+                if vk == veh_key {
+                    dead_audio_keys.insert(audio_key_for(vk, ekey));
                     stale_comps.extend(eng.assembly.comp_ptrs.iter().copied());
                     stale_comps.extend(eng.parts.keys().copied());
                     false
@@ -405,29 +521,29 @@ pub unsafe fn lua_jet_step(
             });
         }
 
-        let mut map = HashMap::new();
         let mut live_keys = HashSet::new();
         for asm in asms {
             let ekey = asm.engine_key;
             live_keys.insert(ekey);
             for &c in &asm.comp_ptrs {
-                map.insert(c, ekey);
+                cache.comp_to_engine.insert(c, ekey);
             }
             let new_ptrs: HashSet<usize> = asm.part_specs.iter().map(|&(c, _)| c).collect();
             let same_instance = rt
                 .engines
-                .get(&(body, ekey))
+                .get(&(veh_key, ekey))
                 .is_some_and(|e| e.assembly.comp_ptrs.iter().any(|c| new_ptrs.contains(c)));
             if !same_instance {
-                if let Some(old) = rt.engines.remove(&(body, ekey)) {
-                    dead_audio_keys.insert(audio_key_for(body, ekey));
+                if let Some(old) = rt.engines.remove(&(veh_key, ekey)) {
+                    dead_audio_keys.insert(audio_key_for(veh_key, ekey));
                     stale_comps.extend(old.assembly.comp_ptrs);
                     stale_comps.extend(old.parts.into_keys());
                 }
             }
-            let entry = rt.engines.entry((body, ekey)).or_insert_with(|| LiveEngine {
+            let entry = rt.engines.entry((veh_key, ekey)).or_insert_with(|| LiveEngine {
                 assembly: asm.clone(),
                 state: EngineState::default(),
+                last_explosion_event: 0,
                 light_event: 0,
                 ab_light_event: 0,
                 ab_armed: true,
@@ -458,42 +574,38 @@ pub unsafe fn lua_jet_step(
                 entry.parts.entry(c).or_insert_with(|| PartInput::new(spec));
             }
         }
-        rt.engines.retain(|&(b, k), eng| {
-            if b != body || live_keys.contains(&k) {
+        rt.engines.retain(|&(vk, k), eng| {
+            if vk != veh_key || live_keys.contains(&k) {
                 true
             } else {
-                dead_audio_keys.insert(audio_key_for(b, k));
+                dead_audio_keys.insert(audio_key_for(vk, k));
                 stale_comps.extend(eng.assembly.comp_ptrs.iter().copied());
                 stale_comps.extend(eng.parts.keys().copied());
                 false
             }
         });
         for c in stale_comps {
-            if !map.contains_key(&c) {
+            if veh_replaced || !cache.comp_to_engine.contains_key(&c) {
                 rt.queued_forces.remove(&c);
                 rt.render_anims.remove(&c);
                 rt.telem_cache.remove(&c);
             }
         }
-        rt.bodies.insert(
-            body,
-            BodyCache {
-                comp_count: count,
-                marks_gen,
-                rb,
-                vehicle_id: live_vid,
-                comp_to_engine: map,
-                seen_ms: now,
-            },
-        );
-    } else if let Some(bc) = rt.bodies.get_mut(&body) {
-        bc.seen_ms = now;
+        cache.marks_gen = marks_gen;
+        cache.vehicle_id = live_vid;
+        cache.seen_ms = now;
+        rt.vehicles.insert(veh_key, cache);
+        rt.refresh_damage_flags();
+    } else if let Some(vc) = rt.vehicles.get_mut(&veh_key) {
+        vc.seen_ms = now;
     }
 
-    let Some(&ekey) = rt.bodies.get(&body).and_then(|b| b.comp_to_engine.get(&comp)) else {
+    let Some(&ekey) = rt.vehicles.get(&veh_key).and_then(|v| v.comp_to_engine.get(&comp)) else {
+        drop(rt);
+        snap::remove_local(&dead_body_keys, &dead_audio_keys);
         return [0.0; 8];
     };
-    let Some(eng) = rt.engines.get_mut(&(body, ekey)) else {
+    let Some(eng) = rt.engines.get_mut(&(veh_key, ekey)) else {
         return [0.0; 8];
     };
     eng.seen_ms = now;
@@ -522,12 +634,16 @@ pub unsafe fn lua_jet_step(
     pi.world_mat = world_mat;
     pi.has_mat = true;
 
-    let should_step = eng.last_step != step || eng.seen_this_tick.contains(&comp);
+    let mut damage_changed = false;
     let mut visual_updates: Vec<NozzleVisual> = Vec::new();
+    let mut tunnel_updates: Vec<FlexTunnelSnap> = Vec::new();
+    let mut tunnel_removals: Vec<usize> = Vec::new();
     let mut audio_update: Option<EngineAudioSnap> = None;
     let mut force_updates: Vec<(usize, QueuedForce)> = Vec::new();
 
-    if should_step {
+    if let Some((core_body_ptr, core_rb_obj, comp_pos, comp_fwd, (mach, alt_m, aoa_rad), (inf_elec, inf_fuel))) =
+        sample.filter(|_| eng.should_step(step, comp))
+    {
         eng.last_step = step;
         eng.last_mach = mach;
         eng.seen_this_tick.clear();
@@ -646,9 +762,56 @@ pub unsafe fn lua_jet_step(
             tvc_yaw,
             tvc_vtol,
         };
+        // Evaluate live 3D spans and bend losses for Rope-linked flexible ducts.
+        let mut live_spec = eng.assembly.spec.clone();
+        let mut flex_loss_live = 0.0;
+        for fl in &eng.assembly.flex_links {
+            let pa = eng.parts.get(&fl.comp_a).filter(|p| p.has_mat);
+            let pb = eng.parts.get(&fl.comp_b).filter(|p| p.has_mat);
+            if let (Some(pa), Some(pb)) = (pa, pb) {
+                let (end_a, dir_a, end_b, dir_b) = flex_collar_endpoints(
+                    col(&pa.world_mat, 3),
+                    col(&pa.world_mat, 1),
+                    col(&pb.world_mat, 3),
+                    col(&pb.world_mat, 1),
+                );
+                let delta = end_b - end_a;
+                let dist = delta.len();
+                if dist > FLEX_DUCT_MAX_DIST_M {
+                    live_spec.valid = false;
+                    tunnel_removals.push(fl.comp_a);
+                } else {
+                    flex_loss_live += flex_duct_loss(dist, dir_a, dir_b, delta);
+                    tunnel_updates.push(FlexTunnelSnap {
+                        comp_a: fl.comp_a,
+                        comp_b: fl.comp_b,
+                        vehicle_key: core_body_ptr as u64,
+                        size: fl.size,
+                        show_tunnel: fl.show_tunnel,
+                        seen_ms: now,
+                    });
+                }
+            } else {
+                flex_loss_live += fl.bench_loss;
+            }
+        }
+        live_spec.duct_loss = (eng.assembly.base_duct_loss + flex_loss_live).min(0.30);
+
         let was_lit = eng.state.lit;
-        let spec = &eng.assembly.spec;
+        let spec = &live_spec;
+        let before = (eng.state.burning(), eng.state.repairable());
         let out = eng.state.step(spec, &inp);
+        damage_changed = before != (eng.state.burning(), eng.state.repairable());
+        if eng.state.explosion_event != eng.last_explosion_event {
+            eng.last_explosion_event = eng.state.explosion_event;
+            if !crate::game::flight::net_client() {
+                let pos = eng.parts.iter()
+                    .filter(|(_, p)| p.has_mat && matches!(p.spec.kind, PartKind::Combustor | PartKind::Turbine))
+                    .min_by_key(|&(&id, p)| (p.spec.kind != PartKind::Combustor, id))
+                    .map_or(comp_pos, |(_, p)| col(&p.world_mat, 3));
+                super::particles::queue_explosion(pos, spec.core_size);
+            }
+        }
         if !was_lit && eng.state.lit {
             eng.light_event = eng.light_event.wrapping_add(1);
         }
@@ -733,45 +896,55 @@ pub unsafe fn lua_jet_step(
             let ax_y = col(&np.world_mat, 1).norm();
             let ax_z = col(&np.world_mat, 2).norm();
             let base_pos = col(&np.world_mat, 3);
-            let exit_pos = if nz.tvc_style == Some(JetTvcStyle::F135) {
-                let [x, y, z] = super::draw::f135_exit(nz.size, eng.state.tvc_pitch_rad, eng.state.tvc_yaw_rad);
-                base_pos + ax_x * x + ax_y * y + ax_z * z
+            let mount = super::draw::nozzle_mount_mat(nz.offset_m, nz.cant_pitch_rad, nz.cant_yaw_rad);
+            let exit_raw = if nz.tvc_style == Some(JetTvcStyle::F135) {
+                super::draw::f135_exit(nz.width_voxels, eng.state.tvc_pitch_rad, eng.state.tvc_yaw_rad)
             } else {
-                base_pos + ax_y * nz.exit_offset_y
+                [0.0, nz.exit_offset_y, 0.0]
             };
-            let ex_dir = if nz.is_tvc {
-                (ax_x * local_ex.x + ax_y * local_ex.y + ax_z * local_ex.z).norm()
+            let raw_dir = if nz.is_tvc {
+                [local_ex.x, local_ex.y, local_ex.z]
             } else {
-                ax_y
+                [0.0, 1.0, 0.0]
             };
+            let ([ex_x, ex_y, ex_z], [dx, dy, dz]) =
+                super::draw::nozzle_local_exit_and_dir(exit_raw, raw_dir, &mount, nz.mirror);
+            let exit_pos = base_pos + ax_x * ex_x + ax_y * ex_y + ax_z * ex_z;
+            let ex_dir = (ax_x * dx + ax_y * dy + ax_z * dz).norm();
             if exit_pos.len().is_finite() && ex_dir.len().is_finite() {
                 exit_sum += exit_pos;
                 direction_sum += ex_dir;
                 exits += 1;
             }
-            if let Some((rb, phys_obj)) = rb_obj {
+            // Apply thrust to the core's rigid body at the nozzle's live world position so subgrid pivots don't bend.
+            if let Some((crb, cphys)) = core_rb_obj {
                 let force = -ex_dir * per_nozzle_thrust;
                 if force.len().is_finite() && exit_pos.len().is_finite() {
                     force_updates.push((
                         nz.comp_ptr,
-                        QueuedForce { rb, phys_obj, force, world_at: exit_pos, seen_ms: now },
+                        QueuedForce { rb: crb, phys_obj: cphys, force, world_at: exit_pos, seen_ms: now },
                     ));
                 }
             }
             visual_updates.push(NozzleVisual {
                 comp: nz.comp_ptr,
-                vehicle_key: body as u64,
-                rb: rb_obj.map_or(0, |x| x.0),
+                vehicle_key: core_body_ptr as u64,
+                rb: core_rb_obj.map_or(0, |x| x.0),
                 world_pos: exit_pos,
                 exhaust_dir: ex_dir,
-                radius_m: nz.size.nozzle_radius_m(),
+                radius_m: nz.size.nozzle_radius_for_width(nz.width_voxels),
                 n1: eng.state.n1 as f32,
                 n2: eng.state.n2 as f32,
                 thrust_n: per_nozzle_thrust as f32,
                 dry_frac: out.dry_frac as f32,
                 ab_frac: out.ab_frac as f32,
                 egt_c: eng.state.egt_c as f32,
-                surge_flash: eng.state.surge_flash as f32,
+                surge_flash: eng.state.surge_flash.max(eng.state.hot_start_flash) as f32,
+                smoke_soot: out.smoke_soot as f32,
+                smoke_white: out.smoke_white as f32,
+                contrail: out.contrail as f32,
+                fire_intensity: out.fire_intensity as f32,
+                health: out.health as f32,
                 reverser: eng.state.reverser as f32,
                 nozzle_open: eng.state.nozzle_open as f32,
                 plume_style: spec.plume_style,
@@ -781,7 +954,7 @@ pub unsafe fn lua_jet_step(
             });
         }
 
-        let audio_key = audio_key_for(body, ekey);
+        let audio_key = audio_key_for(veh_key, ekey);
         let bpr = spec.effective_bpr();
         let size = spec.core_size.thrust_scale();
         let airflow_ref = 42.0 * size * (1.0 + 0.45 * bpr);
@@ -790,7 +963,7 @@ pub unsafe fn lua_jet_step(
         let speed = if has_pto_inputs { pto_shaft_rps } else { out.pto_rps };
         audio_update = Some(EngineAudioSnap {
             engine_key: audio_key,
-            rb: rb_obj.map_or(0, |x| x.0),
+            rb: core_rb_obj.map_or(0, |x| x.0),
             intake_pos: intake_world,
             exhaust_pos: if exits > 0 { exit_sum * (1.0 / exits as f64) } else { comp_pos },
             exhaust_dir: if direction_sum.len() > 1e-4 { direction_sum.norm() } else { -forward_world },
@@ -856,19 +1029,19 @@ pub unsafe fn lua_jet_step(
     let anim = part_anim(part_spec, &eng.assembly.spec, &eng.state, eng.last_mach);
     let n1 = eng.state.n1;
     let n2 = eng.state.n2;
-    // The combustor uses the first animation return for its numeric shaft output.
-    let a0 = if part_spec.kind == PartKind::Combustor {
-        n2 * eng.assembly.spec.core_size.max_core_rps()
-    } else {
-        anim[0]
+    let max_core_rps = eng.assembly.spec.core_size.max_core_rps();
+    let (part_temp_c, part_aux) = match part_spec.kind {
+        PartKind::Intake => (out.temp_intake_c, out.pressure_intake_atm),
+        PartKind::Fan => (out.temp_fan_c, n1 * (max_core_rps * 0.65)),
+        PartKind::Compressor => (out.temp_comp_c, out.opr),
+        PartKind::Combustor => (out.temp_comb_c, n2 * max_core_rps),
+        PartKind::Turbine => (out.temp_turb_c, 0.0),
+        PartKind::Pto => (out.temp_turb_c, out.pto_rps),
+        PartKind::Afterburner | PartKind::NozzleVar | PartKind::NozzleTvc => (out.temp_ab_c, 0.0),
+        _ => (out.temp_comp_c.min(out.temp_turb_c), 0.0),
     };
-    let egt = eng.state.egt_c;
-    let n_nozzles = eng.assembly.nozzles.len().max(1) as f64;
-    let thrust_kn = if part_spec.kind.is_nozzle() {
-        (out.thrust_n / n_nozzles) / 1000.0
-    } else {
-        out.thrust_n / 1000.0
-    };
+    // Preserve the combustor's shaft speed in the first animation return.
+    let a0 = if part_spec.kind == PartKind::Combustor { part_aux } else { anim[0] };
     let (pto_mass, pto_rps) = if part_spec.kind == PartKind::Pto {
         (out.pto_mass, out.pto_rps)
     } else {
@@ -878,15 +1051,18 @@ pub unsafe fn lua_jet_step(
     let telem = [
         n1,
         n2,
-        egt,
+        out.temp_ab_c,
         out.opr,
-        thrust_kn,
         out.fuel_lps,
         out.airflow_kg_s,
-        out.surge_margin,
-        out.flags as f64,
+        part_temp_c,
+        part_aux,
+        if eng.state.damaged() { 1.0 } else { 0.0 },
     ];
 
+    if damage_changed {
+        rt.refresh_damage_flags();
+    }
     for (nc, qf) in force_updates {
         rt.queued_forces.insert(nc, qf);
     }
@@ -900,6 +1076,12 @@ pub unsafe fn lua_jet_step(
     for v in visual_updates {
         upsert_local_visual(v);
     }
+    for t in tunnel_updates {
+        upsert_local_tunnel(t);
+    }
+    for c in tunnel_removals {
+        remove_local_tunnel(c);
+    }
     if let Some(a) = audio_update {
         upsert_local_audio(a);
     }
@@ -909,14 +1091,14 @@ pub unsafe fn lua_jet_step(
         elec_delta,
         pto_mass,
         pto_rps,
-        out.heater_temp_c,
+        part_temp_c,
         a0,
         anim[1],
         anim[2],
     ]
 }
 
-/// Telemetry query for `aero.jet_telem()` (0 args -> 9 returns, well inside Lua's minimum stack).
+/// Engine readings, local station temperature, auxiliary sensor and damage indicator.
 pub fn lua_jet_telem(comp: usize) -> [f64; 9] {
     let rt = RUNTIME.lock().unwrap_or_else(|p| p.into_inner());
     rt.telem_cache.get(&comp).map_or([0.0; 9], |t| t.0)

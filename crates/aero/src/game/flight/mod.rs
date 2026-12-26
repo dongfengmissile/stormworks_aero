@@ -585,6 +585,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         crate::modjet::bridge::clear();
         crate::modjet::audio::reset();
         crate::modjet::draw::on_world_reset();
+        crate::modjet::particles::on_world_reset();
         crate::rotor::blur::on_world_reset();
         crate::rotor::hubdraw::on_world_reset();
     }
@@ -593,6 +594,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         audio::reset();
         crate::modjet::bridge::clear();
         crate::modjet::audio::reset();
+        crate::modjet::particles::on_world_reset();
         FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -1528,7 +1530,19 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
     if !client {
         crate::modjet::bridge::flush_remaining_forces(physics_scene, apply_force);
         crate::modjet::blast::apply_world(&live_bodies, scene, physics_scene, apply_force);
+        let explosions = crate::modjet::bridge::drain_explosions();
+        if !explosions.is_empty() {
+            type ExplosionPush = unsafe extern "system" fn(usize, *const [f64; 3], f32, f32, u32);
+            let registry = scene + OFF_SCENE_PARTICLES;
+            if let Some(rva) = stormworks_core::addrs::get().explosion_push.filter(|_| ptr_ok(registry, 0x20)) {
+                let push: ExplosionPush = std::mem::transmute(MODULE_BASE.load(Ordering::Relaxed) + rva);
+                for (pos, magnitude) in explosions {
+                    push(registry, &pos, magnitude, 0.0, 0);
+                }
+            }
+        }
     }
+    crate::modjet::particles::tick(scene);
     audio::sweep(step, &mut sounds, &repeated);
     *FLOWN.write().unwrap_or_else(|p| p.into_inner()) = flown;
     if net.len() > 4096 {

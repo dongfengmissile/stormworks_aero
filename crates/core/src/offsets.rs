@@ -9,6 +9,14 @@ pub const GAME_BUILD_LABEL: &str = "dynamic";
 pub const OFF_EDITOR_VEHICLE: usize = 0x1400;
 /// Ring buffers `{T** items; u32 mod; u32 offset; u32 count}`: element i = items[(i+offset)%mod].
 pub const OFF_VEHICLE_BODIES: usize = 0x00;
+/// Vehicle `logic_node_links` ring `{items, mod +8, offset +0xC, count +0x10}` (stride 0x30):
+/// `+0x00` i32[3] voxel_pos_0, `+0x0C` i32[3] voxel_pos_1, `+0x28` u32 type (8 = Rope).
+pub const OFF_VEHICLE_LOGIC_LINKS: usize = 0x50;
+pub const LOGIC_LINK_STRIDE: usize = 0x30;
+pub const OFF_LOGIC_LINK_POS0: usize = 0x00;
+pub const OFF_LOGIC_LINK_POS1: usize = 0x0C;
+pub const OFF_LOGIC_LINK_TYPE: usize = 0x28;
+pub const LOGIC_LINK_TYPE_ROPE: u32 = 8;
 pub const OFF_BODY_COMPONENTS: usize = 0x398;
 pub const OFF_COMP_POS: usize = 0x18; // int3 voxel position
 pub const OFF_COMP_ROT: usize = 0x30; // int[9] row-major voxel rotation
@@ -100,11 +108,17 @@ pub const OFF_RB_USER: usize = 0x1F8;
 
 /// The physics scene inside c_scene.
 pub const OFF_SCENE_PHYSICS: usize = 0x6568;
+/// Particle registry and fire manager embedded in c_scene.
+pub const OFF_SCENE_PARTICLES: usize = 0x4D80;
+/// Nonzero when the registry skips emission this tick.
+pub const OFF_PARTICLE_SKIP_GATE: usize = 0x1238;
 /// c_scene vehicle container ring: records `{u8 removed; u32 vehicle_id @+4; vehicle* @+8; u32 type @+0x10 (5 = vehicle)}`.
 pub const OFF_SCENE_VEHICLES: usize = 0x4d48;
 /// Ring of every spawned vehicle, loaded or not (host / single player).
 pub const OFF_SCENE_SPAWNED: usize = 0x30;
 pub const OFF_BODY_AIR_RECORDS: usize = 0x1198;
+/// Embedded fire octree state.
+pub const OFF_BODY_FIRE_STATE: usize = 0x11C0;
 
 /// Vanilla air-force constants inside the game settings singleton: linear/quadratic pressure drag,
 /// linear/quadratic suction drag, viscous air resistance, lift. Water uses other fields.

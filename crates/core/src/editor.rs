@@ -15,6 +15,8 @@ pub struct Snapshot {
     pub comps: Vec<Comp>,
     /// Component pointers, parallel to `comps` (keys of `marks`).
     pub ptrs: Vec<usize>,
+    /// Rope (`type == 8`) logic node links `(voxel_pos_0, voxel_pos_1)` on the workbench vehicle.
+    pub rope_links: Vec<([i32; 3], [i32; 3])>,
 }
 
 /// Latest snapshot (None until the editor has been seen with the window open).
@@ -79,6 +81,51 @@ pub unsafe fn vehicle_bodies(vehicle: usize) -> Option<Vec<usize>> {
     }
     let bodies = ring(vehicle + OFF_VEHICLE_BODIES, 4096)?;
     bodies.iter().all(|&b| ptr_ok(b, 0x408)).then_some(bodies)
+}
+
+/// Rope (`type == 8`) logic node links `(voxel_pos_0, voxel_pos_1)` stored on `vehicle`.
+pub unsafe fn vehicle_rope_links(vehicle: usize) -> Vec<([i32; 3], [i32; 3])> {
+    if !ptr_ok(vehicle, OFF_VEHICLE_LOGIC_LINKS + 0x18) {
+        return Vec::new();
+    }
+    let at = vehicle + OFF_VEHICLE_LOGIC_LINKS;
+    let items = read_usize_at(at);
+    let (modulo, offset, count) = (
+        read_u32_at(at + 8),
+        read_u32_at(at + 0xC),
+        read_u32_at(at + 0x10),
+    );
+    if count == 0 || count > modulo || modulo > (1 << 16) || !ptr_ok(items, modulo as usize * LOGIC_LINK_STRIDE) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let elem = items + ((i + offset) % modulo) as usize * LOGIC_LINK_STRIDE;
+        if read_u32_at(elem + OFF_LOGIC_LINK_TYPE) == LOGIC_LINK_TYPE_ROPE {
+            let p0 = [
+                read_u32_at(elem + OFF_LOGIC_LINK_POS0) as i32,
+                read_u32_at(elem + OFF_LOGIC_LINK_POS0 + 4) as i32,
+                read_u32_at(elem + OFF_LOGIC_LINK_POS0 + 8) as i32,
+            ];
+            let p1 = [
+                read_u32_at(elem + OFF_LOGIC_LINK_POS1) as i32,
+                read_u32_at(elem + OFF_LOGIC_LINK_POS1 + 4) as i32,
+                read_u32_at(elem + OFF_LOGIC_LINK_POS1 + 8) as i32,
+            ];
+            out.push((p0, p1));
+        }
+    }
+    out
+}
+
+/// Current workbench vehicle pointer (0 if unavailable).
+pub unsafe fn editor_vehicle() -> usize {
+    let editor = LAST_EDITOR.load(Ordering::Relaxed);
+    if !ptr_ok(editor + OFF_EDITOR_VEHICLE, 8) {
+        return 0;
+    }
+    let v = read_usize_at(editor + OFF_EDITOR_VEHICLE);
+    if ptr_ok(v, 0x408) { v } else { 0 }
 }
 
 /// Component count of a body (cheap change test).
@@ -306,6 +353,7 @@ pub unsafe fn on_tick(editor: usize) {
         }
         return;
     };
+    let rope_links = vehicle_rope_links(read_usize_at(editor + OFF_EDITOR_VEHICLE));
     // Cheap change test before touching any name: FNV over (def, pos, rot, body).
     let mut h: u64 = 0xcbf29ce484222325;
     let mut mix = |v: u64| h = (h ^ v).wrapping_mul(0x100000001b3);
@@ -322,6 +370,10 @@ pub unsafe fn on_tick(editor: usize) {
         mix(*body as u64);
     }
     mix(raw.len() as u64);
+    for (p0, p1) in &rope_links {
+        p0.iter().chain(p1.iter()).for_each(|v| mix(*v as u32 as u64));
+    }
+    mix(rope_links.len() as u64);
     // New parts (paste, undo) and marks the game moved count as changes too.
     ptrs.iter().for_each(|&p| mix(p as u64));
     mix(crate::marks::GEN.load(Ordering::Relaxed));
@@ -359,6 +411,6 @@ pub unsafe fn on_tick(editor: usize) {
             sample.join(", ")
         ));
     }
-    *LATEST.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(Snapshot { gen, comps, ptrs }));
+    *LATEST.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(Snapshot { gen, comps, ptrs, rope_links }));
 }
 

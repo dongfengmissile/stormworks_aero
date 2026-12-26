@@ -504,7 +504,7 @@ impl Overlay {
         if self.modjet_cache.as_ref().is_none_or(|c| (c.0, c.1) != key) {
             let asms = if let Some(snap) = &self.snapshot {
                 let marks = crate::marks::read(&snap.ptrs);
-                crate::modjet::graph::analyze_vehicle(&snap.comps, &marks)
+                crate::modjet::graph::analyze_vehicle_with_links(&snap.comps, &marks, &snap.rope_links)
             } else {
                 crate::modjet::graph::analyze_vehicle_des(&m.comps, &self.des)
             };

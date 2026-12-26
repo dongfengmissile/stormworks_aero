@@ -16,6 +16,10 @@ pub const MODJET_CHANNEL: i32 = 0x5357_414A;
 /// HostSync capability byte advertised by clients that support modular jet VFX/audio sync.
 pub const CAP_MODJET: u8 = b'J';
 pub const CAP_MODJET_V2: u8 = b'K';
+pub const CAP_MODJET_V3: u8 = b'L';
+
+// V3 adds four normalized particle intensities per nozzle, retaining V2 audio.
+const MAGIC_V3: [u8; 4] = [b'S', b'W', 3, b'J'];
 
 const MAGIC_V2: [u8; 4] = [b'S', b'W', 2, b'J'];
 const EXTENSION_BYTES: usize = 28;
@@ -195,29 +199,30 @@ fn read_extension(r: &mut Reader<'_>, a: &mut EngineAudioSnap, flags: u8, n1: u8
     Some(())
 }
 
-fn frame_size(n_vis: usize, n_aud: usize, v2: bool) -> usize {
-    6 + n_vis * NOZZLE_WIRE_BYTES + n_aud * ENGINE_WIRE_BYTES + if v2 { 2 + n_aud * EXTENSION_BYTES } else { 0 }
+fn frame_size(n_vis: usize, n_aud: usize, magic: [u8; 4]) -> usize {
+    let nozzle = NOZZLE_WIRE_BYTES + if magic == MAGIC_V3 { 4 } else { 0 };
+    6 + n_vis * nozzle + n_aud * ENGINE_WIRE_BYTES + if magic != MAGIC { 2 + n_aud * EXTENSION_BYTES } else { 0 }
 }
 
 /// Encode a legacy frame without changing its layout.
 pub fn encode_frame(visuals: &[NozzleVisual], audio: &[EngineAudioSnap]) -> Vec<u8> {
-    encode(visuals, audio, None)
+    encode(visuals, audio, MAGIC, 0)
 }
 
 pub fn encode_frame_v2(visuals: &[NozzleVisual], audio: &[EngineAudioSnap], sequence: u16) -> Vec<u8> {
-    encode(visuals, audio, Some(sequence))
+    encode(visuals, audio, MAGIC_V2, sequence)
 }
 
-fn encode(visuals: &[NozzleVisual], audio: &[EngineAudioSnap], sequence: Option<u16>) -> Vec<u8> {
+fn encode(visuals: &[NozzleVisual], audio: &[EngineAudioSnap], magic: [u8; 4], sequence: u16) -> Vec<u8> {
     let vis_slice = &visuals[..visuals.len().min(MAX_NET_NOZZLES)];
     let aud_slice = &audio[..audio.len().min(MAX_NET_ENGINES)];
-    let v2 = sequence.is_some();
-    let mut out = Vec::with_capacity(frame_size(vis_slice.len(), aud_slice.len(), v2));
-    out.extend_from_slice(if v2 { &MAGIC_V2 } else { &MAGIC });
+    let v2 = magic != MAGIC;
+    let mut out = Vec::with_capacity(frame_size(vis_slice.len(), aud_slice.len(), magic));
+    out.extend_from_slice(&magic);
     out.push(vis_slice.len() as u8);
     out.push(aud_slice.len() as u8);
-    if let Some(seq) = sequence {
-        put_u16(&mut out, seq);
+    if v2 {
+        put_u16(&mut out, sequence);
     }
 
     for v in vis_slice {
@@ -248,6 +253,9 @@ fn encode(visuals: &[NozzleVisual], audio: &[EngineAudioSnap], sequence: Option<
         out.push(quant_u8(v.n2, 1.5));
         let thr = (if v.thrust_n.is_finite() { v.thrust_n } else { 0.0 }).clamp(0.0, 655_350.0) * 0.1;
         put_u16(&mut out, thr.round() as u16);
+        if magic == MAGIC_V3 {
+            out.extend([v.smoke_soot, v.smoke_white, v.contrail, v.fire_intensity].map(|x| quant_u8(x, 1.0)));
+        }
     }
 
     for a in aud_slice {
@@ -300,9 +308,10 @@ pub fn decode_frame(data: &[u8]) -> Option<(Vec<NozzleVisual>, Vec<EngineAudioSn
 
 fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudioSnap>)> {
     let mut r = Reader::new(data);
-    let v2 = match r.take::<4>()? {
+    let magic = r.take::<4>()?;
+    let v2 = match magic {
         MAGIC => false,
-        MAGIC_V2 => true,
+        MAGIC_V2 | MAGIC_V3 => true,
         _ => return None,
     };
     let n_vis = r.u8()? as usize;
@@ -311,7 +320,7 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
         return None;
     }
     let sequence = if v2 { Some(r.u16()?) } else { None };
-    let expected = frame_size(n_vis, n_aud, v2);
+    let expected = frame_size(n_vis, n_aud, magic);
     if data.len() != expected {
         return None;
     }
@@ -338,10 +347,13 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
         let n1 = dequant_u8(r.u8()?, 1.5);
         let n2 = dequant_u8(r.u8()?, 1.5);
         let thrust_n = r.u16()? as f32 * 10.0;
+        let [smoke_soot, smoke_white, contrail, fire_intensity] = if magic == MAGIC_V3 {
+            r.take::<4>()?.map(|x| dequant_u8(x, 1.0))
+        } else {
+            [0.0; 4]
+        };
         visuals.push(NozzleVisual {
             comp,
-            vehicle_key: 0,
-            rb: 0,
             world_pos,
             exhaust_dir,
             radius_m,
@@ -357,7 +369,11 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
             plume_style,
             plume_scale,
             mach,
-            seen_ms: 0,
+            smoke_soot,
+            smoke_white,
+            contrail,
+            fire_intensity,
+            ..Default::default()
         });
     }
 
@@ -453,14 +469,14 @@ mod runtime {
 
     use stormworks_core::hostsync::{Role, Transport};
 
-    use super::{decode, encode_frame, encode_frame_v2, Sequence, MODJET_CHANNEL};
+    use super::{decode, encode, Sequence, MAGIC, MAGIC_V2, MAGIC_V3, MODJET_CHANNEL};
     use crate::modjet::snap;
 
     /// Host broadcast cadence (~20 Hz).
     const BROADCAST_MS: u64 = 50;
 
-    /// Disjoint legacy and v2 recipient groups, updated atomically by the host link.
-    pub(crate) static SEND_TO: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
+    /// Disjoint recipient groups in wire version order, updated atomically by the host link.
+    pub(crate) static SEND_TO: Mutex<[Vec<u64>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
     static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     static RECEIVED: Mutex<Sequence> = Mutex::new(Sequence { last: None });
 
@@ -486,8 +502,8 @@ mod runtime {
                 if now.saturating_sub(last) < BROADCAST_MS {
                     return;
                 }
-                let (legacy, v2) = SEND_TO.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                if legacy.is_empty() && v2.is_empty() {
+                let recipients = SEND_TO.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                if recipients.iter().all(Vec::is_empty) {
                     return;
                 }
                 let visuals = snap::snapshot_local_visuals();
@@ -499,15 +515,12 @@ mod runtime {
                 }
                 LAST_SEND_MS.store(now, Ordering::Relaxed);
                 let ch = stormworks_core::steamnet::Channel(MODJET_CHANNEL);
-                for (clients, extended) in [(legacy, false), (v2, true)] {
+                let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                for (clients, magic) in recipients.into_iter().zip([MAGIC, MAGIC_V2, MAGIC_V3]) {
                     if clients.is_empty() {
                         continue;
                     }
-                    let pkt = if extended {
-                        encode_frame_v2(&visuals, &audio, NEXT.fetch_add(1, Ordering::Relaxed))
-                    } else {
-                        encode_frame(&visuals, &audio)
-                    };
+                    let pkt = encode(&visuals, &audio, magic, sequence);
                     for c in clients {
                         if stormworks_core::steamnet::connected(c) {
                             let _ = ch.send_unreliable(c, &pkt);
@@ -560,6 +573,26 @@ mod tests {
     }
 
     #[test]
+    fn v3_particles_are_negotiated_per_nozzle() {
+        let v = NozzleVisual {
+            smoke_soot: 0.6, smoke_white: 0.2, contrail: 0.8, fire_intensity: 1.0,
+            ..Default::default()
+        };
+        let audio = [EngineAudioSnap { engine_key: 12, ..Default::default() }];
+        let bytes = encode(&[v, NozzleVisual::default()], &audio, MAGIC_V3, 5);
+        let (seq, vis, decoded) = decode(&bytes).unwrap();
+        assert_eq!(seq, Some(5));
+        assert_eq!(decoded[0].engine_key, 12);
+        assert_eq!([vis[0].smoke_soot, vis[0].smoke_white, vis[0].contrail, vis[0].fire_intensity], [0.6, 0.2, 0.8, 1.0]);
+        assert_eq!(vis[1].fire_intensity, 0.0);
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none());
+        for magic in [MAGIC, MAGIC_V2] {
+            let (_, vis, _) = decode(&encode(&[v], &audio, magic, 5)).unwrap();
+            assert_eq!(vis[0].smoke_soot, 0.0);
+        }
+    }
+
+    #[test]
     fn packet_round_trips_visuals_and_audio_accurately() {
         let vis = vec![NozzleVisual {
             comp: 0x1234,
@@ -581,6 +614,7 @@ mod tests {
             plume_scale: 1.25,
             mach: 1.62,
             seen_ms: 42,
+            ..Default::default()
         }];
         let aud = vec![EngineAudioSnap {
             engine_key: 0xDEAD_BEEF_CAFE_0001,

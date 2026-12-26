@@ -197,8 +197,18 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
             track.push(d.body);
         }
     }
+    crate::modjet::draw::on_render_frame();
+    let mut plumes_snap = crate::modjet::snap::snapshot_visuals();
+    let plume_anchors: Vec<Option<crate::modjet::draw::DrawnNozzleAnchor>> = plumes_snap
+        .iter()
+        .map(|v| crate::modjet::draw::drawn_nozzle_anchor(v.comp))
+        .collect();
+    for a in plume_anchors.iter().flatten() {
+        if a.body != 0 && !track.contains(&a.body) {
+            track.push(a.body);
+        }
+    }
     *crate::game::drawcap::TRACK_FX.lock().unwrap_or_else(|p| p.into_inner()) = track;
-    let plumes_snap = crate::modjet::snap::snapshot_visuals();
     if snaps.is_empty() && discs.is_empty() && plumes_snap.is_empty() {
         return;
     }
@@ -266,6 +276,28 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
         .or_else(|| snaps.iter().filter_map(|s| s.pace.map(|p| (p.2 - eye).dot(p.2 - eye))).min_by(f64::total_cmp));
     let (dust_far, dust_near) = if crate::fx::DUST.load(Ordering::Relaxed) { crate::fx::dust::dust_mesh_split(&snaps, eye, alpha as f64, split_dist_sq) } else { (Vec::new(), Vec::new()) };
     let time = crate::modjet::snap::now_ms() as f64 * 0.001;
+    let a_f64 = (alpha as f64).clamp(0.0, 1.0);
+    for (v, opt_a) in plumes_snap.iter_mut().zip(&plume_anchors) {
+        let Some(a) = opt_a else { continue };
+        if a.body != 0 {
+            if let Some(centre) = anchor(a.body, a.local_pos) {
+                v.world_pos = centre;
+                if let Some(tip) = anchor(a.body, a.local_pos + a.local_dir) {
+                    let d = tip - centre;
+                    if d.len() > 1e-4 && d.len().is_finite() {
+                        v.exhaust_dir = d.norm();
+                    }
+                }
+                continue;
+            }
+        }
+        let pos = a.world_prev + (a.world_cur - a.world_prev) * a_f64;
+        let dir = a.dir_prev + (a.dir_cur - a.dir_prev) * a_f64;
+        if pos.len().is_finite() && dir.len().is_finite() && dir.len() > 1e-4 {
+            v.world_pos = pos;
+            v.exhaust_dir = dir.norm();
+        }
+    }
     let plumes = crate::fx::jet_plume::plume_mesh(&plumes_snap, eye, time);
     let haze = if enabled && crate::fx::HEAT_HAZE.load(Ordering::Relaxed) {
         crate::fx::jet_plume::haze_mesh(&plumes_snap, eye, time)

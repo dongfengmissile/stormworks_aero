@@ -28,6 +28,33 @@ impl SizeClass {
         }
     }
 
+    /// Maximum upward block-width steps supported by nozzle size scaling (`1->2`, `3->4`, `5->6/7`).
+    pub const fn max_nozzle_extra(self) -> u8 {
+        match self {
+            SizeClass::Small => 1,
+            SizeClass::Medium => 1,
+            SizeClass::Large => 2,
+        }
+    }
+
+    /// Effective nozzle width in voxels after applying optional upward scaling.
+    pub const fn nozzle_width_voxels(self, extra: u8) -> u8 {
+        let max = self.max_nozzle_extra();
+        let e = if extra > max { max } else { extra };
+        self.width_voxels() as u8 + e
+    }
+
+    /// Inner bore radius for exhaust plume visuals at an effective nozzle width in voxels.
+    pub fn nozzle_radius_for_width(self, width_voxels: u8) -> f32 {
+        self.nozzle_radius_m() * (width_voxels as f32 / self.width_voxels() as f32)
+    }
+
+    /// Exhaust exit plane local `+Y` offset (metres) for an effective nozzle width in voxels.
+    pub fn nozzle_exit_y_for_width(width_voxels: u8) -> f64 {
+        let sy = (1.0 + width_voxels as f64 / 3.0) * 0.5;
+        -0.125 + 0.75 * sy
+    }
+
     /// Core shaft speed at rated N2, in revolutions per second.
     pub const fn max_core_rps(self) -> f64 {
         match self {
@@ -40,9 +67,9 @@ impl SizeClass {
     /// Thrust and airflow scale relative to the reference 3x3 class.
     pub const fn thrust_scale(self) -> f64 {
         match self {
-            SizeClass::Small => 0.155,
+            SizeClass::Small => 0.135,
             SizeClass::Medium => 1.00,
-            SizeClass::Large => 2.50,
+            SizeClass::Large => 2.25,
         }
     }
 
@@ -80,6 +107,7 @@ pub enum PartKind {
     Bend,
     Splitter,
     Adapter,
+    FlexDuct,
 }
 
 impl PartKind {
@@ -98,6 +126,7 @@ impl PartKind {
             PartKind::Bend => "90-Deg Duct Bend",
             PartKind::Splitter => "Duct Splitter",
             PartKind::Adapter => "Size Adapter",
+            PartKind::FlexDuct => "Flex Duct",
         }
     }
 
@@ -106,7 +135,10 @@ impl PartKind {
     }
 
     pub const fn is_ducting(self) -> bool {
-        matches!(self, PartKind::Duct | PartKind::Bend | PartKind::Splitter | PartKind::Adapter)
+        matches!(
+            self,
+            PartKind::Duct | PartKind::Bend | PartKind::Splitter | PartKind::Adapter | PartKind::FlexDuct
+        )
     }
 }
 
@@ -261,7 +293,22 @@ const PORTS_ADAPTER_5TO3: &[PortDesc] = &[
     p([0, 1, 0], [0, 1, 0], SizeClass::Medium, PortRole::BiDir),
 ];
 
-/// Complete catalog of all 38 modular jet part definitions (`12` per size + `2` adapters).
+// Flexible duct collars: 1 voxel thick (y=0), bidirectional on both -Y and +Y so either face can
+// bolt to an engine part while the open face bridges to another Flex Duct via a Rope wire.
+const PORTS_FLEX_S: &[PortDesc] = &[
+    p([0, 0, 0], [0, -1, 0], SizeClass::Small, PortRole::BiDir),
+    p([0, 0, 0], [0, 1, 0], SizeClass::Small, PortRole::BiDir),
+];
+const PORTS_FLEX_M: &[PortDesc] = &[
+    p([0, 0, 0], [0, -1, 0], SizeClass::Medium, PortRole::BiDir),
+    p([0, 0, 0], [0, 1, 0], SizeClass::Medium, PortRole::BiDir),
+];
+const PORTS_FLEX_L: &[PortDesc] = &[
+    p([0, 0, 0], [0, -1, 0], SizeClass::Large, PortRole::BiDir),
+    p([0, 0, 0], [0, 1, 0], SizeClass::Large, PortRole::BiDir),
+];
+
+/// Complete catalog of all 41 modular jet part definitions (`13` per size + `2` adapters).
 pub const PARTS: &[PartSpec] = &[
     // Intakes (style selectable via Select menu: Pitot, Shock Cone, Variable Ramp, DSI)
     part("aj_intake_1x1", PartKind::Intake, SizeClass::Small, PORTS_INTAKE_S, [0.0, 0.0, 0.0]),
@@ -314,6 +361,10 @@ pub const PARTS: &[PartSpec] = &[
     // Size adapters
     part("aj_adapter_3to1", PartKind::Adapter, SizeClass::Medium, PORTS_ADAPTER_3TO1, [0.0, 0.0, 0.0]),
     part("aj_adapter_5to3", PartKind::Adapter, SizeClass::Large, PORTS_ADAPTER_5TO3, [0.0, 0.0, 0.0]),
+    // Flexible duct couplings (cross-subgrid Rope links)
+    part("aj_flex_duct_1x1", PartKind::FlexDuct, SizeClass::Small, PORTS_FLEX_S, [0.0, 0.0, 0.0]),
+    part("aj_flex_duct_3x3", PartKind::FlexDuct, SizeClass::Medium, PORTS_FLEX_M, [0.0, 0.0, 0.0]),
+    part("aj_flex_duct_5x5", PartKind::FlexDuct, SizeClass::Large, PORTS_FLEX_L, [0.0, 0.0, 0.0]),
 ];
 
 /// Look up a modular jet part by component definition name.
@@ -344,7 +395,8 @@ mod tests {
 
     #[test]
     fn lookup_exact_and_prefixed() {
-        assert_eq!(PARTS.len(), 38);
+        assert_eq!(PARTS.len(), 41);
+        assert_eq!(lookup("aj_flex_duct_3x3").unwrap().kind, PartKind::FlexDuct);
         assert_eq!(lookup("aj_intake_3x3").unwrap().kind, PartKind::Intake);
         assert_eq!(lookup("aj_intake_3x3").unwrap().ports[0].offset, [0, 1, 0]);
         assert_eq!(lookup("aj_intake_5x5").unwrap().ports[0].offset, [0, 2, 0]);

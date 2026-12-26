@@ -51,9 +51,15 @@ pub struct Resolved {
     pub dither_draw: Option<usize>,
     pub render_scene: Option<usize>,
     pub push_dither: Option<usize>,
+    pub particle_emitter_create: Option<usize>,
+    pub particle_emitter_update: Option<usize>,
+    pub particle_emitter_handle_release: Option<usize>,
+    pub explosion_push: Option<usize>,
     pub post_step_sync: Option<usize>,
     pub set_damping: Option<usize>,
     pub air_node_forces: Option<usize>,
+    pub vehicle_repair_event: Option<usize>,
+    pub body_fire_extinguish: Option<usize>,
     pub apply_force: Option<usize>,
     pub matrix_interp: Option<usize>,
     pub apply_force_threshold: Option<usize>,
@@ -69,6 +75,7 @@ pub struct Resolved {
     pub body_draw_dynamic: Option<usize>,
     pub body_draw_pipes: Option<usize>,
     pub lua_world_draw: Option<usize>,
+    pub editor_rope_compat: Option<usize>,
     pub depth_chunk_draw_item: Option<usize>,
     pub net_client_connect: Option<usize>,
     pub queue_activate: Option<usize>,
@@ -213,6 +220,10 @@ pub struct Resolved {
 
 /// Ordered masked AOB table scanned in a single pass over `.text`.
 const AOB_SPECS: &[(&str, &str)] = &[
+    ("particle_emitter_create", "48 89 5C 24 18 48 89 6C 24 20 48 89 54 24 10 56 57 41 56 48 83 EC 30 49 63 F0 4C 8B F2 48 8B F9"),
+    ("particle_emitter_update", "48 8B C4 48 89 58 18 4C 89 48 20 55 56 57 41 54 41 55 41 56 41 57 48 81 EC E0 00 00 00 0F 29 70"),
+    ("particle_release_call", "48 8D 8F 70 04 00 00 E8 ?? ?? ?? ?? 48 8B 87 70 04 00 00 48 85 C0 74 0E 48 8B 00 48 85 C0 74 06 83 78 48 00 75 29"),
+    ("explosion_push", "40 57 48 83 EC 40 80 3D ?? ?? ?? ?? 00 48 8B FA 0F 29 74 24 30 0F 28 F3 0F 29 7C 24 20 0F 28 FA"),
     ("add_checkbox_row", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 49 8B F1 49 8B D8 48 8B EA 4C 8B F1 B9 90 00 00 00 E8 ?? ?? ?? ?? 48 8B F8 48 89 44 24 60 48 8D 44 24 28 48 89 44 24 20"),
     ("add_child", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B F1 49 8B F8 8B 49 40 48 8B EA 44 8B 4E 38 41 3B C9 75 ?? 43 8D 14 09 B8 20 00 00 00 3B D0 48 8D 4E 30 0F 42 D0 E8 ?? ?? ?? ?? 8B 4E 40 44 8B 4E 38 8B 46 3C FF C1 FF C8 89 4E 40 03 C1 33 D2 41 F7 F1 48 8B 46 30 48 8B CF 48 89 3C D0 48 8B D5 48 8B 07 FF 50 08 48 8B 07"),
     ("add_dropdown_row", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 56 48 83 EC 40 49 8B F1 49 8B D8 48 8B EA 4C 8B F1 B9 A0 00 00 00 E8 ?? ?? ?? ?? 48 8B F8 48 89 44 24 60 48 8D 44 24 28 48 89 44 24 20 33 C0 48 89 44 24 28 89 44 24 34 8B 53 08 89 54 24 30 FF C2 48 8D 4C 24 28 E8 ?? ?? ?? ?? 44 8B 44 24 30 49 FF C0 48 8B 13 48 8B 4C 24 28 E8 ?? ?? ?? ?? 90 4C 8B C6 48 8D 54 24 28 48 8B CF E8 ?? ?? ?? ?? 48 8B D8 49 8B 4E 28 4C 8B 09 4C 8B C0 48 8B D5 41 FF 11 41 8B 4E 18 45 8B 46 10 41 3B C8 75 ?? 43 8D 14 00 B8 20 00 00 00 3B D0 0F 42 D0 49 8D 4E 08 E8 ?? ?? ?? ?? 41 8B 4E 18 45 8B 46 10 FF C1 41 89 4E 18 41 8B 46 14 FF C8 03 C1 33 D2 41 F7 F0 49 8B 46 08 48 89 1C D0"),
@@ -225,6 +236,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("attr_find", "48 83 EC 08 4C 8B DA 48 85 D2 0F 84 ?? ?? ?? ?? 80 3A 00 4C 8B D2 74 ?? 0F 1F 84 00 00 00 00 00 49 FF C2 41 80 3A 00 75 ?? 48 8B 51 40"),
     ("basic_tooltip", "4C 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 53 55 56 57 41 56 48 83 EC 30 49 8B F0 4C 8B F2 48 8B F9 C7 44 24 78 00 00 00 00 48 8D 05 ?? ?? ?? ?? 48 89 01 33 ED 48 89 69 08 F3 0F 11 59 10"),
     ("body_draw_dynamic", "48 8B C4 55 53 56 41 54 41 55 41 56 41 57 48 8D A8 48 FE FF FF 48 81 EC 80 02 00 00"),
+    ("body_fire_extinguish", "44 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41"),
     ("body_ser_bin", "4C 89 4C 24 20 48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57 48 8B EC"),
     ("body_ser_xml", "48 89 5C 24 20 4C 89 44 24 18 48 89 54 24 10 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8B EC 48 81 EC 80 00 00 00"),
     ("build_frame", "48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 18 FB FF FF 48 81 EC B0 05 00 00 0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98 44 0F 29 48 88 44 0F 29 90 78 FF FF FF 44 0F 29 98 68 FF FF FF 44 0F 29 A0 58 FF FF FF 44 0F 29 A8 48 FF FF FF 44 0F 29 B0 38 FF FF FF 44 0F 29 B8 28 FF FF FF 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 00 04 00 00 4C 89 4D A8"),
@@ -269,6 +281,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("key_event", "48 8B C4 4C 89 48 20 4C 89 40 18 48 89 50 10 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 98"),
     ("lua_arg_slot", "4C 8B 49 20 4C 8B C1 85 D2 7E 18 48 63 C2 48 C1 E0 04 49 03 01 48 3B 41 10 72 07 48 8D 05 ?? ?? ?? ?? C3 B9 D8 B9 F0 FF"),
     ("lua_world_draw", "48 89 5C 24 10 48 89 7C 24 18 55 41 56 41 57 48 8B EC 48 83 EC 50 48 8B D9 48 89 91 40 03 00 00"),
+    ("editor_rope_compat", "48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B F2 4C 8B F9 48 85 C9"),
     ("make_action", "48 89 5C 24 08 48 89 74 24 10 57 48 81 EC 80 00 00 00 0F 29 74 24 70 0F 29 7C 24 60"),
     ("make_toggle", "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 57 48 81 EC 90 00 00 00 0F 29 70 E8 0F 29 78 D8"),
     ("matrix_interp", "4C 8B DC 53 56 57 48 81 EC F0 00 00 00 41 0F 29 73 D8"),
@@ -323,6 +336,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("undo_apply", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D 6C 24 F0"),
     ("undo_copy", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B FA"),
     ("undo_from_comp", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 49 8B E8"),
+    ("vehicle_repair_event", "4C 89 44 24 18 48 89 4C 24 08 53 41 54 48 81 EC 98 00 00 00 48 8B 19 45"),
     ("vehicle_ser", "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 57 41 54 41 55 41 56 41 57 48 83 EC 40 4D 8B E9"),
     ("view_publish", "40 53 55 56 57 41 56 48 83 EC 20 48 8B EA 48 8B F1 48 8B 19"),
     ("voxels", "48 8B C4 48 89 58 10 55 56 57 41 54 41 55 41 56 41 57 48 8D A8 98 FD FF FF 48 81 EC 30 03 00 00 0F 29 70 B8 0F 29 78 A8 44 0F 29 40 98 44 0F 29 48 88 44 0F 29 90 78 FF FF FF 44 0F 29 98 68 FF FF FF 44 0F 29 A0 58 FF FF FF 44 0F 29 A8 48 FF FF FF 44 0F 29 B0 38 FF FF FF 44 0F 29 B8 28 FF FF FF 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 80 01 00 00 49 8B F0"),
@@ -429,6 +443,7 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.body_draw_dynamic = uniq("body_draw_dynamic", &mut record);
     // The ropes/pipes/decals helper is the first call `body_draw_dynamic` makes.
     r.body_draw_pipes = record("body_draw_pipes", r.body_draw_dynamic.and_then(|f| pe.find_calls(f, 0x80).into_iter().next().map(|(_, target)| target)));
+    r.body_fire_extinguish = uniq("body_fire_extinguish", &mut record);
     r.body_ser_bin = uniq("body_ser_bin", &mut record);
     r.body_ser_xml = uniq("body_ser_xml", &mut record);
     r.build_frame = uniq("build_frame", &mut record);
@@ -490,6 +505,7 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.key_event = uniq("key_event", &mut record);
     r.lua_arg_slot = uniq("lua_arg_slot", &mut record);
     r.lua_world_draw = uniq("lua_world_draw", &mut record);
+    r.editor_rope_compat = uniq("editor_rope_compat", &mut record);
     r.make_action = uniq("make_action", &mut record);
     r.make_toggle = uniq("make_toggle", &mut record);
     r.matrix_interp = uniq("matrix_interp", &mut record);
@@ -508,6 +524,15 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.place = uniq("place", &mut record);
     r.player_health = uniq("player_health", &mut record);
     r.player_spawn = uniq("player_spawn", &mut record);
+    r.particle_emitter_create = uniq("particle_emitter_create", &mut record);
+    r.particle_emitter_update = uniq("particle_emitter_update", &mut record);
+    let call_target = |site: usize| pe.rip_target(site + 1).filter(|&target| pe.in_section(b".text", target));
+    let release = match hits[idx_of("particle_release_call")].as_slice() {
+        &[site] => call_target(site + 7),
+        _ => None,
+    };
+    r.particle_emitter_handle_release = record("particle_emitter_handle_release", release);
+    r.explosion_push = uniq("explosion_push", &mut record);
     r.post_step_sync = uniq("post_step_sync", &mut record);
     r.push_232 = uniq("push_232", &mut record);
     r.push_dither = uniq("push_dither", &mut record);
@@ -554,6 +579,7 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.undo_apply = uniq("undo_apply", &mut record);
     r.undo_copy = uniq("undo_copy", &mut record);
     r.undo_from_comp = uniq("undo_from_comp", &mut record);
+    r.vehicle_repair_event = uniq("vehicle_repair_event", &mut record);
     r.vehicle_ser = uniq("vehicle_ser", &mut record);
     r.view_publish = uniq("view_publish", &mut record);
     r.voxels = uniq("voxels", &mut record);
@@ -817,6 +843,12 @@ mod tests {
         eprintln!("resolved {}/{} in {} ms, missing: {:?}", r.found, r.total, r.resolve_ms, r.missing);
         assert!(r.missing.is_empty(), "missing symbols: {:?}", r.missing);
         if r.prop_tick == Some(0x3a5300) {
+            assert_eq!(r.vehicle_repair_event, Some(0x7dde70));
+            assert_eq!(r.body_fire_extinguish, Some(0x4f8280));
+            assert_eq!(r.particle_emitter_create, Some(0x36bc40));
+            assert_eq!(r.particle_emitter_update, Some(0x368110));
+            assert_eq!(r.particle_emitter_handle_release, Some(0x369c40));
+            assert_eq!(r.explosion_push, Some(0x36b770));
             assert_eq!(r.sound_handle_release, Some(0x2ee400));
             assert_eq!(r.mm_audio_add_descriptor_b, Some(0x209b70));
             assert_eq!(r.mm_audio_buffer_resize, Some(0x1835d0));
@@ -831,6 +863,7 @@ mod tests {
             assert_eq!(r.chooser_cat_layout, Some(0x6718f0));
             assert_eq!(r.chooser_sort_layout, Some(0x671370));
             assert_eq!(r.lua_world_draw, Some(0x39e1e0));
+            assert!(r.editor_rope_compat.is_some());
             return;
         }
         assert_eq!(r.sim_state_vtable, Some(0xbcb868));
@@ -888,5 +921,6 @@ mod tests {
         assert_eq!(r.lua_string_fill, Some(0xa50460));
         assert_eq!(r.lua_register_table, Some(0x244f80));
         assert_eq!(r.lua_world_draw, Some(0x33a300));
+        assert_eq!(r.editor_rope_compat, Some(0x51f630));
     }
 }

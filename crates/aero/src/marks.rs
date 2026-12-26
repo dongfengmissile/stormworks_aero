@@ -290,6 +290,9 @@ pub const JET_GEAR_RANGE: (f32, f32) = (0.25, 4.0);
 pub const JET_GOV_RPS_RANGE: (f32, f32) = (5.0, 60.0);
 pub const JET_REHEAT_RANGE: (f32, f32) = (1.3, 2.0);
 pub const JET_MAX_ANGLE_RANGE: (f32, f32) = (10.0, 25.0);
+pub const JET_NOZZLE_OFFSET_RANGE: (f32, f32) = (-0.5, 0.5);
+pub const JET_NOZZLE_OFFSET_STEP: f32 = 0.125;
+pub const JET_NOZZLE_CANT_RANGE: (f32, f32) = (-15.0, 15.0);
 
 /// Per-component Select-menu settings for modular jet parts (`aj_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -321,6 +324,19 @@ pub struct JetMark {
     pub vec_mode: Option<JetVectorMode>,
     /// Max thrust-vectoring deflection angle in degrees (`10..=25`).
     pub max_angle: u16,
+    /// Upward nozzle width scale steps (`0` = base, `1` = +1 block, `2` = +2 blocks on 5x5).
+    pub nozzle_size_extra: u8,
+    /// Nozzle fine offset in 0.125 m (half-block) steps (`-4..=4` -> `-0.500..=0.500 m`).
+    pub nozzle_off_x: i8,
+    pub nozzle_off_y: i8,
+    pub nozzle_off_z: i8,
+    /// Nozzle cant angles in 0.5 deg steps (`-30..=30` -> `-15.0..=15.0 deg`).
+    pub nozzle_cant_p: i8,
+    pub nozzle_cant_y: i8,
+    /// Flex Duct option to hide the rendered bellows tunnel (`false` = show tunnel).
+    pub hide_tunnel: bool,
+    /// Nozzle interior bulkhead override (`None` = auto when offset/canted/scaled).
+    pub nozzle_cap: Option<bool>,
 }
 
 impl Default for JetMark {
@@ -342,6 +358,14 @@ impl Default for JetMark {
             nozzle_mode: None,
             vec_mode: None,
             max_angle: 20,
+            nozzle_size_extra: 0,
+            nozzle_off_x: 0,
+            nozzle_off_y: 0,
+            nozzle_off_z: 0,
+            nozzle_cant_p: 0,
+            nozzle_cant_y: 0,
+            hide_tunnel: false,
+            nozzle_cap: None,
         }
     }
 }
@@ -401,6 +425,56 @@ impl JetMark {
     pub fn set_max_angle(&mut self, v: f32) {
         self.max_angle = v.clamp(JET_MAX_ANGLE_RANGE.0, JET_MAX_ANGLE_RANGE.1).round() as u16;
     }
+    pub fn set_nozzle_size_extra(&mut self, v: u8) {
+        self.nozzle_size_extra = v.min(2);
+    }
+    /// True when the nozzle is offset, canted, or scaled away from its upstream mount face.
+    pub fn nozzle_is_displaced(self) -> bool {
+        self.nozzle_size_extra != 0
+            || self.nozzle_off_x != 0
+            || self.nozzle_off_y != 0
+            || self.nozzle_off_z != 0
+            || self.nozzle_cant_p != 0
+            || self.nozzle_cant_y != 0
+    }
+    /// Whether the nozzle interior bulkhead should be rendered (`None` defaults to displaced).
+    pub fn nozzle_cap_enabled(self) -> bool {
+        self.nozzle_cap.unwrap_or_else(|| self.nozzle_is_displaced())
+    }
+    pub fn nozzle_offset_m(self) -> [f32; 3] {
+        [
+            self.nozzle_off_x as f32 * JET_NOZZLE_OFFSET_STEP,
+            self.nozzle_off_y as f32 * JET_NOZZLE_OFFSET_STEP,
+            self.nozzle_off_z as f32 * JET_NOZZLE_OFFSET_STEP,
+        ]
+    }
+    fn quant_offset(v: f32) -> i8 {
+        (v.clamp(JET_NOZZLE_OFFSET_RANGE.0, JET_NOZZLE_OFFSET_RANGE.1) / JET_NOZZLE_OFFSET_STEP).round() as i8
+    }
+    pub fn set_nozzle_off_x(&mut self, v: f32) {
+        self.nozzle_off_x = Self::quant_offset(v);
+    }
+    pub fn set_nozzle_off_y(&mut self, v: f32) {
+        self.nozzle_off_y = Self::quant_offset(v);
+    }
+    pub fn set_nozzle_off_z(&mut self, v: f32) {
+        self.nozzle_off_z = Self::quant_offset(v);
+    }
+    pub fn nozzle_cant_pitch_deg(self) -> f32 {
+        self.nozzle_cant_p as f32 * 0.5
+    }
+    pub fn nozzle_cant_yaw_deg(self) -> f32 {
+        self.nozzle_cant_y as f32 * 0.5
+    }
+    fn quant_cant(v: f32) -> i8 {
+        (v.clamp(JET_NOZZLE_CANT_RANGE.0, JET_NOZZLE_CANT_RANGE.1) * 2.0).round() as i8
+    }
+    pub fn set_nozzle_cant_pitch(&mut self, v: f32) {
+        self.nozzle_cant_p = Self::quant_cant(v);
+    }
+    pub fn set_nozzle_cant_yaw(&mut self, v: f32) {
+        self.nozzle_cant_y = Self::quant_cant(v);
+    }
 
     fn tokens(&self, t: &mut Vec<String>) {
         let d = JetMark::default();
@@ -452,6 +526,30 @@ impl JetMark {
         if self.max_angle != d.max_angle {
             t.push(format!("jma:{}", self.max_angle));
         }
+        if self.nozzle_size_extra != 0 {
+            t.push(format!("jnx:{}", self.nozzle_size_extra));
+        }
+        if self.nozzle_off_x != 0 {
+            t.push(format!("jox:{:.3}", self.nozzle_offset_m()[0]));
+        }
+        if self.nozzle_off_y != 0 {
+            t.push(format!("joy:{:.3}", self.nozzle_offset_m()[1]));
+        }
+        if self.nozzle_off_z != 0 {
+            t.push(format!("joz:{:.3}", self.nozzle_offset_m()[2]));
+        }
+        if self.nozzle_cant_p != 0 {
+            t.push(format!("jcp:{:.1}", self.nozzle_cant_pitch_deg()));
+        }
+        if self.nozzle_cant_y != 0 {
+            t.push(format!("jcy:{:.1}", self.nozzle_cant_yaw_deg()));
+        }
+        if self.hide_tunnel {
+            t.push("jht:1".into());
+        }
+        if let Some(cap) = self.nozzle_cap {
+            t.push(if cap { "jnc:1".into() } else { "jnc:0".into() });
+        }
     }
 
     fn parse_token(&mut self, k: &str, v: Option<&str>) -> bool {
@@ -477,6 +575,16 @@ impl JetMark {
             ("jnm", Some(v)) if JetNozzleMode::parse(v).is_some() => self.nozzle_mode = JetNozzleMode::parse(v),
             ("jvm", Some(v)) if JetVectorMode::parse(v).is_some() => self.vec_mode = JetVectorMode::parse(v),
             ("jma", Some(v)) if f(v).is_some() => self.set_max_angle(f(v).unwrap()),
+            ("jnx", Some(v)) if v.parse::<u8>().is_ok() => self.set_nozzle_size_extra(v.parse().unwrap()),
+            ("jox", Some(v)) if f(v).is_some() => self.set_nozzle_off_x(f(v).unwrap()),
+            ("joy", Some(v)) if f(v).is_some() => self.set_nozzle_off_y(f(v).unwrap()),
+            ("joz", Some(v)) if f(v).is_some() => self.set_nozzle_off_z(f(v).unwrap()),
+            ("jcp", Some(v)) if f(v).is_some() => self.set_nozzle_cant_pitch(f(v).unwrap()),
+            ("jcy", Some(v)) if f(v).is_some() => self.set_nozzle_cant_yaw(f(v).unwrap()),
+            ("jht", Some("1" | "true")) => self.hide_tunnel = true,
+            ("jht", Some("0" | "false")) => self.hide_tunnel = false,
+            ("jnc", Some("1" | "true")) => self.nozzle_cap = Some(true),
+            ("jnc", Some("0" | "false")) => self.nozzle_cap = Some(false),
             _ => return false,
         }
         true

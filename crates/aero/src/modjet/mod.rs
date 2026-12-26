@@ -11,5 +11,9 @@ pub mod draw;
 pub mod graph;
 pub mod inventory;
 pub mod net;
+#[cfg(any(windows, test))]
+pub(crate) mod particles;
+#[cfg(any(windows, test))]
+mod runtime_cache;
 pub mod sim;
 pub mod snap;

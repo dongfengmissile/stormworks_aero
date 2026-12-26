@@ -116,9 +116,14 @@ fn transform_pt(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
     std::array::from_fn(|i| p[0] * m[i] + p[1] * m[4 + i] + p[2] * m[8 + i] + m[12 + i])
 }
 
-fn nozzle_scales(size: SizeClass) -> (f64, f64) {
-    let sx = size.width_voxels() as f64 / 3.0;
+fn nozzle_scales_w(width_voxels: u8) -> (f64, f64) {
+    let sx = width_voxels as f64 / 3.0;
     (sx, (1.0 + sx) * 0.5)
+}
+
+#[cfg(test)]
+fn nozzle_scales(size: SizeClass) -> (f64, f64) {
+    nozzle_scales_w(size.width_voxels() as u8)
 }
 
 const Y_B1: f64 = 0.065;
@@ -133,8 +138,11 @@ struct Swivel {
 
 impl Swivel {
     fn new(sx: f64, sy: f64) -> Self {
-        let exit = ANCHOR_Y as f64 + (Y_EXIT - ANCHOR_Y as f64) * sy;
-        Self { sx, b1: exit - (Y_EXIT - Y_B1) * sx, exit }
+        let min_b1 = ANCHOR_Y as f64 + 0.06;
+        let raw_exit = ANCHOR_Y as f64 + (Y_EXIT - ANCHOR_Y as f64) * sy;
+        let b1 = (raw_exit - (Y_EXIT - Y_B1) * sx).max(min_b1);
+        let exit = b1 + (Y_EXIT - Y_B1) * sx;
+        Self { sx, b1, exit }
     }
 
     #[cfg(any(windows, test))]
@@ -199,10 +207,193 @@ impl Swivel {
 }
 
 /// Local center of the swiveled exit plane, shared by thrust and exhaust effects.
-pub fn f135_exit(size: SizeClass, pitch: f64, yaw: f64) -> [f64; 3] {
-    let (sx, sy) = nozzle_scales(size);
+pub fn f135_exit(width_voxels: u8, pitch: f64, yaw: f64) -> [f64; 3] {
+    let (sx, sy) = nozzle_scales_w(width_voxels);
     let duct = Swivel::new(sx, sy);
     transform_pt([0.0, duct.exit, 0.0], &duct.rings(pitch, yaw)[2])
+}
+
+/// Transform a local point by row-vector 4x4 matrix `m`.
+pub fn transform_point(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
+    transform_pt(p, m)
+}
+
+/// Transform a local direction vector by the upper 3x3 of row-vector 4x4 matrix `m`.
+pub fn transform_dir(d: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
+    std::array::from_fn(|i| d[0] * m[i] + d[1] * m[4 + i] + d[2] * m[8 + i])
+}
+
+/// Mirror sign vector `[±1.0; 3]` for definition mirror bitmask `mirror & 7`.
+pub fn mirror_signs_from_bits(mirror: i32) -> [f64; 3] {
+    [1, 2, 4].map(|b| if mirror & b != 0 { -1.0 } else { 1.0 })
+}
+
+/// Transform a nozzle exit point and exhaust direction through `mount` and Stormworks'
+/// component mirror conjugation (`diag(s) * mount * diag(s)`), matching the drawn mesh.
+pub fn nozzle_local_exit_and_dir(
+    exit_raw: [f64; 3],
+    raw_dir: [f64; 3],
+    mount: &[f64; 16],
+    mirror: i32,
+) -> ([f64; 3], [f64; 3]) {
+    let s = mirror_signs_from_bits(mirror);
+    let p0 = [s[0] * exit_raw[0], s[1] * exit_raw[1], s[2] * exit_raw[2]];
+    let p1 = transform_point(p0, mount);
+    let p2 = [s[0] * p1[0], s[1] * p1[1], s[2] * p1[2]];
+    let d0 = [s[0] * raw_dir[0], s[1] * raw_dir[1], s[2] * raw_dir[2]];
+    let d1 = transform_dir(d0, mount);
+    let d2 = [s[0] * d1[0], s[1] * d1[1], s[2] * d1[2]];
+    (p2, d2)
+}
+
+/// Local mount transform for nozzle fine offset (`m`) and pitch/yaw cant (`rad`),
+/// pivoting the cant around the nozzle inlet flange (`ANCHOR_Y`) before translating.
+pub fn nozzle_mount_mat(offset: [f64; 3], cant_pitch_rad: f64, cant_yaw_rad: f64) -> [f64; 16] {
+    if offset == [0.0; 3] && cant_pitch_rad.abs() < 1e-12 && cant_yaw_rad.abs() < 1e-12 {
+        return mat_ident();
+    }
+    let cant = mul4(&mat_rot_x(cant_pitch_rad), &mat_rot_z(-cant_yaw_rad)).0;
+    let pivoted = mat_about_pivot([0.0, ANCHOR_Y as f64, 0.0], &cant);
+    mul4(&pivoted, &mat_translate(offset[0], offset[1], offset[2])).0
+}
+
+fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn v_norm(a: [f64; 3]) -> [f64; 3] {
+    let l = v_dot(a, a).sqrt();
+    if l > 1e-12 { v_scale(a, 1.0 / l) } else { [0.0, 1.0, 0.0] }
+}
+
+/// Desired bellows segment count for a flexible duct span `dist` and size class.
+pub fn flex_tunnel_segment_count(dist: f64, size: SizeClass) -> usize {
+    if !(0.04..=super::graph::FLEX_DUCT_MAX_DIST_M).contains(&dist) {
+        return 0;
+    }
+    let sx = (size.width_voxels() as f64 / 3.0).max(0.55);
+    let step = 0.15 * sx;
+    ((dist / step).ceil() as usize).clamp(5, 44)
+}
+
+/// Build `count` world-space row-vector transforms for ribbed bellows rings along a cubic
+/// Hermite curve from collar A's coupling face (`end_a`, outward `dir_a`) to collar B's (`end_b`, `dir_b`).
+/// Cross-section planes stay flush with the collar faces at both ends (shearing along the segment
+/// axis on tight out-of-plane offsets so rings never leave wedge gaps against the collars).
+/// Set `flip_x` when rendering through an odd-mirrored definition variant to preserve culling.
+pub fn flex_tunnel_segments(
+    end_a: [f64; 3],
+    dir_a: [f64; 3],
+    ref_x: [f64; 3],
+    end_b: [f64; 3],
+    dir_b: [f64; 3],
+    count: usize,
+    flip_x: bool,
+) -> Vec<[f64; 16]> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let diff = v_sub(end_b, end_a);
+    let dist = v_dot(diff, diff).sqrt();
+    if !(0.04..=super::graph::FLEX_DUCT_MAX_DIST_M).contains(&dist) {
+        return Vec::new();
+    }
+    let mut da = v_norm(dir_a);
+    let mut db = v_norm(dir_b);
+    // Keep both Hermite endpoint tangents in the chord hemisphere so misaligned or same-direction
+    // collars never overshoot past the partner collar or flip segments sideways.
+    if v_dot(da, diff) < 0.0 {
+        da = v_scale(da, -1.0);
+    }
+    if v_dot(db, diff) > 0.0 {
+        db = v_scale(db, -1.0);
+    }
+    let nb = v_scale(db, -1.0);
+    let handle = (dist * 0.45).min(1.5);
+    let t0 = v_scale(da, handle);
+    let t1 = v_scale(nb, handle);
+
+    let eval = |t: f64| -> [f64; 3] {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        v_add(
+            v_add(v_scale(end_a, h00), v_scale(t0, h10)),
+            v_add(v_scale(end_b, h01), v_scale(t1, h11)),
+        )
+    };
+
+    // Initial transverse axis orthogonal to `da` for twist-free parallel transport.
+    let mut fx = v_sub(ref_x, v_scale(da, v_dot(ref_x, da)));
+    if v_dot(fx, fx) < 1e-6 {
+        let fallback = if da[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        fx = v_sub(fallback, v_scale(da, v_dot(fallback, da)));
+    }
+    fx = v_norm(fx);
+
+    let mut out = Vec::with_capacity(count);
+    let mut prev_p = end_a;
+    let mut prev_n = da;
+    for k in 0..count {
+        let next_p = eval((k + 1) as f64 / count as f64);
+        let seg = v_sub(next_p, prev_p);
+        let seg_len = v_dot(seg, seg).sqrt();
+        let fy = if seg_len > 1e-6 { v_scale(seg, 1.0 / seg_len) } else { da };
+        let t = (k as f64 + 0.5) / count as f64;
+        let s = 0.5 * t + 0.5 * t * t * (3.0 - 2.0 * t);
+        let n_blend = v_add(v_scale(da, 1.0 - s), v_scale(nb, s));
+        let n_end = if v_dot(n_blend, n_blend) > 1e-6 { v_norm(n_blend) } else { fy };
+        let cos_sh = v_dot(n_end, fy);
+        // Lock ring planes flush to collar faces near ends; gently relax mid-span only on steep shear.
+        let end_lock = (1.0 - t.min(1.0 - t) * 4.0).max(0.0);
+        let n_seg = if cos_sh < 0.72 {
+            let relax = ((0.72 - cos_sh) / 0.72).clamp(0.0, 1.0) * (1.0 - end_lock) * 0.65;
+            let mixed = v_add(v_scale(n_end, 1.0 - relax), v_scale(fy, relax));
+            if v_dot(mixed, mixed) > 1e-6 { v_norm(mixed) } else { fy }
+        } else {
+            n_end
+        };
+        let n_seg = if v_dot(n_seg, fy) < 0.35 { fy } else { n_seg };
+        fx = v_sub(fx, v_scale(n_seg, v_dot(fx, n_seg)));
+        if v_dot(fx, fx) < 1e-6 {
+            let fallback = if n_seg[0].abs() < 0.8 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+            fx = v_sub(fallback, v_scale(n_seg, v_dot(fallback, n_seg)));
+        }
+        fx = v_norm(fx);
+        let fz = v_norm(v_cross(fx, n_seg));
+        let draw_x = if flip_x { v_scale(fx, -1.0) } else { fx };
+        let bend_gap = (1.0 - v_dot(prev_n, n_seg).clamp(-1.0, 1.0)).max(0.0);
+        let overlap = (1.08 + 0.45 * bend_gap).clamp(1.08, 1.35);
+        let draw_y = v_scale(seg, overlap / 0.25);
+        let center = v_scale(v_add(prev_p, next_p), 0.5);
+        out.push([
+            draw_x[0], draw_x[1], draw_x[2], 0.0,
+            draw_y[0], draw_y[1], draw_y[2], 0.0,
+            fz[0], fz[1], fz[2], 0.0,
+            center[0], center[1], center[2], 1.0,
+        ]);
+        prev_p = next_p;
+        prev_n = n_seg;
+    }
+    out
 }
 
 /// Apply rotation/linear transform `r` about local pivot `[px, py, pz]`.
@@ -301,10 +492,10 @@ fn style_files(style: StyleKey) -> (&'static str, [Option<&'static str>; 4]) {
 }
 
 #[cfg(any(windows, test))]
-fn size_scales(style: StyleKey, size: SizeClass) -> (f64, f64) {
-    let (sx, sy) = nozzle_scales(size);
+fn size_scales(style: StyleKey, width_voxels: u8) -> (f64, f64) {
+    let (sx, sy) = nozzle_scales_w(width_voxels);
     match style {
-        StyleKey::Intake(_) => (sx, (1.0 + size.width_voxels() as f64) / 4.0),
+        StyleKey::Intake(_) => (sx, (1.0 + width_voxels as f64) / 4.0),
         _ => (sx, sy),
     }
 }
@@ -361,6 +552,40 @@ fn compute_poses(style: StyleKey, sx: f64, sy: f64, anim: Option<[f64; 4]>) -> [
 }
 
 #[cfg(any(windows, test))]
+fn nozzle_cap_pose(style: StyleKey, sx: f64, sy: f64, poses: &[[f64; 16]; 4]) -> Option<[f64; 16]> {
+    let y_scaled = |y_canon: f64| ANCHOR_Y as f64 + (y_canon - ANCHOR_Y as f64) * sy;
+    let id = mat_ident();
+    let (parent, y_pos, rx, rz): (&[f64; 16], f64, f64, f64) = match style {
+        StyleKey::Intake(_) => return None,
+        StyleKey::Nozzle(JetNozzleStyle::F100) => (&poses[0], y_scaled(0.28), 0.472, 0.472),
+        StyleKey::Nozzle(JetNozzleStyle::F100Feathered) => (&poses[0], y_scaled(0.29), 0.66, 0.66),
+        StyleKey::Nozzle(JetNozzleStyle::F110) => (&poses[0], y_scaled(0.315), 0.66, 0.66),
+        StyleKey::Nozzle(JetNozzleStyle::F404) => (&poses[0], y_scaled(0.356), 0.62, 0.62),
+        StyleKey::Nozzle(JetNozzleStyle::Tf30) => (&poses[0], y_scaled(0.49), 0.53, 0.53),
+        StyleKey::Nozzle(JetNozzleStyle::Ej200) => (&poses[0], y_scaled(0.30), 0.64, 0.64),
+        StyleKey::Nozzle(JetNozzleStyle::J79) => (&poses[0], y_scaled(0.42), 0.68, 0.68),
+        StyleKey::Nozzle(JetNozzleStyle::Rd33) => (&poses[0], y_scaled(0.336), 0.60, 0.60),
+        StyleKey::Nozzle(JetNozzleStyle::R25) => (&poses[0], y_scaled(0.49), 0.51, 0.51),
+        StyleKey::Nozzle(JetNozzleStyle::D30f6) => (&poses[0], y_scaled(0.357), 0.70, 0.70),
+        StyleKey::Nozzle(JetNozzleStyle::Reverser) => (&id, y_scaled(0.06), 0.74, 0.74),
+        StyleKey::Tvc(JetTvcStyle::Al31) => (&poses[1], y_scaled(0.334), 0.60, 0.60),
+        StyleKey::Tvc(JetTvcStyle::Iz30) => (&poses[1], y_scaled(0.351), 0.60, 0.60),
+        StyleKey::Tvc(JetTvcStyle::F119) => (&poses[1], y_scaled(0.455), 0.96, 0.45),
+        StyleKey::Tvc(JetTvcStyle::F135) => {
+            let sw = Swivel::new(sx, sy);
+            (&poses[2], sw.b1 + (0.505 - 0.065) * sx, 0.625, 0.625)
+        }
+    };
+    let local = [
+        rx, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, rz, 0.0,
+        0.0, y_pos, 0.0, 1.0,
+    ];
+    Some(mul4(&local, parent).0)
+}
+
+#[cfg(any(windows, test))]
 fn scale_piece(raw: &[u8], style: StyleKey, sx: f64, sy: f64, moving: bool) -> Option<Vec<u8>> {
     if style == StyleKey::Tvc(JetTvcStyle::F135) {
         Swivel::new(sx, sy).scale_mesh(raw, moving)
@@ -370,26 +595,38 @@ fn scale_piece(raw: &[u8], style: StyleKey, sx: f64, sy: f64, moving: bool) -> O
 }
 
 #[cfg(windows)]
-pub(crate) use hooks::{install, on_world_reset};
+pub(crate) use hooks::{drawn_nozzle_anchor, install, on_render_frame, on_world_reset, DrawnNozzleAnchor};
 
 #[cfg(windows)]
 mod hooks {
+    use std::cell::RefCell;
     use std::collections::HashMap;
     #[cfg(feature = "standalone")]
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
 
     use stormworks_core::hook::{get_orig, Original};
     use stormworks_core::memory::{readable, PTR_MIN};
 
-    use super::{compute_poses, mat_ident, mul4, scale_piece, size_scales, style_files, Mat16, StyleKey};
-    use crate::game::editor::{def_name, editor_active};
+    use super::{
+        compute_poses, flex_tunnel_segment_count, flex_tunnel_segments, mat_ident, mul4,
+        nozzle_cap_pose, nozzle_mount_mat, scale_mesh_v7, scale_piece, size_scales, style_files,
+        transform_dir, transform_point, v_norm, Mat16, StyleKey, Swivel,
+    };
+    use crate::marks::JetTvcStyle;
+    use crate::math::{v3, V3};
+    use crate::game::editor::{
+        def_name, editor_active, editor_vehicle, ptr_ok, ring, vehicle_bodies, vehicle_rope_links,
+    };
     use crate::logging::log_line;
     use crate::memory::{read_u32_at, read_usize_at};
-    use crate::modjet::bridge;
-    use crate::modjet::catalog::{lookup, PartKind, SizeClass};
-    use crate::offsets::{OFF_COMP_DEF, OFF_DEF_MESH1, OFF_DEF_MIRROR};
+    use crate::modjet::{bridge, snap};
+    use crate::modjet::catalog::{lookup, PartKind, PartSpec, SizeClass};
+    use crate::offsets::{
+        OFF_BODY_COMPONENTS, OFF_COMP_BODY, OFF_COMP_DEF, OFF_COMP_POS, OFF_DEF_MESH1,
+        OFF_DEF_MIRROR,
+    };
     use crate::rotor::bentblades::{load_block, loader_ok, uploaded, with_variant, OBJ_EVQ};
     use crate::rotor::blur::{Mesh1Draw, ORIGINAL_MESH0, ORIGINAL_MESH1};
     use crate::state::MODULE_BASE;
@@ -400,8 +637,10 @@ mod hooks {
     type LuaWorldDraw = unsafe extern "system" fn(
         usize, usize, usize, usize, usize, usize, usize, usize, usize, usize,
     ) -> usize;
+    type EditorRopeCompat = unsafe extern "system" fn(usize, usize) -> u8;
 
     static ORIGINAL_LUA_WORLD_DRAW: Original<LuaWorldDraw> = Original::new();
+    static ORIGINAL_ROPE_COMPAT: Original<EditorRopeCompat> = Original::new();
 
     struct MeshObj {
         block: usize,
@@ -437,13 +676,131 @@ mod hooks {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct PendingFlex {
+        comp: usize,
+        pa: [f64; 16],
+        pb: [f64; 16],
+        s: [f64; 3],
+        epoch: u64,
+        seen_ms: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) struct DrawnNozzleAnchor {
+        pub body: usize,
+        pub local_pos: V3,
+        pub local_dir: V3,
+        pub world_cur: V3,
+        pub world_prev: V3,
+        pub dir_cur: V3,
+        pub dir_prev: V3,
+        pub seen_ms: u64,
+    }
+
     static LAST_EVQ: AtomicUsize = AtomicUsize::new(0);
-    static KITS: LazyLock<Mutex<HashMap<(usize, StyleKey, SizeClass), Option<Arc<Kit>>>>> =
+    static FLEX_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
+    static KITS: LazyLock<Mutex<HashMap<(usize, StyleKey, u8), Option<Arc<Kit>>>>> =
         LazyLock::new(Default::default);
+    static NOZZLE_CAPS: LazyLock<Mutex<HashMap<(usize, u8), Option<Arc<MeshObj>>>>> =
+        LazyLock::new(Default::default);
+    static FLEX_SEGS: LazyLock<Mutex<HashMap<(usize, SizeClass), Option<Arc<MeshObj>>>>> =
+        LazyLock::new(Default::default);
+    /// Same-frame handshake for Flex Duct pairs `(lo, hi)` so both ends always share one pass/tick.
+    static FLEX_PENDING: LazyLock<Mutex<HashMap<(usize, usize), PendingFlex>>> =
+        LazyLock::new(Default::default);
+    /// Exact body-local + world `(cur, prev)` nozzle exit anchors captured during `lua_world_draw`.
+    static DRAWN_NOZZLES: LazyLock<Mutex<HashMap<usize, DrawnNozzleAnchor>>> =
+        LazyLock::new(Default::default);
+    /// Cached workbench Flex Duct rope pairings `(veh, link_count, marks_gen, ts, map[comp -> (other, size, show)])`.
+    static EDITOR_FLEX_CACHE: LazyLock<
+        Mutex<(usize, usize, u64, u64, HashMap<usize, (usize, SizeClass, bool)>)>,
+    > = LazyLock::new(|| Mutex::new((0, 0, 0, 0, HashMap::new())));
+
+    pub(crate) fn on_render_frame() {
+        FLEX_FRAME_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn drawn_nozzle_anchor(comp: usize) -> Option<DrawnNozzleAnchor> {
+        let now = snap::now_ms();
+        DRAWN_NOZZLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&comp)
+            .copied()
+            .filter(|e| now.saturating_sub(e.seen_ms) <= 250)
+    }
+
+    fn to_body_local(m: &[f64; 16], d: V3) -> V3 {
+        let r0 = v3(m[0], m[1], m[2]);
+        let r1 = v3(m[4], m[5], m[6]);
+        let r2 = v3(m[8], m[9], m[10]);
+        v3(
+            d.dot(r0) / r0.dot(r0).max(1e-12),
+            d.dot(r1) / r1.dot(r1).max(1e-12),
+            d.dot(r2) / r2.dot(r2).max(1e-12),
+        )
+    }
+
+    unsafe fn record_drawn_nozzle(
+        comp: usize,
+        pos_cur: [f64; 3],
+        dir_cur: [f64; 3],
+        pos_prev: [f64; 3],
+        dir_prev: [f64; 3],
+    ) {
+        let world_cur = v3(pos_cur[0], pos_cur[1], pos_cur[2]);
+        let world_prev = v3(pos_prev[0], pos_prev[1], pos_prev[2]);
+        let dc = v3(dir_cur[0], dir_cur[1], dir_cur[2]).norm();
+        let dp = v3(dir_prev[0], dir_prev[1], dir_prev[2]).norm();
+        if !world_cur.len().is_finite() || !dc.len().is_finite() || dc.len() < 1e-4 {
+            return;
+        }
+        let body = if readable(comp + OFF_COMP_BODY, 8) { read_usize_at(comp + OFF_COMP_BODY) } else { 0 };
+        let (anchor_body, local_pos, local_dir) = if body >= PTR_MIN {
+            if let Some(m) = crate::game::flight::body_render_matrix(body) {
+                let lp = to_body_local(&m, world_cur - v3(m[12], m[13], m[14]));
+                let ld = to_body_local(&m, dc).norm();
+                if lp.len().is_finite() && ld.len().is_finite() && ld.len() > 1e-4 {
+                    (body, lp, ld)
+                } else {
+                    (0, V3::ZERO, V3::ZERO)
+                }
+            } else {
+                (0, V3::ZERO, V3::ZERO)
+            }
+        } else {
+            (0, V3::ZERO, V3::ZERO)
+        };
+        let now = snap::now_ms();
+        let mut map = DRAWN_NOZZLES.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, v| now.saturating_sub(v.seen_ms) <= 1000);
+        }
+        map.insert(
+            comp,
+            DrawnNozzleAnchor {
+                body: anchor_body,
+                local_pos,
+                local_dir,
+                world_cur,
+                world_prev,
+                dir_cur: dc,
+                dir_prev: dp,
+                seen_ms: now,
+            },
+        );
+    }
 
     pub(crate) fn on_world_reset() {
         LAST_EVQ.store(0, Ordering::Relaxed);
+        FLEX_FRAME_EPOCH.store(0, Ordering::Relaxed);
         KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        FLEX_PENDING.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        DRAWN_NOZZLES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        EDITOR_FLEX_CACHE.lock().unwrap_or_else(|p| p.into_inner()).4.clear();
     }
 
     #[cfg(feature = "standalone")]
@@ -493,6 +850,8 @@ mod hooks {
             "nozzle_iz30_m1" => include_bytes!("../../assets/modjet/nozzle_iz30_m1.mesh"),
             "nozzle_f135_m2" => include_bytes!("../../assets/modjet/nozzle_f135_m2.mesh"),
             "nozzle_f135_m3" => include_bytes!("../../assets/modjet/nozzle_f135_m3.mesh"),
+            "flex_duct_seg" => include_bytes!("../../assets/modjet/flex_duct_seg.mesh"),
+            "nozzle_cap" => include_bytes!("../../assets/modjet/nozzle_cap.mesh"),
             _ => return None,
         })
     }
@@ -508,6 +867,32 @@ mod hooks {
         }
     }
 
+    thread_local! {
+        static DEF_SPEC_CACHE: RefCell<HashMap<usize, Option<&'static PartSpec>>> = RefCell::new(HashMap::new());
+    }
+
+    // Definitions are immutable. Cache negative lookups too, but retry failed memory reads.
+    unsafe fn def_spec(variant: usize) -> Option<&'static PartSpec> {
+        if variant < PTR_MIN {
+            return None;
+        }
+        DEF_SPEC_CACHE.with(|cache| {
+            if let Some(&spec) = cache.borrow().get(&variant) {
+                return spec;
+            }
+            if !readable(variant, 8) {
+                return None;
+            }
+            let spec = lookup(&def_name(variant)?);
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert(variant, spec);
+            spec
+        })
+    }
+
     unsafe fn def_evq(base: usize) -> Option<usize> {
         for off in [OFF_DEF_MESH0 + OBJ_EVQ, OFF_DEF_MESH_DATA + OBJ_EVQ] {
             if readable(base + off, 8) {
@@ -520,19 +905,21 @@ mod hooks {
         None
     }
 
-    unsafe fn get_or_load_kit(evq: usize, style: StyleKey, size: SizeClass) -> Option<Arc<Kit>> {
+    unsafe fn get_or_load_kit(evq: usize, style: StyleKey, width_voxels: u8) -> Option<Arc<Kit>> {
         let prev = LAST_EVQ.load(Ordering::Relaxed);
         if prev != evq {
             LAST_EVQ.store(evq, Ordering::Relaxed);
             KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
         }
-        if let Some(entry) = KITS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, style, size)) {
+        if let Some(entry) = KITS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, style, width_voxels)) {
             return entry.clone();
         }
         if !loader_ok() {
             return None;
         }
-        let (sx, sy) = size_scales(style, size);
+        let (sx, sy) = size_scales(style, width_voxels);
         let (f_shroud, files) = style_files(style);
         let built = (|| -> Option<Arc<Kit>> {
             let load = |name: &str, moving: bool| {
@@ -550,10 +937,129 @@ mod hooks {
             Some(Arc::new(Kit { shroud, moving }))
         })();
         if built.is_none() {
-            log_line(&format!("modjet draw: failed to load kit {style:?} {size:?}"));
+            log_line(&format!("modjet draw: failed to load kit {style:?} w={width_voxels}"));
         }
-        KITS.lock().unwrap_or_else(|p| p.into_inner()).insert((evq, style, size), built.clone());
+        KITS.lock().unwrap_or_else(|p| p.into_inner()).insert((evq, style, width_voxels), built.clone());
         built
+    }
+
+    unsafe fn get_or_load_nozzle_cap(evq: usize, width_voxels: u8) -> Option<Arc<MeshObj>> {
+        let prev = LAST_EVQ.load(Ordering::Relaxed);
+        if prev != evq {
+            LAST_EVQ.store(evq, Ordering::Relaxed);
+            KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        }
+        if let Some(entry) = NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, width_voxels)) {
+            return entry.clone();
+        }
+        if !loader_ok() {
+            return None;
+        }
+        let sx = width_voxels as f32 / 3.0;
+        let built = (|| -> Option<Arc<MeshObj>> {
+            let raw = read_asset("nozzle_cap")?;
+            let scaled = scale_mesh_v7(&raw, sx, sx.min(1.0), 0.0)?;
+            Some(Arc::new(MeshObj::load(&scaled, evq)?))
+        })();
+        NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).insert((evq, width_voxels), built.clone());
+        built
+    }
+
+    unsafe fn get_or_load_flex_seg(evq: usize, size: SizeClass) -> Option<Arc<MeshObj>> {
+        let prev = LAST_EVQ.load(Ordering::Relaxed);
+        if prev != evq {
+            LAST_EVQ.store(evq, Ordering::Relaxed);
+            KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        }
+        if let Some(entry) = FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, size)) {
+            return entry.clone();
+        }
+        if !loader_ok() {
+            return None;
+        }
+        let sx = size.width_voxels() as f32 / 3.0;
+        let built = (|| -> Option<Arc<MeshObj>> {
+            let raw = read_asset("flex_duct_seg")?;
+            let scaled = scale_mesh_v7(&raw, sx, 1.0, 0.0)?;
+            Some(Arc::new(MeshObj::load(&scaled, evq)?))
+        })();
+        FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).insert((evq, size), built.clone());
+        built
+    }
+
+    /// Look up workbench Flex Duct pairing for primary endpoint `comp_a` (refreshed every ~200 ms or on marks change).
+    unsafe fn editor_flex_link_for(comp_a: usize) -> Option<(usize, SizeClass, bool)> {
+        let veh = editor_vehicle();
+        if veh == 0 {
+            return None;
+        }
+        let now = snap::now_ms();
+        let marks_gen = crate::marks::GEN.load(Ordering::Relaxed);
+        let links = vehicle_rope_links(veh);
+        let link_n = links.len();
+        {
+            let cache = EDITOR_FLEX_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.0 == veh && cache.1 == link_n && cache.2 == marks_gen && now.saturating_sub(cache.3) < 200 {
+                return cache.4.get(&comp_a).copied();
+            }
+        }
+        let mut by_pos: HashMap<[i32; 3], Vec<(usize, SizeClass, bool)>> = HashMap::new();
+        if let Some(bodies) = vehicle_bodies(veh) {
+            for body in bodies {
+                let Some(comps) = ring(body + OFF_BODY_COMPONENTS, 1 << 20) else { continue };
+                for c in comps {
+                    if !ptr_ok(c, OFF_COMP_DEF + 8) {
+                        continue;
+                    }
+                    let def = read_usize_at(c + OFF_COMP_DEF);
+                    let Some(spec) = def_spec(def) else { continue };
+                    if spec.kind != PartKind::FlexDuct {
+                        continue;
+                    }
+                    let p = |o: usize| read_u32_at(c + o) as i32;
+                    let pos = [p(OFF_COMP_POS), p(OFF_COMP_POS + 4), p(OFF_COMP_POS + 8)];
+                    let hide = crate::marks::get(c).and_then(|m| m.jet).is_some_and(|j| j.hide_tunnel);
+                    by_pos.entry(pos).or_default().push((c, spec.size, !hide));
+                }
+            }
+        }
+        let mut used = std::collections::HashSet::new();
+        let mut map = HashMap::new();
+        for (p0, p1) in links {
+            let (Some(l0), Some(l1)) = (by_pos.get(&p0), by_pos.get(&p1)) else { continue };
+            let Some(&(a, sa, show_a)) = l0.iter().find(|&&(c, _, _)| !used.contains(&c)) else { continue };
+            let Some(&(b, sb, show_b)) = l1.iter().find(|&&(c, _, _)| c != a && !used.contains(&c)) else { continue };
+            if sa != sb {
+                continue;
+            }
+            used.insert(a);
+            used.insert(b);
+            let show = show_a && show_b;
+            map.insert(a, (b, sa, show));
+            map.insert(b, (a, sa, show));
+        }
+        let res = map.get(&comp_a).copied();
+        *EDITOR_FLEX_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = (veh, link_n, marks_gen, now, map);
+        res
+    }
+
+    fn collar_pose(m: &[f64; 16], s: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let dir_y = [m[4] * s[1], m[5] * s[1], m[6] * s[1]];
+        let ly = (dir_y[0] * dir_y[0] + dir_y[1] * dir_y[1] + dir_y[2] * dir_y[2]).sqrt();
+        let dy = if ly > 1e-12 { [dir_y[0] / ly, dir_y[1] / ly, dir_y[2] / ly] } else { [0.0, 1.0, 0.0] };
+        let center = [m[12], m[13], m[14]];
+        let rx = [m[0] * s[0], m[1] * s[0], m[2] * s[0]];
+        (center, dy, rx)
+    }
+
+    fn facing_end(center: [f64; 3], axis: [f64; 3], sign: f64) -> ([f64; 3], [f64; 3]) {
+        let d = [axis[0] * sign, axis[1] * sign, axis[2] * sign];
+        // Tuck 2 cm inside the 0.125 m collar rim so the end bellows ring seats flush without gaps.
+        ([center[0] + d[0] * 0.105, center[1] + d[1] * 0.105, center[2] + d[2] * 0.105], d)
     }
 
     unsafe fn mesh1_fn() -> Option<Mesh1Draw> {
@@ -606,24 +1112,16 @@ mod hooks {
         a8: usize,
         a10: usize,
     ) -> Option<usize> {
-        if c < PTR_MIN
-            || ctx < PTR_MIN
-            || ma < PTR_MIN
-            || mb < PTR_MIN
-            || !readable(c + OFF_COMP_DEF, 8)
-            || !readable(c + 0x68, 4)
-            || !readable(c + 8, 8)
-            || !readable(ma, 128)
-            || !readable(mb, 128)
-        {
+        if c < PTR_MIN || ctx < PTR_MIN || ma < PTR_MIN || mb < PTR_MIN {
             return None;
         }
+        // The draw callback supplies a live component. Reject unrelated definitions before probing matrices.
         let variant = read_usize_at(c + OFF_COMP_DEF);
-        if variant < PTR_MIN || !readable(variant, 8) {
+        let spec = def_spec(variant)?;
+        let _cache = crate::memory::RegionCacheScope::new();
+        if !readable(c + 8, 0x64) || !readable(ma, 128) || !readable(mb, 128) {
             return None;
         }
-        let name = def_name(variant)?;
-        let spec = lookup(&name)?;
 
         let q = ctx + 8;
         let ov = a10 as u32;
@@ -644,21 +1142,37 @@ mod hooks {
                     PartKind::NozzleTvc => StyleKey::Tvc(mark.tvc_style),
                     _ => unreachable!(),
                 };
+                let width_voxels = if spec.kind.is_nozzle() {
+                    spec.size.nozzle_width_voxels(mark.nozzle_size_extra)
+                } else {
+                    spec.size.width_voxels() as u8
+                };
                 let base = read_usize_at(variant);
                 let evq = if base >= PTR_MIN { def_evq(base) } else { None };
-                let kit = evq.and_then(|e| get_or_load_kit(e, style, spec.size));
+                let kit = evq.and_then(|e| get_or_load_kit(e, style, width_voxels));
                 if let Some(kit) = kit.filter(|k| k.is_ready()) {
                     let draw1 = mesh1_fn()?;
                     let pa = (ma as *const [f64; 16]).read_unaligned();
                     let pb = (mb as *const [f64; 16]).read_unaligned();
                     let s = mirror_signs(variant);
-                    let (sx, sy) = size_scales(style, spec.size);
+                    let (sx, sy) = size_scales(style, width_voxels);
                     let anim = if editor_active() { None } else { bridge::part_anim_live(c) };
                     let poses = compute_poses(style, sx, sy, anim);
+                    let mount = if spec.kind.is_nozzle() {
+                        let off = mark.nozzle_offset_m();
+                        nozzle_mount_mat(
+                            [off[0] as f64, off[1] as f64, off[2] as f64],
+                            (mark.nozzle_cant_pitch_deg() as f64).to_radians(),
+                            (mark.nozzle_cant_yaw_deg() as f64).to_radians(),
+                        )
+                    } else {
+                        mat_ident()
+                    };
 
                     let draw_piece = |obj: &MeshObj, loc: &[f64; 16]| {
-                        let wa = placed(loc, &pa, s);
-                        let wb = placed(loc, &pb, s);
+                        let loc_m = mul4(loc, &mount).0;
+                        let wa = placed(&loc_m, &pa, s);
+                        let wb = placed(&loc_m, &pb, s);
                         let _ = with_variant(variant, obj.block, |v| {
                             draw1(
                                 v,
@@ -680,6 +1194,31 @@ mod hooks {
                             draw_piece(obj, pose);
                         }
                     }
+                    if spec.kind.is_nozzle() && mark.nozzle_cap_enabled() {
+                        if let Some(cap_pose) = nozzle_cap_pose(style, sx, sy, &poses) {
+                            if let Some(cap) = evq.and_then(|e| get_or_load_nozzle_cap(e, width_voxels)).filter(|c| c.is_ready()) {
+                                draw_piece(&cap, &cap_pose);
+                            }
+                        }
+                    }
+                    if spec.kind.is_nozzle() && !editor_active() {
+                        let (exit_y, exit_loc) = match style {
+                            StyleKey::Tvc(JetTvcStyle::F135) => (Swivel::new(sx, sy).exit, poses[2]),
+                            StyleKey::Tvc(_) => (SizeClass::nozzle_exit_y_for_width(width_voxels), poses[0]),
+                            _ => (SizeClass::nozzle_exit_y_for_width(width_voxels), mat_ident()),
+                        };
+                        let loc_m = mul4(&exit_loc, &mount).0;
+                        let wa = placed(&loc_m, &pa, s).0;
+                        let wb = placed(&loc_m, &pb, s).0;
+                        let exit_pt = [0.0, exit_y, 0.0];
+                        record_drawn_nozzle(
+                            c,
+                            transform_point(exit_pt, &wa),
+                            v_norm(transform_dir([0.0, 1.0, 0.0], &wa)),
+                            transform_point(exit_pt, &wb),
+                            v_norm(transform_dir([0.0, 1.0, 0.0], &wb)),
+                        );
+                    }
                     return Some(0);
                 }
                 // While uploading (first 1-2 frames): draw preview mesh_0 in editor, else let orig run.
@@ -688,6 +1227,85 @@ mod hooks {
                     draw0(variant, q, ma, mb, p5, p6, p7, 0, a9_flag);
                     return Some(0);
                 }
+                None
+            }
+            PartKind::FlexDuct => {
+                let pa = (ma as *const [f64; 16]).read_unaligned();
+                let pb = (mb as *const [f64; 16]).read_unaligned();
+                let s = mirror_signs(variant);
+                let now = snap::now_ms();
+                let in_editor = editor_active();
+                let partner = if in_editor {
+                    editor_flex_link_for(c)
+                } else {
+                    snap::local_tunnel_partner(c)
+                };
+                // Draw on whichever collar arrives second in the same render frame/pass so both
+                // ends always come from the exact same simulation tick (zero velocity stretch).
+                let other_pose = partner.and_then(|(other, _, show)| {
+                    if !show {
+                        return None;
+                    }
+                    let key = if c <= other { (c, other) } else { (other, c) };
+                    let epoch = FLEX_FRAME_EPOCH.load(Ordering::Relaxed);
+                    let mut pending = FLEX_PENDING.lock().unwrap_or_else(|p| p.into_inner());
+                    if pending.len() > 512 {
+                        pending.retain(|_, v| now.saturating_sub(v.seen_ms) <= 500);
+                    }
+                    let ready = pending.get(&key).is_some_and(|e| {
+                        e.comp == other && (in_editor || e.epoch == epoch) && now.saturating_sub(e.seen_ms) <= 100
+                    });
+                    if ready {
+                        pending.remove(&key)
+                    } else {
+                        pending.insert(key, PendingFlex { comp: c, pa, pb, s, epoch, seen_ms: now });
+                        None
+                    }
+                });
+                if let (Some((_, size, true)), Some(other)) = (partner, other_pose) {
+                    let (pa_b, pb_b, s_b) = (other.pa, other.pb, other.s);
+                    let base = read_usize_at(variant);
+                    let evq = if base >= PTR_MIN { def_evq(base) } else { None };
+                    if let (Some(seg), Some(draw1)) = (evq.and_then(|e| get_or_load_flex_seg(e, size)), mesh1_fn()) {
+                        if seg.is_ready() {
+                            let (ca0, ya0, rx_a0) = collar_pose(&pa, s);
+                            let (cb0, yb0, _) = collar_pose(&pa_b, s_b);
+                            let (ca1, ya1, rx_a1) = collar_pose(&pb, s);
+                            let (cb1, yb1, _) = collar_pose(&pb_b, s_b);
+                            let chord = [cb1[0] - ca1[0], cb1[1] - ca1[1], cb1[2] - ca1[2]];
+                            let sa_dir = if ya1[0] * chord[0] + ya1[1] * chord[1] + ya1[2] * chord[2] >= 0.0 { 1.0 } else { -1.0 };
+                            let sb_dir = if yb1[0] * chord[0] + yb1[1] * chord[1] + yb1[2] * chord[2] <= 0.0 { 1.0 } else { -1.0 };
+                            let (end_a0, dir_a0) = facing_end(ca0, ya0, sa_dir);
+                            let (end_b0, dir_b0) = facing_end(cb0, yb0, sb_dir);
+                            let (end_a1, dir_a1) = facing_end(ca1, ya1, sa_dir);
+                            let (end_b1, dir_b1) = facing_end(cb1, yb1, sb_dir);
+                            let d1 = [end_b1[0] - end_a1[0], end_b1[1] - end_a1[1], end_b1[2] - end_a1[2]];
+                            let dist = (d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2]).sqrt();
+                            let n = flex_tunnel_segment_count(dist, size);
+                            let flip_x = s[0] * s[1] * s[2] < 0.0;
+                            let segs_a = flex_tunnel_segments(end_a0, dir_a0, rx_a0, end_b0, dir_b0, n, flip_x);
+                            let segs_b = flex_tunnel_segments(end_a1, dir_a1, rx_a1, end_b1, dir_b1, n, flip_x);
+                            for (ma_seg, mb_seg) in segs_a.into_iter().zip(segs_b) {
+                                let wa = Mat16(ma_seg);
+                                let wb = Mat16(mb_seg);
+                                let _ = with_variant(variant, seg.block, |v| {
+                                    draw1(
+                                        v,
+                                        q,
+                                        (&wa as *const Mat16) as usize,
+                                        (&wb as *const Mat16) as usize,
+                                        p5,
+                                        p6,
+                                        p7,
+                                        0,
+                                        a9_flag,
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                // Let the game still draw the Flex Duct collar itself.
                 None
             }
             PartKind::Fan | PartKind::Compressor | PartKind::Turbine | PartKind::Pto => {
@@ -725,7 +1343,61 @@ mod hooks {
         }
     }
 
+    unsafe fn flex_duct_size(comp: usize) -> Option<SizeClass> {
+        if comp < PTR_MIN || !readable(comp + OFF_COMP_DEF, 8) {
+            return None;
+        }
+        let spec = def_spec(read_usize_at(comp + OFF_COMP_DEF))?;
+        (spec.kind == PartKind::FlexDuct).then_some(spec.size)
+    }
+
+    /// Allow workbench Rope (`type == 8`) links strictly between two Flex Ducts of the same size.
+    unsafe extern "system" fn editor_rope_compat_detour(comp_a: usize, comp_b: usize) -> u8 {
+        if comp_a == 0 || comp_b == 0 || comp_a == comp_b {
+            return 0;
+        }
+        let pair = std::panic::catch_unwind(|| (flex_duct_size(comp_a), flex_duct_size(comp_b)));
+        if let Ok((sa, sb)) = pair {
+            if sa.is_some() || sb.is_some() {
+                return u8::from(sa == sb);
+            }
+        }
+        match get_orig(&ORIGINAL_ROPE_COMPAT) {
+            Some(orig) => orig(comp_a, comp_b),
+            None => 0,
+        }
+    }
+
     pub(crate) unsafe fn install(base: usize) {
+        if let Some(rva) = stormworks_core::addrs::get().editor_rope_compat {
+            #[cfg(feature = "standalone")]
+            {
+                match crate::hook::install_rva(
+                    "editor_rope_compat",
+                    base,
+                    Some(rva),
+                    editor_rope_compat_detour as *mut c_void,
+                    &ORIGINAL_ROPE_COMPAT,
+                ) {
+                    Ok(at) => log_line(&format!("modjet flex rope compat hook installed ({at:#x})")),
+                    Err(e) => log_line(&format!("modjet flex rope compat: {e}")),
+                }
+            }
+            #[cfg(not(feature = "standalone"))]
+            {
+                let at = base + rva;
+                if crate::hook::verify(at, &[])
+                    && swml::hook_address!(at, editor_rope_compat_detour, ORIGINAL_ROPE_COMPAT)
+                {
+                    log_line(&format!("modjet flex rope compat hook installed ({at:#x})"));
+                } else {
+                    log_line(&format!("modjet flex rope compat: SWML hook failed at {at:#x}"));
+                }
+            }
+        } else {
+            log_line("modjet flex rope compat: editor_rope_compat not resolved; Flex Duct Rope linking disabled");
+        }
+
         let Some(rva) = stormworks_core::addrs::get().lua_world_draw else {
             log_line("modjet draw: lua_world_draw not resolved; custom intake/nozzle styles disabled");
             return;
@@ -851,10 +1523,10 @@ mod tests {
 
     #[test]
     fn swivel_points_iris_and_plume_along_commanded_direction() {
-        for size in SIZES {
-            let (sx, sy) = nozzle_scales(size);
+        for w in 1u8..=7 {
+            let (sx, sy) = nozzle_scales_w(w);
             let duct = Swivel::new(sx, sy);
-            near(f135_exit(size, 0.0, 0.0), [0.0, duct.exit, 0.0], 1e-12);
+            near(f135_exit(w, 0.0, 0.0), [0.0, duct.exit, 0.0], 1e-12);
             for deg in [-90.0_f64, -30.0, 0.0, 30.0, 45.0, 60.0, 90.0] {
                 for yaw in [-0.35_f64, 0.0, 0.25] {
                     let pitch = deg.to_radians();
@@ -864,7 +1536,7 @@ mod tests {
                     );
                     let dir = [m2[4], m2[5], m2[6]];
                     near(dir, [yaw.sin() * cp, yaw.cos() * cp, sp], 1e-5);
-                    let exit = f135_exit(size, pitch, yaw);
+                    let exit = f135_exit(w, pitch, yaw);
                     near(transform_pt([0.0, duct.exit, 0.0], &iris), exit, 1e-9);
                     near(transform_pt([0.1, duct.exit, 0.0], &iris),
                          transform_pt([0.091, duct.exit, 0.0], &m2), 1e-9);
@@ -949,13 +1621,92 @@ mod tests {
                 assert!(assets.insert(name), "duplicate asset: {name}");
                 let raw = std::fs::read(dir.join(format!("{name}.mesh"))).expect(name);
                 for size in SIZES {
-                    let (sx, sy) = size_scales(style, size);
-                    let scaled = scale_piece(&raw, style, sx, sy, name != shroud).expect(name);
-                    let parsed = bladebend::parse(&scaled).expect(name);
-                    assert!(!parsed.verts.is_empty() && !parsed.indices.is_empty(), "{name}");
+                    let max_e = if matches!(style, StyleKey::Intake(_)) { 0 } else { size.max_nozzle_extra() };
+                    for extra in 0..=max_e {
+                        let (sx, sy) = size_scales(style, size.nozzle_width_voxels(extra));
+                        let scaled = scale_piece(&raw, style, sx, sy, name != shroud).expect(name);
+                        let parsed = bladebend::parse(&scaled).expect(name);
+                        assert!(!parsed.verts.is_empty() && !parsed.indices.is_empty(), "{name}");
+                    }
                 }
             }
         }
         assert_eq!(assets.len(), 44);
+        let seg_raw = std::fs::read(dir.join("flex_duct_seg.mesh")).expect("flex_duct_seg.mesh");
+        for size in SIZES {
+            let sx = size.width_voxels() as f32 / 3.0;
+            let scaled = scale_mesh_v7(&seg_raw, sx, 1.0, 0.0).expect("scale flex_duct_seg");
+            let parsed = bladebend::parse(&scaled).expect("parse flex_duct_seg");
+            assert!(!parsed.verts.is_empty() && !parsed.indices.is_empty());
+        }
+        let cap_raw = std::fs::read(dir.join("nozzle_cap.mesh")).expect("nozzle_cap.mesh");
+        for w in 1u8..=7 {
+            let sx = w as f32 / 3.0;
+            let scaled = scale_mesh_v7(&cap_raw, sx, sx.min(1.0), 0.0).expect("scale nozzle_cap");
+            let parsed = bladebend::parse(&scaled).expect("parse nozzle_cap");
+            assert!(!parsed.verts.is_empty() && !parsed.indices.is_empty());
+        }
+        for style in JetNozzleStyle::ALL.iter().copied().map(StyleKey::Nozzle)
+            .chain(JetTvcStyle::ALL.iter().copied().map(StyleKey::Tvc))
+        {
+            let (sx, sy) = size_scales(style, 4);
+            let poses = compute_poses(style, sx, sy, Some([0.2, -0.15, 0.55, 0.0]));
+            let m = nozzle_cap_pose(style, sx, sy, &poses).expect("nozzle cap pose");
+            assert!(m.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn nozzle_mount_offset_cant_and_flex_tunnel_segments() {
+        let m = nozzle_mount_mat([0.125, -0.25, 0.0], 10.0_f64.to_radians(), -5.0_f64.to_radians());
+        // Inlet flange anchor (0, ANCHOR_Y, 0) translates cleanly by exact offset.
+        let p0 = transform_point([0.0, ANCHOR_Y as f64, 0.0], &m);
+        near(p0, [0.125, ANCHOR_Y as f64 - 0.25, 0.0], 1e-12);
+        // Cant direction matches Rx(pitch) * Rz(-yaw) on (0, 1, 0).
+        let d = transform_dir([0.0, 1.0, 0.0], &m);
+        let (sp, cp) = 10.0_f64.to_radians().sin_cos();
+        let (sy, cy) = (-5.0_f64).to_radians().sin_cos();
+        near(d, [sy * cp, cy * cp, sp], 1e-12);
+
+        // Curved 90-degree flex tunnel over ~2.0 m produces finite, non-degenerate rings.
+        let n = flex_tunnel_segment_count(2.0, SizeClass::Medium);
+        assert!((5..=44).contains(&n));
+        let segs = flex_tunnel_segments([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.4, 1.4, 0.0], [-1.0, 0.0, 0.0], n, false);
+        assert_eq!(segs.len(), n);
+        for s in &segs {
+            assert!(s.iter().all(|v| v.is_finite()));
+            let lx = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+            let lz = (s[8] * s[8] + s[9] * s[9] + s[10] * s[10]).sqrt();
+            assert!((lx - 1.0).abs() < 1e-6 && (lz - 1.0).abs() < 1e-6);
+            // Positive determinant guarantees unflipped winding on non-mirrored variants.
+            let rx = [s[0], s[1], s[2]];
+            let ry = [s[4], s[5], s[6]];
+            let rz = [s[8], s[9], s[10]];
+            assert!(v_dot(rx, v_cross(ry, rz)) > 0.1);
+        }
+        // Short out-of-plane parallel offset keeps end rings flush with collar planes (zero wedge gap).
+        let n_tight = flex_tunnel_segment_count(0.65, SizeClass::Medium);
+        let segs_tight = flex_tunnel_segments(
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+            [0.54, -0.35, 0.0], [1.0, 0.0, 0.0], n_tight, false,
+        );
+        assert_eq!(segs_tight.len(), n_tight);
+        let plane_n = |s: &[f64; 16]| v_norm(v_cross([s[8], s[9], s[10]], [s[0], s[1], s[2]]));
+        assert!(v_dot(plane_n(&segs_tight[0]), [1.0, 0.0, 0.0]) > 0.999);
+        assert!(v_dot(plane_n(&segs_tight[n_tight - 1]), [1.0, 0.0, 0.0]) > 0.999);
+        // Same-direction slightly out-of-plane collars must stay monotonic (no overshoot or 90-deg flip).
+        let n_off = flex_tunnel_segment_count(2.26, SizeClass::Medium);
+        let segs_off = flex_tunnel_segments(
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+            [2.25, 0.25, 0.0], [1.0, 0.0, 0.0], n_off, false,
+        );
+        assert_eq!(segs_off.len(), n_off);
+        for s in &segs_off {
+            let fy = v_norm([s[4], s[5], s[6]]);
+            assert!(fy[0] > 0.85, "segment flipped sideways: fy={fy:?}");
+            assert!(s[12] >= -1e-6 && s[12] <= 2.25 + 1e-6, "segment overshot collar B: x={}", s[12]);
+        }
+        // Beyond 6 m max span produces no segments.
+        assert_eq!(flex_tunnel_segment_count(6.5, SizeClass::Medium), 0);
     }
 }

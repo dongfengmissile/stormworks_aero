@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+use crate::game::editor::ptr_ok;
 use crate::hook::get_orig;
+use crate::math::v3;
 use crate::logging::log_line;
 use crate::memory::read_usize_at;
 use crate::offsets::*;
@@ -104,6 +106,72 @@ unsafe fn install_air_node_hook() {
         }
         log_line("fluid_air_node_forces hook failed: vehicle settings cannot keep the game's hull air forces");
     }
+}
+
+type VehicleRepairEvent = unsafe extern "system" fn(usize, usize, usize, usize, u32, u32, usize, usize, i32);
+static ORIGINAL_VEHICLE_REPAIR_EVENT: stormworks_core::hook::Original<VehicleRepairEvent> = stormworks_core::hook::Original::new();
+
+unsafe extern "system" fn vehicle_repair_event_detour(
+    a1: usize, a2: usize, a3: usize, a4: usize, vehicle_id: u32, body_idx: u32,
+    voxel_pos: usize, world_pos: usize, amount: i32,
+) {
+    let Some(original) = get_orig(&ORIGINAL_VEHICLE_REPAIR_EVENT) else { return };
+    original(a1, a2, a3, a4, vehicle_id, body_idx, voxel_pos, world_pos, amount);
+    if !crate::modjet::bridge::any_engine_damaged() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        if world_pos == 0 || !ptr_ok(world_pos, 24) {
+            return;
+        }
+        let wp = (world_pos as *const [f64; 3]).read_unaligned();
+        if wp.iter().all(|v| v.is_finite()) {
+            let voxel = ptr_ok(voxel_pos, 12).then(|| (voxel_pos as *const [i32; 3]).read_unaligned());
+            crate::modjet::bridge::on_vehicle_repair(vehicle_id, body_idx, voxel, v3(wp[0], wp[1], wp[2]), amount);
+        }
+    });
+}
+
+type BodyFireExtinguish = unsafe extern "system" fn(usize, usize, u32) -> usize;
+static ORIGINAL_BODY_FIRE_EXTINGUISH: stormworks_core::hook::Original<BodyFireExtinguish> = stormworks_core::hook::Original::new();
+
+unsafe extern "system" fn body_fire_extinguish_detour(fire_state: usize, coords: usize, a3: u32) -> usize {
+    let Some(original) = get_orig(&ORIGINAL_BODY_FIRE_EXTINGUISH) else { return 0 };
+    let r = original(fire_state, coords, a3);
+    if !crate::modjet::bridge::any_engine_on_fire() {
+        return r;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        if fire_state > OFF_BODY_FIRE_STATE && coords != 0 && ptr_ok(coords, 12) {
+            let body = fire_state - OFF_BODY_FIRE_STATE;
+            let voxel = (coords as *const [i32; 3]).read_unaligned();
+            crate::modjet::bridge::on_body_extinguish(body, voxel);
+        }
+    });
+    r
+}
+
+unsafe fn install_modjet_damage_hooks(base: usize) {
+    let a = stormworks_core::addrs::get();
+    macro_rules! install {
+        ($field:ident, $detour:ident, $original:ident) => {{
+            let name = stringify!($field);
+            #[cfg(feature = "standalone")]
+            let result = install_rva(name, base, a.$field, $detour as *mut c_void, &$original);
+            #[cfg(not(feature = "standalone"))]
+            let result = match a.$field.map(|rva| base + rva) {
+                Some(at) if crate::hook::verify(at, &[]) && swml::hook_address!(at, $detour, $original) => Ok(at),
+                Some(at) => Err(format!("{name} hook failed at {at:#x}")),
+                None => Err(format!("{name}: address not resolved")),
+            };
+            match result {
+                Ok(at) => log_line(&format!("{name} hook installed ({at:#x})")),
+                Err(e) => log_line(&format!("{e}; modular jets will not receive {name}")),
+            }
+        }};
+    }
+    install!(vehicle_repair_event, vehicle_repair_event_detour, ORIGINAL_VEHICLE_REPAIR_EVENT);
+    install!(body_fire_extinguish, body_fire_extinguish_detour, ORIGINAL_BODY_FIRE_EXTINGUISH);
 }
 
 type SimRender = unsafe extern "system" fn(usize, usize, usize, usize, usize, usize) -> usize;
@@ -631,6 +699,7 @@ pub(crate) unsafe fn install_flight_hooks() -> Result<(), String> {
         }
     }
     install_air_node_hook();
+    install_modjet_damage_hooks(base);
     stormworks_core::steamnet::install();
     crate::pilot::gload::install();
     install_thrust_hooks();

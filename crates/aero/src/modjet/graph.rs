@@ -26,6 +26,8 @@ pub struct NodeInput {
     pub pos: [i32; 3],
     pub rot: [i32; 9],
     pub body: u32,
+    /// Definition mirror bitmask (`def+0x40 & 7`: bit 0 = X, bit 1 = Y, bit 2 = Z).
+    pub mirror: i32,
     pub mark: JetMark,
 }
 
@@ -36,13 +38,67 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// Maximum span (metres) of a flexible exhaust/intake duct coupling before disconnect.
+pub const FLEX_DUCT_MAX_DIST_M: f64 = 6.0;
+
+/// Resolve the facing coupling ends `(end_a, dir_a, end_b, dir_b)` for two Flex Duct collars
+/// at centers `(center_a, center_b)` with local `+Y` axes `(axis_a, axis_b)`.
+/// Picks whichever face (`+Y` or `-Y`) of each collar faces into the span so collars work
+/// identically whether placed facing each other or aligned with engine flow.
+pub fn flex_collar_endpoints(
+    center_a: V3,
+    axis_a: V3,
+    center_b: V3,
+    axis_b: V3,
+) -> (V3, V3, V3, V3) {
+    let chord = center_b - center_a;
+    let ya = axis_a.norm();
+    let yb = axis_b.norm();
+    let dir_a = if ya.dot(chord) >= 0.0 { ya } else { -ya };
+    let dir_b = if yb.dot(-chord) >= 0.0 { yb } else { -yb };
+    (center_a + dir_a * 0.125, dir_a, center_b + dir_b * 0.125, dir_b)
+}
+
+/// Compute total-pressure loss (`0.0..=0.25`) for a flexible duct bridging two collars.
+/// `dir_a` and `dir_b` are each collar's outward coupling axis (facing each other when straight).
+pub fn flex_duct_loss(dist_m: f64, dir_a: V3, dir_b: V3, delta_ab: V3) -> f64 {
+    let d = dist_m.max(0.0);
+    let dist_loss = 0.025 * d;
+    let bend = if d > 1e-3 {
+        let chord = delta_ab * (1.0 / d);
+        let a_dev = (1.0 - dir_a.dot(chord).clamp(-1.0, 1.0)) * 0.5;
+        let b_dev = (1.0 - (-dir_b).dot(chord).clamp(-1.0, 1.0)) * 0.5;
+        a_dev + b_dev
+    } else {
+        (1.0 - dir_a.dot(-dir_b).clamp(-1.0, 1.0)) * 0.5
+    };
+    let bend_loss = 0.09 * bend;
+    (dist_loss + bend_loss).clamp(0.0, 0.25)
+}
+
+/// One active Rope-linked flexible duct pair bridging two parts (possibly on different bodies).
+#[derive(Clone, Debug)]
+pub struct FlexLinkInfo {
+    pub node_a: usize,
+    pub node_b: usize,
+    pub comp_a: usize,
+    pub comp_b: usize,
+    pub size: SizeClass,
+    pub show_tunnel: bool,
+    pub bench_dist_m: f64,
+    pub bench_loss: f64,
+}
+
 /// Metadata for one nozzle belonging to an assembled engine.
 #[derive(Clone, Debug)]
 pub struct NozzleInfo {
     pub node_index: usize,
     pub comp_ptr: usize,
+    pub body: u32,
     pub label: &'static str,
     pub size: SizeClass,
+    /// Effective nozzle width in voxels (`1..=2`, `3..=4`, `5..=7`).
+    pub width_voxels: u8,
     pub is_tvc: bool,
     pub tvc_style: Option<JetTvcStyle>,
     pub is_2d_tvc: bool,
@@ -53,6 +109,13 @@ pub struct NozzleInfo {
     pub max_angle_deg: f64,
     /// Exhaust exit offset along part-local `+Y`, metres.
     pub exit_offset_y: f64,
+    /// Fine user mount offset in part-local metres (`-0.5..=0.5`, step `0.125`).
+    pub offset_m: [f64; 3],
+    /// Fine user cant angles (radians).
+    pub cant_pitch_rad: f64,
+    pub cant_yaw_rad: f64,
+    /// Definition mirror bitmask (`def+0x40 & 7`).
+    pub mirror: i32,
     /// Local grid position of nozzle origin.
     pub pos: [i32; 3],
     /// Local transform matrix (voxel space).
@@ -65,18 +128,26 @@ pub struct NozzleInfo {
     pub yaw_grid_axis: V3,
 }
 
-/// One connected modular jet assembly discovered on a vehicle body.
+/// One connected modular jet assembly discovered on a vehicle (may span sub-bodies via Flex Ducts).
 #[derive(Clone, Debug)]
 pub struct EngineAssembly {
     pub engine_key: u64,
     pub body: u32,
+    /// Body index holding the engine core (combustor); receives cross-subgrid nozzle thrust.
+    pub core_body: u32,
     /// Indices into the input `nodes` slice (sorted).
     pub node_indices: Vec<usize>,
     /// Live component pointers of all parts in this assembly.
     pub comp_ptrs: Vec<usize>,
     /// Component pointer -> static catalog spec for fast bridge dispatch.
     pub part_specs: Vec<(usize, &'static PartSpec)>,
+    /// Body index and body-local voxel origin of each part, including linked sub-bodies.
+    pub part_voxels: Vec<(u32, [i32; 3])>,
     pub nozzles: Vec<NozzleInfo>,
+    /// Static duct loss from rigid ducts, bends, and splitters (before live flex-duct loss).
+    pub base_duct_loss: f64,
+    /// Active Rope-linked flexible duct couplings inside this assembly.
+    pub flex_links: Vec<FlexLinkInfo>,
     /// Representative intake model name for workbench display.
     pub intake_label: &'static str,
     /// Representative intake position & forward axis (`-Y` local) in grid voxel coords.
@@ -109,6 +180,15 @@ fn grid_unit(r: &[i32; 9], d: [i32; 3]) -> V3 {
 
 /// Analyze a workbench vehicle from its components and parallel `Mark` list.
 pub fn analyze_vehicle(comps: &[Comp], marks: &[Mark]) -> Vec<EngineAssembly> {
+    analyze_vehicle_with_links(comps, marks, &[])
+}
+
+/// Analyze a workbench vehicle including cross-subgrid Rope (`type == 8`) logic links.
+pub fn analyze_vehicle_with_links(
+    comps: &[Comp],
+    marks: &[Mark],
+    rope_links: &[([i32; 3], [i32; 3])],
+) -> Vec<EngineAssembly> {
     let nodes: Vec<NodeInput> = comps
         .iter()
         .enumerate()
@@ -120,10 +200,11 @@ pub fn analyze_vehicle(comps: &[Comp], marks: &[Mark]) -> Vec<EngineAssembly> {
             pos: c.pos,
             rot: c.rot,
             body: c.body,
+            mirror: c.mirror,
             mark: marks.get(i).and_then(|m| m.jet).unwrap_or_default(),
         })
         .collect();
-    analyze_nodes(&nodes)
+    analyze_nodes_with_links(&nodes, rope_links)
 }
 
 /// Analyze a workbench vehicle from its components and `Designations`.
@@ -139,6 +220,7 @@ pub fn analyze_vehicle_des(comps: &[Comp], des: &Designations) -> Vec<EngineAsse
             pos: c.pos,
             rot: c.rot,
             body: c.body,
+            mirror: c.mirror,
             mark: des.jet_marks.get(&c.pos).copied().unwrap_or_default(),
         })
         .collect();
@@ -156,6 +238,14 @@ struct WorldPort {
 
 /// Discover all connected modular jet engine assemblies from `nodes`.
 pub fn analyze_nodes(nodes: &[NodeInput]) -> Vec<EngineAssembly> {
+    analyze_nodes_with_links(nodes, &[])
+}
+
+/// Discover all connected modular jet engine assemblies, bridging Flex Duct pairs connected by Rope links.
+pub fn analyze_nodes_with_links(
+    nodes: &[NodeInput],
+    rope_links: &[([i32; 3], [i32; 3])],
+) -> Vec<EngineAssembly> {
     let specs: Vec<Option<&'static PartSpec>> = nodes.iter().map(|n| lookup(&n.def)).collect();
     let active: Vec<usize> = specs
         .iter()
@@ -169,9 +259,13 @@ pub fn analyze_nodes(nodes: &[NodeInput]) -> Vec<EngineAssembly> {
     // Index all ports by (body, cell) so opposing face lookups are O(1).
     let mut port_map: HashMap<(u32, [i32; 3]), Vec<WorldPort>> = HashMap::new();
     let mut node_ports: Vec<Vec<WorldPort>> = vec![Vec::new(); nodes.len()];
+    let mut flex_at_pos: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
     for &i in &active {
         let n = &nodes[i];
         let spec = specs[i].unwrap();
+        if spec.kind == PartKind::FlexDuct {
+            flex_at_pos.entry(n.pos).or_default().push(i);
+        }
         for p in spec.ports {
             let wp = WorldPort {
                 node: i,
@@ -212,6 +306,89 @@ pub fn analyze_nodes(nodes: &[NodeInput]) -> Vec<EngineAssembly> {
         }
     }
 
+    // Bridge matching Flex Duct collars wired by Rope (`type == 8`) logic links (strict 1-to-1, same size).
+    let mut flex_used = vec![false; nodes.len()];
+    let mut flex_links_all: Vec<FlexLinkInfo> = Vec::new();
+    let mut node_diags: Vec<Vec<Diagnostic>> = vec![Vec::new(); nodes.len()];
+    for &(p0, p1) in rope_links {
+        let (Some(cands0), Some(cands1)) = (flex_at_pos.get(&p0), flex_at_pos.get(&p1)) else {
+            continue;
+        };
+        let Some(&a) = cands0.iter().find(|&&i| !flex_used[i]).or_else(|| cands0.first()) else {
+            continue;
+        };
+        let Some(&b) = cands1
+            .iter()
+            .find(|&&i| i != a && !flex_used[i])
+            .or_else(|| cands1.iter().find(|&&i| i != a))
+        else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        let (sa, sb) = (specs[a].unwrap(), specs[b].unwrap());
+        if sa.size != sb.size {
+            let msg = format!(
+                "Flex Duct size mismatch ({} linked to {}); use a Size Adapter",
+                sa.size.label(),
+                sb.size.label()
+            );
+            node_diags[a].push(Diagnostic { fatal: false, message: msg.clone() });
+            node_diags[b].push(Diagnostic { fatal: false, message: msg });
+            continue;
+        }
+        if flex_used[a] || flex_used[b] {
+            let msg = "Flex Duct allows only 1 Rope link; use a T-Splitter for multiple ducts".to_string();
+            if flex_used[a] {
+                node_diags[a].push(Diagnostic { fatal: false, message: msg.clone() });
+            }
+            if flex_used[b] {
+                node_diags[b].push(Diagnostic { fatal: false, message: msg });
+            }
+            continue;
+        }
+        flex_used[a] = true;
+        flex_used[b] = true;
+        let (na, nb) = (&nodes[a], &nodes[b]);
+        let ca = v3(na.pos[0] as f64, na.pos[1] as f64, na.pos[2] as f64) * 0.25;
+        let cb = v3(nb.pos[0] as f64, nb.pos[1] as f64, nb.pos[2] as f64) * 0.25;
+        let (pos_a, dir_a, pos_b, dir_b) =
+            flex_collar_endpoints(ca, grid_unit(&na.rot, [0, 1, 0]), cb, grid_unit(&nb.rot, [0, 1, 0]));
+        let delta = pos_b - pos_a;
+        let bench_dist_m = delta.len();
+        let bench_loss = flex_duct_loss(bench_dist_m, dir_a, dir_b, delta);
+        if bench_dist_m > FLEX_DUCT_MAX_DIST_M {
+            node_diags[a].push(Diagnostic {
+                fatal: false,
+                message: format!(
+                    "Flex Duct span ({bench_dist_m:.1} m) exceeds {FLEX_DUCT_MAX_DIST_M:.0} m max in workbench; disconnects if >{FLEX_DUCT_MAX_DIST_M:.0} m in flight"
+                ),
+            });
+        }
+        if !adj[a].contains(&b) {
+            adj[a].push(b);
+        }
+        if !adj[b].contains(&a) {
+            adj[b].push(a);
+        }
+        let (lo, hi) = if (na.body, na.pos, na.index) <= (nb.body, nb.pos, nb.index) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        flex_links_all.push(FlexLinkInfo {
+            node_a: lo,
+            node_b: hi,
+            comp_a: nodes[lo].comp_ptr,
+            comp_b: nodes[hi].comp_ptr,
+            size: sa.size,
+            show_tunnel: !nodes[lo].mark.hide_tunnel && !nodes[hi].mark.hide_tunnel,
+            bench_dist_m,
+            bench_loss,
+        });
+    }
+
     // Connected components via BFS.
     let mut visited = vec![false; nodes.len()];
     let mut assemblies = Vec::new();
@@ -232,8 +409,17 @@ pub fn analyze_nodes(nodes: &[NodeInput]) -> Vec<EngineAssembly> {
                 }
             }
         }
-        comp.sort_by_key(|&i| (nodes[i].pos, nodes[i].index));
-        assemblies.push(build_assembly(nodes, &specs, &comp));
+        comp.sort_by_key(|&i| (nodes[i].body, nodes[i].pos, nodes[i].index));
+        let links: Vec<FlexLinkInfo> = flex_links_all
+            .iter()
+            .filter(|l| comp.contains(&l.node_a))
+            .cloned()
+            .collect();
+        let extra_diags: Vec<Diagnostic> = comp
+            .iter()
+            .flat_map(|&i| node_diags[i].iter().cloned())
+            .collect();
+        assemblies.push(build_assembly(nodes, &specs, &comp, links, extra_diags));
     }
     assemblies.sort_by_key(|a| (a.body, a.engine_key));
     assemblies
@@ -243,10 +429,14 @@ fn build_assembly(
     nodes: &[NodeInput],
     specs: &[Option<&'static PartSpec>],
     members: &[usize],
+    flex_links: Vec<FlexLinkInfo>,
+    extra_diags: Vec<Diagnostic>,
 ) -> EngineAssembly {
-    let body = nodes[members[0]].body;
-    let mut key: u64 = 0xcbf29ce484222325 ^ (body as u64);
+    let mut core_body = nodes[members[0]].body;
+    let mut has_core_body = false;
+    let mut key: u64 = 0xcbf29ce484222325;
     for &i in members {
+        key = (key ^ (nodes[i].body as u64)).wrapping_mul(0x100000001b3);
         for v in nodes[i].pos {
             key = (key ^ (v as u64)).wrapping_mul(0x100000001b3);
         }
@@ -294,6 +484,7 @@ fn build_assembly(
     let mut nozzles = Vec::new();
     let mut comp_ptrs = Vec::with_capacity(members.len());
     let mut part_specs = Vec::with_capacity(members.len());
+    let mut part_voxels = Vec::with_capacity(members.len());
 
     for &i in members {
         let n = &nodes[i];
@@ -301,6 +492,7 @@ fn build_assembly(
         let m = n.mark;
         comp_ptrs.push(n.comp_ptr);
         part_specs.push((n.comp_ptr, s));
+        part_voxels.push((n.body, n.pos));
 
         match s.kind {
             PartKind::Intake => {
@@ -339,6 +531,10 @@ fn build_assembly(
                 }
             }
             PartKind::Combustor => {
+                if !has_core_body || s.size > core_size {
+                    core_body = n.body;
+                    has_core_body = true;
+                }
                 if comb_count == 0 || s.size > core_size {
                     core_size = s.size;
                 }
@@ -370,11 +566,15 @@ fn build_assembly(
                 if !has_reverser && mode == JetNozzleMode::Reverser {
                     mode = style.default_mode();
                 }
+                let off = m.nozzle_offset_m();
+                let width_voxels = s.size.nozzle_width_voxels(m.nozzle_size_extra);
                 nozzles.push(NozzleInfo {
                     node_index: n.index,
                     comp_ptr: n.comp_ptr,
+                    body: n.body,
                     label: style.label(),
                     size: s.size,
+                    width_voxels,
                     is_tvc: false,
                     tvc_style: None,
                     is_2d_tvc: false,
@@ -383,7 +583,11 @@ fn build_assembly(
                     mode,
                     vec_mode: JetVectorMode::Pitch2D,
                     max_angle_deg: 0.0,
-                    exit_offset_y: s.exit_offset[1],
+                    exit_offset_y: SizeClass::nozzle_exit_y_for_width(width_voxels),
+                    offset_m: [off[0] as f64, off[1] as f64, off[2] as f64],
+                    cant_pitch_rad: (m.nozzle_cant_pitch_deg() as f64).to_radians(),
+                    cant_yaw_rad: (m.nozzle_cant_yaw_deg() as f64).to_radians(),
+                    mirror: n.mirror,
                     pos: n.pos,
                     rot: n.rot,
                     exhaust_grid_dir: grid_unit(&n.rot, [0, 1, 0]),
@@ -403,11 +607,15 @@ fn build_assembly(
                         vm
                     }
                 };
+                let off = m.nozzle_offset_m();
+                let width_voxels = s.size.nozzle_width_voxels(m.nozzle_size_extra);
                 nozzles.push(NozzleInfo {
                     node_index: n.index,
                     comp_ptr: n.comp_ptr,
+                    body: n.body,
                     label: style.label(),
                     size: s.size,
+                    width_voxels,
                     is_tvc: true,
                     tvc_style: Some(style),
                     is_2d_tvc: style.is_2d(),
@@ -416,7 +624,11 @@ fn build_assembly(
                     mode: JetNozzleMode::VariableCd,
                     vec_mode,
                     max_angle_deg: m.max_angle_deg() as f64,
-                    exit_offset_y: s.exit_offset[1],
+                    exit_offset_y: SizeClass::nozzle_exit_y_for_width(width_voxels),
+                    offset_m: [off[0] as f64, off[1] as f64, off[2] as f64],
+                    cant_pitch_rad: (m.nozzle_cant_pitch_deg() as f64).to_radians(),
+                    cant_yaw_rad: (m.nozzle_cant_yaw_deg() as f64).to_radians(),
+                    mirror: n.mirror,
                     pos: n.pos,
                     rot: n.rot,
                     exhaust_grid_dir: grid_unit(&n.rot, [0, 1, 0]),
@@ -427,7 +639,7 @@ fn build_assembly(
             PartKind::Duct => duct_count += 1,
             PartKind::Bend => bend_count += 1,
             PartKind::Splitter => splitter_count += 1,
-            PartKind::Adapter => {}
+            PartKind::Adapter | PartKind::FlexDuct => {}
         }
     }
 
@@ -442,7 +654,7 @@ fn build_assembly(
     }
 
     // Topology validation and clear diagnostic messages.
-    let mut diagnostics = Vec::new();
+    let mut diagnostics = extra_diags;
     let total_comp = hp_comp + lp_comp;
     let total_turb = hp_turb + lp_turb;
 
@@ -502,10 +714,12 @@ fn build_assembly(
 
     let valid = !diagnostics.iter().any(|d| d.fatal);
     let primary_nozzle = nozzles.first();
-    let duct_loss = (duct_count as f64 * 0.004
+    let base_duct_loss = (duct_count as f64 * 0.004
         + bend_count as f64 * 0.015
         + splitter_count as f64 * 0.025)
         .min(0.25);
+    let flex_loss: f64 = flex_links.iter().map(|l| l.bench_loss).sum();
+    let duct_loss = (base_duct_loss + flex_loss).min(0.30);
 
     let spec = EngineSpec {
         core_size,
@@ -544,13 +758,18 @@ fn build_assembly(
     let static_spec = spec.predict_static();
     let node_indices: Vec<usize> = members.iter().map(|&i| nodes[i].index).collect();
 
+    let body = core_body;
     EngineAssembly {
         engine_key: key,
         body,
+        core_body,
         node_indices,
         comp_ptrs,
         part_specs,
+        part_voxels,
         nozzles,
+        base_duct_loss,
+        flex_links,
         intake_label,
         intake_pos,
         exhaust_pos,
@@ -567,7 +786,7 @@ mod tests {
     use crate::vehicle::IDENTITY;
 
     fn node(index: usize, def: &str, pos: [i32; 3], rot: [i32; 9], mark: JetMark) -> NodeInput {
-        NodeInput { index, comp_ptr: index + 1000, def: def.into(), pos, rot, body: 0, mark }
+        NodeInput { index, comp_ptr: index + 1000, def: def.into(), pos, rot, body: 0, mirror: 0, mark }
     }
 
     #[test]
@@ -709,5 +928,60 @@ mod tests {
         assert!(msgs.contains(&"No intake"));
         assert!(msgs.contains(&"No combustor"));
         assert!(msgs.contains(&"No exhaust nozzle or PTO"));
+    }
+
+    #[test]
+    fn flex_duct_bridges_subgrid_nozzle_and_enforces_size_and_1to1() {
+        let flip_y = [1, 0, 0, 0, -1, 0, 0, 0, -1];
+        let mut noz_mark = JetMark::default();
+        noz_mark.set_nozzle_off_x(0.125);
+        noz_mark.set_nozzle_cant_pitch(-5.0);
+        let nodes = vec![
+            // Core on body 0: intake (0..1), comp (2..3), comb (4..5), turb (6..7), flex A at (0,8,0) facing +Y.
+            NodeInput { body: 0, ..node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(1, "aj_compressor_3x3", [0, 2, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(2, "aj_combustor_3x3", [0, 4, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(3, "aj_turbine_3x3", [0, 6, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(4, "aj_flex_duct_3x3", [0, 8, 0], IDENTITY, JetMark::default()) },
+            // Subgrid nozzle on body 1: flex B at (2,11,0) facing -Y (flipped so -Y port faces +Y onto nozzle inlet at (2,12,0)).
+            NodeInput { body: 1, ..node(5, "aj_flex_duct_3x3", [2, 11, 0], flip_y, JetMark::default()) },
+            NodeInput { body: 1, ..node(6, "aj_nozzle_var_3x3", [2, 12, 0], IDENTITY, noz_mark) },
+            // Extra unlinked 1x1 flex duct (size mismatch test) and second 3x3 nozzle (1-to-1 test).
+            NodeInput { body: 2, ..node(7, "aj_flex_duct_1x1", [6, 11, 0], flip_y, JetMark::default()) },
+            NodeInput { body: 3, ..node(8, "aj_flex_duct_3x3", [-2, 11, 0], flip_y, JetMark::default()) },
+            NodeInput { body: 3, ..node(9, "aj_nozzle_var_3x3", [-2, 12, 0], IDENTITY, JetMark::default()) },
+        ];
+        let links = [
+            ([0, 8, 0], [2, 11, 0]),  // valid 3x3 <-> 3x3 across bodies 0 and 1
+            ([0, 8, 0], [6, 11, 0]),  // size mismatch 3x3 <-> 1x1
+            ([0, 8, 0], [-2, 11, 0]), // second link on already-used flex A (rejected by 1-to-1)
+        ];
+        let asms = analyze_nodes_with_links(&nodes, &links);
+        let main = asms.iter().find(|a| a.spec.valid).expect("bridged engine should be valid");
+        assert_eq!(main.core_body, 0);
+        assert_eq!(main.nozzles.len(), 1, "1-to-1 rule must block second nozzle without a splitter");
+        assert_eq!(main.nozzles[0].body, 1);
+        assert!((main.nozzles[0].offset_m[0] - 0.125).abs() < 1e-6);
+        assert!((main.nozzles[0].cant_pitch_rad.to_degrees() + 5.0).abs() < 1e-4);
+        assert_eq!(main.flex_links.len(), 1);
+        assert!(main.spec.duct_loss > 0.01);
+        assert!(main.diagnostics.iter().any(|d| d.message.contains("size mismatch")));
+        assert!(main.diagnostics.iter().any(|d| d.message.contains("only 1 Rope link")));
+
+        // Same-direction collars (both IDENTITY, aligned with airflow) must also connect cleanly
+        // with identical low bend loss.
+        let aligned = vec![
+            NodeInput { body: 0, ..node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(1, "aj_compressor_3x3", [0, 2, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(2, "aj_combustor_3x3", [0, 4, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(3, "aj_turbine_3x3", [0, 6, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 0, ..node(4, "aj_flex_duct_3x3", [0, 8, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 1, ..node(5, "aj_flex_duct_3x3", [2, 11, 0], IDENTITY, JetMark::default()) },
+            NodeInput { body: 1, ..node(6, "aj_nozzle_var_3x3", [2, 12, 0], IDENTITY, noz_mark) },
+        ];
+        let asms_aligned = analyze_nodes_with_links(&aligned, &[([0, 8, 0], [2, 11, 0])]);
+        assert_eq!(asms_aligned.len(), 1);
+        assert!(asms_aligned[0].spec.valid);
+        assert!((asms_aligned[0].spec.duct_loss - main.spec.duct_loss).abs() < 1e-6);
     }
 }
