@@ -16,7 +16,8 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::logging::log_line;
 use crate::math::{v3, V3};
-use crate::rotor::bladepose::{game_input, plugin_pitch, unclamped, unit, CyclicFit, Flap, Lean, Pitch};
+use crate::rotor::bladebend::Bend;
+use crate::rotor::bladepose::{blade_ring, game_input, plugin_pitch, unclamped, unit, CyclicFit, Flap, Lean, Pitch};
 use crate::memory::{read_u32_at, read_usize_at, readable};
 use crate::offsets::*;
 
@@ -337,6 +338,29 @@ pub(crate) struct Disc {
 /// A blade's matrices as `mesh1_detour` gets them: this build's and the last.
 type BladePair = ([f64; 16], [f64; 16]);
 
+/// The sharp blade, after posing. Stock disc bands need the width applied separately;
+/// a custom head's bands are already sampled from the widened mesh.
+struct DrawnBlade {
+    matrix: [f64; 16],
+    curve: Option<Arc<Bend>>,
+    width: f64,
+}
+
+pub(crate) unsafe fn capture_blade(def: usize, matrix: &[f64; 16], curve: Option<&Arc<Bend>>, width: f64) {
+    CAPTURE.with(|x| {
+        let mut x = x.borrow_mut();
+        if x.0 == def && x.2.is_none() {
+            let mut matrix = *matrix;
+            for (i, sign) in mirror_signs(def).unwrap_or([1.0; 3]).into_iter().enumerate() {
+                for v in &mut matrix[4 * i..4 * i + 3] {
+                    *v *= sign;
+                }
+            }
+            x.2 = Some(DrawnBlade { matrix, curve: curve.cloned(), width });
+        }
+    });
+}
+
 /// The discs by part, from the latest frame builds (update thread), drawn by `fx::draw`.
 static DISCS: LazyLock<Mutex<HashMap<usize, Disc>>> = LazyLock::new(Default::default);
 /// Largest move (mm) of a disc's hub within its body between frame builds since the last log: 0
@@ -374,9 +398,9 @@ fn max_blade_gap(total: u32, mask: u32) -> f64 {
 /// From the first blade's matrices (`captured[0]`: this build, the last; `mesh1_detour`): where the
 /// disc is and how it turns; the other blades drawn (`captured`) tell which of `total` slots are
 /// on. `up`: the part's y (the blade mesh's +y) in the world, or the plane the tips ride in when
-/// the blades flap, and `cone` their coning toward it (rad).
+/// the blades flap. The sharp blade's pose supplies both the grip turn and elastic bow.
 #[allow(clippy::too_many_arguments)]
-fn note_disc(comp: usize, captured: &[BladePair], up: V3, cone: f64, shape: &DiscShape, active: u32, total: u32, paint: [u32; 3], forced: bool, fade: f32, sweep: f64) {
+fn note_disc(comp: usize, captured: &[BladePair], up: V3, blade: Option<&DrawnBlade>, shape: &DiscShape, active: u32, total: u32, paint: [u32; 3], forced: bool, fade: f32, sweep: f64) {
     let Some((ba, bb)) = captured.first() else { return };
     let body = unsafe { read_usize_at(comp + 0x28) };
     // The poses the blade matrices were made from (submit: matA = `body+0x2C8` · `vehicle+0x190`,
@@ -412,37 +436,51 @@ fn note_disc(comp: usize, captured: &[BladePair], up: V3, cone: f64, shape: &Dis
     // Ring normals in the blade's own frame (across, up, along the turn): the same at every angle.
     let e1 = (-row(ba, 0) - up * (-row(ba, 0)).dot(up)).norm();
     let e3 = up.cross(e1);
-    let rot = [0, 1, 2].map(|i| row(ba, i).norm());
+    let matrix = blade.map_or(ba, |b| &b.matrix);
+    let curve = blade.and_then(|b| b.curve.as_deref());
+    let width = blade.map_or(1.0, |b| b.width);
+    let axes = [0, 1, 2].map(|i| row(matrix, i).norm());
+    let scale = row(matrix, 0).len().max(1e-6);
+    let offset = (row(matrix, 3) - cur) * (1.0 / scale);
     let lin = |c: u32| {
         let b = c.to_le_bytes();
         [b[0], b[1], b[2]].map(|v| (v as f32 / 255.0).powf(2.2))
     };
     let paint = paint.map(lin);
     let n = crate::defs::DISC_BANDS;
-    // Each ring's blade section as a plate: its chord from the mesh's own footprint and face angle,
-    // turned to the drawn pitch (`ba` is the game's, before `mesh1_detour` lays it flat).
-    let tip = shape.0.max(1e-3);
+    // Each ring is a section of the same arc-length trace as the drawn blade. Project the
+    // shortened tip onto the disc and express heights and section dimensions in those radii.
+    let radius = curve.map_or(shape.0, Bend::radius).max(1e-3);
+    let tip = (offset + blade_ring(curve, radius, axes).0).reject(up).len().max(1e-3);
+    let mut frames = [axes; crate::defs::DISC_BANDS];
+    let section_normal = |normal: [f32; 3]| v3(normal[0] as f64 * width, normal[1] as f64, normal[2] as f64).norm();
     let mut slabs = [[0.0f32; 4]; crate::defs::DISC_BANDS];
     let mut cover = [0.0f32; crate::defs::DISC_BANDS];
     let mut slab = (f32::MAX, f32::MIN);
     for k in 0..n {
         let (Some(top), Some(bottom)) = (shape.1[0].get(k), shape.1[1].get(k)) else { continue };
         let r = (k as f64 + 0.5) / n as f64;
-        let footprint = std::f64::consts::TAU * r * top.cover.max(bottom.cover) as f64;
+        let footprint = std::f64::consts::TAU * r * top.cover.max(bottom.cover) as f64 * width * shape.0 / tip;
         if footprint <= 0.0 {
             continue;
         }
-        let face = v3(top.normal[0] as f64, top.normal[1] as f64, top.normal[2] as f64);
+        // The bands are equally spaced in projected radius, not arc length. Correct the
+        // station for the small radial contraction from bending and the offset of the grip.
+        let station = r * radius;
+        let projected = (offset + blade_ring(curve, station, axes).0).reject(up).len();
+        let (centre, rot) = blade_ring(curve, station + (r * tip - projected), axes);
+        frames[k] = rot;
+        let face = section_normal(top.normal);
         let cos_a = if face.len() > 0.5 { face.y.abs().max(0.2) } else { 1.0 };
-        let thick = ((top.height - bottom.height).max(0.0) as f64 / tip) * cos_a;
+        let thick = ((top.height - bottom.height).max(0.0) as f64 * width / tip) * cos_a;
         let chord = footprint / cos_a;
         let drawn = rot[0] * face.x + rot[1] * face.y + rot[2] * face.z;
         let cos_d = if face.len() > 0.5 { drawn.dot(up).abs().min(1.0) } else { 1.0 };
         let sin_d = (1.0 - cos_d * cos_d).sqrt();
         cover[k] = ((chord * cos_d + thick * sin_d) / (std::f64::consts::TAU * r)) as f32;
         let depth = (chord * sin_d + thick * cos_d).max(0.002);
-        // Coned blades: each ring as high as the blade there.
-        let mid = (rot[1] * (0.5 * (top.height + bottom.height)) as f64 + rot[2] * top.across as f64).dot(up) / tip + r * cone.tan();
+        let section = rot[1] * (0.5 * (top.height + bottom.height)) as f64 + rot[2] * top.across as f64;
+        let mid = (offset + centre + section * width).dot(up) / tip;
         slabs[k] = [depth as f32, mid as f32, 0.0, 0.0];
         slab = (slab.0.min((mid - 0.75 * depth) as f32), slab.1.max((mid + 0.75 * depth) as f32));
     }
@@ -455,7 +493,9 @@ fn note_disc(comp: usize, captured: &[BladePair], up: V3, cone: f64, shape: &Dis
         for (k, b) in bands.iter().enumerate().take(crate::defs::DISC_BANDS) {
             let rgb: [f32; 3] = if forced { paint[0] } else { std::array::from_fn(|c| b.rgb[c] + (0..3).map(|s| b.paint[s] * paint[s][c]).sum::<f32>()) };
             rings[k] = [rgb[0], rgb[1], rgb[2], cover[k]];
-            let n = rot[0] * b.normal[0] as f64 + rot[1] * b.normal[1] as f64 + rot[2] * b.normal[2] as f64;
+            let rot = frames[k];
+            let normal = section_normal(b.normal);
+            let n = rot[0] * normal.x + rot[1] * normal.y + rot[2] * normal.z;
             normals[k] = [n.dot(e1) as f32, n.dot(up) as f32, n.dot(e3) as f32, 0.0];
         }
         (rings, normals)
@@ -476,7 +516,7 @@ fn note_disc(comp: usize, captured: &[BladePair], up: V3, cone: f64, shape: &Dis
         mask: rot_mask as u8,
         total_blades: total as u8,
         fade,
-        radius: shape.0 * row(ba, 0).len(),
+        radius: tip * scale,
         rings: [r0, r1],
         normals: [n0, n1],
         slabs,
@@ -638,7 +678,7 @@ fn wrap_pi(a: f64) -> f64 {
     (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
 }
 
-/// After a prop tick (sim thread): `true_step` = this tick's real blade travel (any wrap), rad.
+/// After a prop tick (sim thread): `true_step` = this tick's unwrapped real blade travel, rad.
 pub(crate) unsafe fn track_hinge(comp: usize, true_step: f64) {
     let hinge = read_usize_at(comp + OFF_PROP_HINGE);
     let def = read_usize_at(comp + 0x58);
@@ -656,11 +696,13 @@ pub(crate) unsafe fn track_hinge(comp: usize, true_step: f64) {
     let dh = wrap_pi(h - e.0);
     e.0 = h;
     if dh.abs() > 1e-6 && true_step.is_finite() {
-        e.1 = (e.1 + dh.signum() * wrap_pi(true_step).abs() - dh).rem_euclid(std::f64::consts::TAU);
+        e.1 = (e.1 + dh.signum() * true_step.abs() - dh).rem_euclid(std::f64::consts::TAU);
         // The model turns the way comp+0x148 does (part frame, before the part's own mirroring).
-        let against = dh.signum() != wrap_pi(true_step).signum();
+        // Use unwrapped `true_step` so >30 rev/s (>π rad/tick) never aliases backwards, and ignore
+        // hinge steps near Nyquist where `wrap_pi(dh)` itself could alias.
+        let against = dh.signum() != true_step.signum();
         // Spin-up and spin-down jitter: switch only after half a second of steady turning.
-        e.3 = if against != e.2 && dh.abs() > 0.01 && wrap_pi(true_step).abs() > 0.01 { e.3 + 1 } else { 0 };
+        e.3 = if against != e.2 && dh.abs() > 0.01 && dh.abs() < 2.5 && true_step.abs() > 0.01 { e.3 + 1 } else { 0 };
         if e.3 >= 30 {
             (e.2, e.3) = (against, 0);
             log_line(&format!("rotor {comp:#x}: hinge turns {} the shaft speed's spin; the model follows the hinge", if against { "against" } else { "with" }));
@@ -669,7 +711,7 @@ pub(crate) unsafe fn track_hinge(comp: usize, true_step: f64) {
     // The hinge keeps up (slow, or stopped): drift the drawn blades back onto it. Before (2026-12)
     // the extra a fast spin left stayed for good, and a stopped rotor's blades were drawn turned
     // away from their collision.
-    let ts = if true_step.is_finite() { wrap_pi(true_step).abs() } else { 0.0 };
+    let ts = if true_step.is_finite() { true_step.abs() } else { 0.0 };
     if (dh.abs() - ts).abs() <= 0.1 * dh.abs().max(ts) + 1e-4 {
         let x = wrap_pi(e.1);
         e.1 = (x - x.signum() * x.abs().min((HINGE_CATCH_UP.0 * ts).max(HINGE_CATCH_UP.1))).rem_euclid(std::f64::consts::TAU);
@@ -726,9 +768,8 @@ thread_local! {
     /// them read as a turbine of a hundred blades; nearer the disc plane they shade more alike
     /// and merge into one disc (`FLAT_PITCH`).
     static CHECKED_VIEW: Cell<usize> = const { Cell::new(0) };
-    /// While a part draws for its disc: its definition and its first blade's matrix translation
-    /// (this frame's, the previous frame's) and scale, taken in `mesh1_detour`.
-    static CAPTURE: RefCell<(usize, Vec<BladePair>)> = const { RefCell::new((0, Vec::new())) };
+    /// Definition, stock blade slots for phase and the first posed blade for the ring profile.
+    static CAPTURE: RefCell<(usize, Vec<BladePair>, Option<DrawnBlade>)> = const { RefCell::new((0, Vec::new(), None)) };
     static FLAT: Cell<(usize, f64, [f64; 3], [f64; 3])> = const { Cell::new((0, 0.0, [0.0; 3], [0.0; 3])) };
     /// While a rotor with a tilted mast draws: its definition and the lean for each matrix (this
     /// frame's, the last), for the hub (`mesh0_detour`) and the blades (`mesh1_detour`).
@@ -1062,19 +1103,27 @@ unsafe fn mesh1_inner(orig: Mesh1Draw, def: usize, q: usize, ma: usize, mb: usiz
     // Flapping blades (`flexing`): coned and in the tip-path plane, after everything else.
     let flex = FLEX.with(|x| x.get());
     let flex = flex.1.filter(|_| flex.0 == def && def != 0);
-    let (widen, pitch) = (d == def && w != 1.0, pd == def);
-    // Bent blades (`bentblades`): the copy nearest the bend, the hub turning them through the rest.
-    let bent = flex.and_then(|f| crate::rotor::bentblades::pick(def, f.bend).map(|(block, angle)| (block, f.sy * angle)));
-    let flex = flex.map(|f| match bent {
-        Some((_, rise)) => BladeFlex { a: Flap { cone: f.a.cone - rise, ..f.a }, b: Flap { cone: f.b.cone - rise, ..f.b }, ..f },
+    // A modelled head draws its own blades: the game's are read for pitch only.
+    let headed = crate::rotor::hubdraw::active(def);
+    let width = if d == def { w } else { 1.0 };
+    let bent = flex.filter(|_| !headed).and_then(|f| crate::rotor::bentblades::pick(def, f.bend, width));
+    // Only straight meshes can take a width scale after posing. Bent copies bake it into
+    // each section and the hub turns through just the remaining angle.
+    let (widen, pitch) = (width != 1.0 && bent.is_none(), pd == def);
+    let flex = flex.map(|f| match &bent {
+        Some((_, angle, _)) => {
+            let rise = f.sy * angle;
+            BladeFlex { a: Flap { cone: f.a.cone - rise, ..f.a }, b: Flap { cone: f.b.cone - rise, ..f.b }, ..f }
+        }
         None => f,
     });
-    // A modelled head draws its own blades (`hubdraw::draw_hub`): the game's are read, not drawn.
-    let headed = crate::rotor::hubdraw::active(def);
-    let draw = |a: usize, b: usize| match bent.filter(|_| !headed).and_then(|(block, _)| crate::rotor::bentblades::with_variant(def, block, |v| orig(v, q, a, b, a5, a6, a7, a8, a9))) {
-        Some(r) => r,
-        None if headed => 0,
-        None => orig(def, q, a, b, a5, a6, a7, a8, a9),
+    let draw = |a: usize, b: usize| {
+        if headed {
+            return 0;
+        }
+        capture_blade(def, &read(a), bent.as_ref().map(|b| &b.2), width);
+        bent.as_ref().and_then(|(block, _, _)| crate::rotor::bentblades::with_variant(def, *block, |v| orig(v, q, a, b, a5, a6, a7, a8, a9)))
+            .unwrap_or_else(|| orig(def, q, a, b, a5, a6, a7, a8, a9))
     };
     // Other parts' meshes (14 callers): straight through, no memory checks.
     if !(tilt.is_some() || flex.is_some() || widen || pitch || flat > 0.0) || !readable(ma, 128) || !readable(mb, 128) {
@@ -1192,7 +1241,7 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
         let active = mask.count_ones();
         let full = (0.9 * max_blade_gap(total, mask)).min(DISC_FULL_SWEEP);
         let t = ((sweep - MIN_SWEEP) / (full - MIN_SWEEP)).clamp(0.0, 1.0);
-        CAPTURE.with(|x| *x.borrow_mut() = (def, Vec::new()));
+        CAPTURE.with(|x| *x.borrow_mut() = (def, Vec::new(), None));
         let (ra, rb) = ka_kb(&m_a, &m_b, axis, phi);
         let r = if t >= 1.0 {
             let keep = MAGIC | new_slot(Slot { blade, base, colours }) << 8;
@@ -1200,7 +1249,7 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
         } else {
             orig(c, q, ra.as_ptr() as usize, rb.as_ptr() as usize, a5, a6, a7, a8, a9, a10)
         };
-        let captured = CAPTURE.with(|x| std::mem::take(&mut *x.borrow_mut()).1);
+        let (_, captured, drawn) = CAPTURE.with(|x| std::mem::take(&mut *x.borrow_mut()));
         if active == 0 {
             DISCS.lock().unwrap_or_else(|p| p.into_inner()).remove(&c);
         } else if !captured.is_empty() {
@@ -1210,11 +1259,8 @@ unsafe fn draw_part(c: usize, q: usize, ma: usize, mb: usize, a5: usize, a6: usi
                 up = la.dir(up);
             }
             let flex = FLEX.with(|x| x.get());
-            let (up, cone) = match flex.1.filter(|_| flex.0 == def) {
-                Some(f) => (f.a.disc, f.a.cone),
-                None => (up, 0.0),
-            };
-            note_disc(c, &captured, v3(up[0], up[1], up[2]).norm(), cone, &shape, active, total, colours, a8 & 0xFF != 0, t as f32, sweep);
+            let up = flex.1.filter(|_| flex.0 == def).map_or(up, |f| f.a.disc);
+            note_disc(c, &captured, v3(up[0], up[1], up[2]).norm(), drawn.as_ref(), &shape, active, total, colours, a8 & 0xFF != 0, t as f32, sweep);
         }
         return r;
     }

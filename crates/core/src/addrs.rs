@@ -68,6 +68,7 @@ pub struct Resolved {
     pub rudder_draw: Option<usize>,
     pub body_draw_dynamic: Option<usize>,
     pub body_draw_pipes: Option<usize>,
+    pub lua_world_draw: Option<usize>,
     pub depth_chunk_draw_item: Option<usize>,
     pub net_client_connect: Option<usize>,
     pub queue_activate: Option<usize>,
@@ -115,6 +116,9 @@ pub struct Resolved {
     pub dropdown_select: Option<usize>,
     pub panel_reset: Option<usize>,
     pub panel_show: Option<usize>,
+    pub category_name: Option<usize>,
+    pub chooser_sort_layout: Option<usize>,
+    pub chooser_cat_layout: Option<usize>,
     pub help_popup_add: Option<usize>,
     pub help_popup_set_shown: Option<usize>,
 
@@ -228,6 +232,9 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("camera_step", "48 8B C4 F3 0F 11 50 18 53 57 41 56 48 81 EC E0 00 00 00"),
     ("camera_sync", "4C 8B DC 55 56 57 41 54 49 8D 6B A1 48 81 EC C8 00 00 00"),
     ("capsule_tooltip", "48 89 4C 24 08 48 83 EC 18 0F 28 E3 48 8B D1 C7 44 24 28 00 00 00 00"),
+    ("category_name", "48 89 4C 24 08 53 48 83 EC 30 48 8B D9 45 33 C0 44 89 44 24 20 83 FA 0F 0F 87 ?? ?? 00 00 48 63"),
+    ("chooser_cat_layout", "48 8B C4 48 89 58 10 44 88 40 18 55 56 57 41 54 41 55 41 56 41 57 48 8D 68 A1 48 81 EC A0 00 00"),
+    ("chooser_sort_layout", "48 89 5C 24 10 48 89 74 24 18 48 89 7C 24 20 55 48 8B EC 48 83 EC 70 41 0F B6 F8 48 8B F2 48 8B"),
     ("component_lua_registrar", "48 89 5C 24 10 48 89 74 24 18 55 57 41 56 48 8D AC 24 50 FC FF FF 48 81 EC B0 04 00 00 48 8B 05"),
     ("chunk_draw", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 48 8B 41 40"),
     ("chunk_pass_a_fn", "48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D A8 48 FE FF FF 48 81 EC 78 02 00 00 0F 29 70 A8 0F 29 78 98 44 0F 29 40 88 44 0F 29 88 78 FF FF FF 44 0F 29 90 68 FF FF FF"),
@@ -261,6 +268,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("icon_find", "48 89 5C 24 08 48 89 6C 24 18 48 89 74 24 20 48 89 54 24 10 57 41 54 41 55 41 56 41 57 48 83 EC 20 48 8B FA 33 DB 8B A9 70 01 00 00"),
     ("key_event", "48 8B C4 4C 89 48 20 4C 89 40 18 48 89 50 10 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 98"),
     ("lua_arg_slot", "4C 8B 49 20 4C 8B C1 85 D2 7E 18 48 63 C2 48 C1 E0 04 49 03 01 48 3B 41 10 72 07 48 8D 05 ?? ?? ?? ?? C3 B9 D8 B9 F0 FF"),
+    ("lua_world_draw", "48 89 5C 24 10 48 89 7C 24 18 55 41 56 41 57 48 8B EC 48 83 EC 50 48 8B D9 48 89 91 40 03 00 00"),
     ("make_action", "48 89 5C 24 08 48 89 74 24 10 57 48 81 EC 80 00 00 00 0F 29 74 24 70 0F 29 7C 24 60"),
     ("make_toggle", "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 57 48 81 EC 90 00 00 00 0F 29 70 E8 0F 29 78 D8"),
     ("matrix_interp", "4C 8B DC 53 56 57 48 81 EC F0 00 00 00 41 0F 29 73 D8"),
@@ -481,6 +489,7 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.icon_find = uniq("icon_find", &mut record);
     r.key_event = uniq("key_event", &mut record);
     r.lua_arg_slot = uniq("lua_arg_slot", &mut record);
+    r.lua_world_draw = uniq("lua_world_draw", &mut record);
     r.make_action = uniq("make_action", &mut record);
     r.make_toggle = uniq("make_toggle", &mut record);
     r.matrix_interp = uniq("matrix_interp", &mut record);
@@ -493,6 +502,9 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     r.op_new = uniq("op_new", &mut record);
     r.panel_reset = uniq("panel_reset", &mut record);
     r.panel_show = uniq("panel_show", &mut record);
+    r.category_name = uniq("category_name", &mut record);
+    r.chooser_cat_layout = uniq("chooser_cat_layout", &mut record);
+    r.chooser_sort_layout = uniq("chooser_sort_layout", &mut record);
     r.place = uniq("place", &mut record);
     r.player_health = uniq("player_health", &mut record);
     r.player_spawn = uniq("player_spawn", &mut record);
@@ -815,6 +827,10 @@ mod tests {
             assert_eq!(r.mm_audio_stop_3d, Some(0x20bad0));
             assert_eq!(r.sfx_emitter_3d_create, Some(0x2eef20));
             assert_eq!(r.sfx_emitter_3d_update, Some(0x2ee500));
+            assert_eq!(r.category_name, Some(0x388fc0));
+            assert_eq!(r.chooser_cat_layout, Some(0x6718f0));
+            assert_eq!(r.chooser_sort_layout, Some(0x671370));
+            assert_eq!(r.lua_world_draw, Some(0x39e1e0));
             return;
         }
         assert_eq!(r.sim_state_vtable, Some(0xbcb868));
@@ -871,5 +887,6 @@ mod tests {
         assert_eq!(r.lua_string_alloc, Some(0x184cc0));
         assert_eq!(r.lua_string_fill, Some(0xa50460));
         assert_eq!(r.lua_register_table, Some(0x244f80));
+        assert_eq!(r.lua_world_draw, Some(0x33a300));
     }
 }

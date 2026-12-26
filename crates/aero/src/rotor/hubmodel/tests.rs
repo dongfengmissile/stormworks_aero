@@ -77,6 +77,55 @@ fn links_keep_their_length() {
 }
 
 #[test]
+fn custom_head_width_does_not_scale_the_bent_tip() {
+    let sub0 = bladebend::Sub { first: 0, count: 0, flags: [0; 2], aabb: [0.0; 6], tail: Vec::new() };
+    for look in [Look::Teetering, Look::Hinged, Look::Hingeless] {
+        let fit = Fit { scale: 1.4, ..fit(2) };
+        for width in [0.25, 0.5, 1.0, 1.5, 2.0] {
+            let kit = build(look, fit.widened(width));
+            let blade = blade::make(&kit, 0.2, &sub0).unwrap();
+            let span = bladebend::span_of(&blade).unwrap();
+            for bend in [-0.06, 0.1] {
+                let curve = bladebend::Bend::new(span, bladebend::lift_for(span, bend));
+                let (x, y, _) = curve.centre(span.root + span.len);
+                let tip = kit.fit.blade_scale().p([x, y, 0.0]);
+                assert!((tip[1].atan2(-tip[0]) - bend).abs() < 1e-9, "{look:?} width {width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn teetering_blades_sag_from_the_grips_at_rest() {
+    use crate::physics::prop::{Hub, Prop};
+    let rotor = Prop { radius: 4.1, hub: 0.3, chord: 0.25, blades: 2, foil: 4, propeller: false, tail_rotor: false, delta3: 0.0, hub_type: Some(Hub::Teetering), stiffness: 1.0 };
+    let cone = rotor.coning(0.0, 0.0, 9.81);
+    let bend = rotor.bend_of(cone);
+    let kit = build(Look::Teetering, fit(2));
+    let (placed, _) = pose(&kit, &Input { cone, bend, ..Input::default() });
+    assert!((cone.to_degrees() - 1.0).abs() < 1e-9);
+    for p in placed.iter().filter(|p| matches!(p.piece, Piece::Blade(_))) {
+        let grip = p.xf.d([-1.0, 0.0, 0.0])[1].asin();
+        assert!((p.bend.to_degrees() + 1.5).abs() < 1e-9 && (p.bend - bend).abs() < 1e-9);
+        assert!((grip + p.bend - cone).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn hingeless_cyclic_flexes_the_root_not_the_whole_span() {
+    let fit = fit(4);
+    let kit = build(Look::Hingeless, fit);
+    for tilt in [-0.29_f64, 0.29] {
+        let inp = Input { disc: [tilt.sin(), tilt.cos(), 0.0], cone: 0.04, bend: 0.04, ..Input::default() };
+        let (placed, _) = pose(&kit, &inp);
+        let b = placed.iter().find(|p| p.piece == Piece::Blade(0)).unwrap();
+        assert_eq!(b.bend, inp.cone);
+        let tip = b.xf.p([-fit.radius, 0.0, 0.0]);
+        assert!(((tip[1] - fit.height).atan2(-tip[0]) - tilt).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn no_setting_draws_the_default_hub() {
     use crate::physics::prop::Hub;
     assert_eq!(Look::of(None, 2), Look::Hingeless);
@@ -119,9 +168,8 @@ fn blades_fit_their_grips_and_fly_the_models_twist() {
                     let (fit, g) = (kit.fit, kit.grip);
                     let m = blade::make(&kit, chord, &sub0).unwrap();
                     let s = fit.blade_scale();
-                    let (sx, sw) = (fit.scale, fit.scale * fit.width);
                     let pts: Vec<V3> = m.verts.iter().map(|v| s.p(v.pos.map(|c| c as f64))).collect();
-                    let nrm: Vec<V3> = m.verts.iter().map(|v| unit_or([v.normal[0] as f64 / sx, v.normal[1] as f64 / sw, v.normal[2] as f64 / sw], Y)).collect();
+                    let nrm: Vec<V3> = m.verts.iter().map(|v| v.normal.map(f64::from)).collect();
                     let tag = format!("{rig} {look:?} {n} w{w}");
                     let flipped = m
                         .indices

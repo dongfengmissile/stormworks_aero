@@ -153,6 +153,16 @@ impl Flap {
     }
 }
 
+/// Centre and section axes at a blur ring, in the sharp blade's drawn frame. The draw matrix
+/// already contains the grip angle, cyclic flap and any turn left over from the bend levels.
+pub fn blade_ring(curve: Option<&super::bladebend::Bend>, r: f64, axes: [V3; 3]) -> (V3, [V3; 3]) {
+    let Some(curve) = curve else { return (axes[0] * -r, axes) };
+    let (x, y, angle) = curve.centre(r);
+    let (sn, cs) = angle.sin_cos();
+    let [a, b, c] = axes;
+    (a * x + b * y, [a * cs + b * sn, b * cs - a * sn, c])
+}
+
 /// A flown part's pitch inputs while it draws (`pitched`): collective (blade pitch setting plus
 /// the live input, unclamped, as the game sums them) and the size of the cyclic input.
 #[derive(Clone, Copy)]

@@ -170,6 +170,7 @@ pub(crate) fn poll_host_link() {
         if !matches!(role, Role::Client(_)) {
             NET_STREAM.lock().unwrap_or_else(|p| p.into_inner()).clear();
             NET_FLEX.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            crate::modjet::net::clear_remote();
         }
         link.hellos = 0;
         log_line(&match role {
@@ -180,9 +181,17 @@ pub(crate) fn poll_host_link() {
         link.role = role;
     }
     let state = host_state();
-    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::pilot::gload::CAP_GLOAD, CAP_FLEX]);
+    let p = link.sync.poll(&mut stormworks_core::steamnet::Channel(SYNC_CHANNEL), role, now, &state, &[CAP_MOTION, crate::pilot::gload::CAP_GLOAD, CAP_FLEX, crate::modjet::net::CAP_MODJET, crate::modjet::net::CAP_MODJET_V2]);
     let motion = if role == Role::Host { link.sync.clients_with(CAP_MOTION) } else { Vec::new() };
     let flex_clients = if role == Role::Host { link.sync.clients_with(CAP_FLEX) } else { Vec::new() };
+    let modjet_clients = if role == Role::Host {
+        let v2 = link.sync.clients_with(crate::modjet::net::CAP_MODJET_V2);
+        let mut legacy = link.sync.clients_with(crate::modjet::net::CAP_MODJET);
+        legacy.retain(|id| !v2.contains(id));
+        (legacy, v2)
+    } else {
+        Default::default()
+    };
     for c in &p.new_clients {
         log_line(&format!(
             "host link: client {c} has the plugin; flight settings sent{}",
@@ -191,6 +200,7 @@ pub(crate) fn poll_host_link() {
     }
     *MOTION_TO.lock().unwrap_or_else(|p| p.into_inner()) = motion;
     *FLEX_TO.lock().unwrap_or_else(|p| p.into_inner()) = flex_clients;
+    *crate::modjet::net::SEND_TO.lock().unwrap_or_else(|p| p.into_inner()) = modjet_clients;
     *crate::pilot::gload::SEND_TO.lock().unwrap_or_else(|p| p.into_inner()) = if role == Role::Host { link.sync.clients_with(crate::pilot::gload::CAP_GLOAD) } else { Vec::new() };
     if p.broadcast > 0 {
         log_line(&format!("host link: sent updated flight settings to {} clients", p.broadcast));

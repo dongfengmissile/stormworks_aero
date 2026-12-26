@@ -11,6 +11,7 @@
 /// The effects' shaders (public for tools/wingsim, which draws them outside the game).
 pub mod dust;
 pub mod glsl;
+pub mod jet_plume;
 pub mod mach;
 pub mod wing;
 #[cfg(windows)]
@@ -34,6 +35,9 @@ pub static MACH_CLOUDS: AtomicBool = AtomicBool::new(true);
 
 /// Display switch: dust and spray raised by rotor wash (`fx::dust`).
 pub static DUST: AtomicBool = AtomicBool::new(true);
+
+/// Display switch: refraction through hot jet exhaust.
+pub static HEAT_HAZE: AtomicBool = AtomicBool::new(true);
 
 /// The effects take the air as at most this humid: wetter, the condensation looks overdone.
 pub const MAX_RH: f64 = 0.7;

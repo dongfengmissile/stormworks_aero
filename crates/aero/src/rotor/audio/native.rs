@@ -91,9 +91,30 @@ impl Api {
     }
 
     #[cfg(windows)]
-    pub(super) fn initialized(&self) -> bool {
+    pub(crate) fn initialized(&self) -> bool {
         // The channel count is zero until the audio engine has been constructed.
         unsafe { crate::memory::read_u32_at(self.channels) != 0 }
+    }
+
+    pub(crate) fn register_ogg(&self, name_nul: &mut [u8], data: &[u8]) -> Option<usize> {
+        let template = DescriptorTemplate::new(name_nul);
+        let mut buf = Buffer::default();
+        unsafe {
+            (self.resize)(&mut buf, data.len() as u32);
+            if buf.ptr.is_null() || buf.size as usize != data.len() {
+                (self.resize)(&mut buf, 0);
+                return None;
+            }
+            ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr, data.len());
+            let desc = (self.add)(&template, &mut buf);
+            if !buf.ptr.is_null() {
+                (self.resize)(&mut buf, 0);
+            }
+            if desc.is_null() {
+                return None;
+            }
+            Some(desc as usize)
+        }
     }
 
     pub(super) fn register(&self) -> Option<[[usize; 2]; 4]> {
@@ -108,31 +129,14 @@ impl Api {
                 let data: &[u8] = &owned;
                 let mut name = *b"aero_rotor_0.ogg\0";
                 name[11] += (2 * i + j) as u8;
-                let template = DescriptorTemplate::new(&mut name);
-                let mut buf = Buffer::default();
-                unsafe {
-                    (self.resize)(&mut buf, data.len() as u32);
-                    if buf.ptr.is_null() || buf.size as usize != data.len() {
-                        (self.resize)(&mut buf, 0);
-                        return None;
-                    }
-                    ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr, data.len());
-                    let desc = (self.add)(&template, &mut buf);
-                    if !buf.ptr.is_null() {
-                        (self.resize)(&mut buf, 0);
-                    }
-                    if desc.is_null() {
-                        return None;
-                    }
-                    descriptors[i][j] = desc as usize;
-                }
+                descriptors[i][j] = self.register_ogg(&mut name, data)?;
             }
         }
         Some(descriptors)
     }
 }
 
-pub(super) struct Voice {
+pub(crate) struct Voice {
     api: &'static Api,
     handle: Handle,
     pos: Point,
@@ -145,18 +149,22 @@ unsafe impl Send for Voice {}
 
 impl Voice {
     pub(super) fn start(api: &'static Api, desc: usize, pos: Point, pitch: f32) -> Option<Self> {
+        Self::start_spatial(api, desc, pos, pitch, INNER, SPREAD, OUTER)
+    }
+
+    pub(crate) fn start_spatial(api: &'static Api, desc: usize, pos: Point, pitch: f32, inner: f32, spread: f32, outer: f32) -> Option<Self> {
         let mut handle = ptr::null_mut();
         unsafe {
             (api.play)(&mut handle, desc as Handle, 0, &pos, &[0.0; 3], 0.0, pitch);
             if handle.is_null() {
                 return None;
             }
-            (api.spatial)(&mut handle, INNER, SPREAD, OUTER, 0);
+            (api.spatial)(&mut handle, inner, spread, outer, 0);
         }
         Some(Self { api, handle, pos, volume: 0.0, pitch })
     }
 
-    pub(super) fn update(&mut self, pos: Point, volume: f32, pitch: f32) {
+    pub(crate) fn update(&mut self, pos: Point, volume: f32, pitch: f32) {
         if (self.volume - volume).abs() <= 0.0005 && (self.pitch - pitch).abs() <= 0.0005 && super::distance_sq(self.pos, pos) <= 0.0001 {
             return;
         }

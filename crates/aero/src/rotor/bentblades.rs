@@ -62,6 +62,7 @@ const PIECES: usize = 24;
 struct Level {
     /// The tip's angle above the unbent blade, rad (`bladebend::tip_angle`).
     angle: f64,
+    curve: Arc<bladebend::Bend>,
     /// The block: a stand-in definition whose mesh_1 object is the copy.
     block: usize,
     ready: AtomicBool,
@@ -70,6 +71,9 @@ struct Level {
 struct Bent {
     evq: usize,
     levels: Vec<Level>,
+    cut: Mesh,
+    /// Non-stock widths, keyed by bend level and hundredths of the stock chord.
+    widened: Mutex<HashMap<(usize, u8), usize>>,
 }
 
 /// By base definition (`*variant`), for the world that loaded it.
@@ -202,12 +206,13 @@ unsafe fn build(def: usize, evq: usize) {
     let mut levels = Vec::with_capacity(LEVELS_DEG.len());
     for deg in LEVELS_DEG {
         let lift = bladebend::lift_for(span, deg.to_radians());
-        let Some(file) = bladebend::write(&bladebend::bend(&cut, span, lift)) else { continue };
+        let curve = Arc::new(bladebend::Bend::new(span, lift));
+        let Some(file) = bladebend::write(&curve.mesh(&cut, 1.0)) else { continue };
         let block = load_block(&file, evq);
-        levels.push(Level { angle: bladebend::tip_angle(span, lift), block, ready: AtomicBool::new(false) });
+        levels.push(Level { angle: deg.to_radians(), curve, block, ready: AtomicBool::new(false) });
     }
     log_line(&format!("bent blades: def {def:#x}: {} levels, {} -> {} vertices, span {:.2} m", levels.len(), mesh.verts.len(), cut.verts.len(), span.len));
-    table().insert(def, Arc::new(Bent { evq, levels }));
+    table().insert(def, Arc::new(Bent { evq, levels, cut, widened: Mutex::default() }));
 }
 
 /// The copy's GPU mesh is up (the dispatcher reads these without null checks).
@@ -221,16 +226,35 @@ pub(crate) unsafe fn uploaded(obj: usize) -> bool {
 }
 
 /// The copy to draw for a blade of definition variant `variant` that should bend `want` rad
-/// (toward its mesh +y): its block and the angle it bends; None to draw the game's own mesh.
-pub(crate) unsafe fn pick(variant: usize, want: f64) -> Option<(usize, f64)> {
+/// (toward its mesh +y). Called on the update thread, the resource queue's producer.
+/// The returned block includes the width; None leaves the game's straight blade to be scaled.
+pub(crate) unsafe fn pick(variant: usize, want: f64, width: f64) -> Option<(usize, f64, Arc<bladebend::Bend>)> {
     if !want.is_finite() || !readable(variant, 8) {
         return None;
     }
     let def = read_usize_at(variant);
     let bent = table().get(&def).cloned()?;
-    let l = bent.levels.iter().min_by(|a, b| (a.angle - want).abs().total_cmp(&(b.angle - want).abs()))?;
+    let (index, l) = bent.levels.iter().enumerate().min_by(|(_, a), (_, b)| (a.angle - want).abs().total_cmp(&(b.angle - want).abs()))?;
     if want.abs() <= (l.angle - want).abs() || !readable(def + OFF_DEF_MESH1, MESH_OBJ_LEN) || read_usize_at(def + OFF_DEF_MESH1 + OBJ_EVQ) != bent.evq {
         return None;
+    }
+    let w = (width * 100.0).round() as u8;
+    if w != 100 {
+        // Only upload variants actually drawn. Like head kits, these blocks outlive draw items;
+        // cap the cache rather than continually allocating as the width slider moves.
+        let mut copies = bent.widened.lock().unwrap_or_else(|p| p.into_inner());
+        let block = if let Some(&block) = copies.get(&(index, w)) {
+            block
+        } else {
+            if copies.len() >= 128 || w == 0 {
+                return None;
+            }
+            let file = bladebend::write(&l.curve.mesh(&bent.cut, w as f64 / 100.0))?;
+            let block = load_block(&file, bent.evq);
+            copies.insert((index, w), block);
+            block
+        };
+        return (block != 0 && uploaded(block + OFF_DEF_MESH1)).then(|| (block, l.angle, l.curve.clone()));
     }
     if !l.ready.load(Ordering::Relaxed) {
         if !uploaded(l.block + OFF_DEF_MESH1) {
@@ -238,7 +262,7 @@ pub(crate) unsafe fn pick(variant: usize, want: f64) -> Option<(usize, f64)> {
         }
         l.ready.store(true, Ordering::Relaxed);
     }
-    Some((l.block, l.angle))
+    Some((l.block, l.angle, l.curve.clone()))
 }
 
 /// Runs `draw` with a stand-in for definition variant `variant` that draws `block`'s copy.
@@ -254,5 +278,8 @@ pub(crate) unsafe fn with_variant<R>(variant: usize, block: usize, draw: impl Fn
 
 /// `holder` (a pushed item's mesh holder) is one of base definition `def`'s bent copies.
 pub(crate) fn holds(def: usize, holder: usize) -> bool {
-    holder != 0 && table().get(&def).is_some_and(|b| b.levels.iter().any(|l| unsafe { read_usize_at(l.block + OFF_DEF_MESH1 + OBJ_HOLDER) } == holder))
+    let matches = |block| block != 0 && unsafe { read_usize_at(block + OFF_DEF_MESH1 + OBJ_HOLDER) } == holder;
+    holder != 0 && table().get(&def).is_some_and(|b| {
+        b.levels.iter().any(|l| matches(l.block)) || b.widened.lock().unwrap_or_else(|p| p.into_inner()).values().copied().any(matches)
+    })
 }

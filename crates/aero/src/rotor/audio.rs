@@ -6,7 +6,7 @@ use std::f64::consts::{PI, TAU};
 mod native;
 mod mixer;
 #[cfg(windows)]
-pub(crate) use native::Api;
+pub(crate) use native::{Api, Voice};
 #[cfg(windows)]
 pub(crate) use mixer::{enabled, install, replaces, reset, sweep, watchdog};
 

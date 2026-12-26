@@ -20,6 +20,7 @@ static ORIGINAL_EDITOR_UPDATE: stormworks_core::hook::Original<EditorUpdate> = s
 
 unsafe extern "system" fn editor_update_detour(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) {
     audio::reset();
+    crate::modjet::audio::reset();
     if let Some(original) = get_orig(&ORIGINAL_EDITOR_UPDATE) {
         original(a1, a2, a3, a4, a5, a6);
     }
@@ -41,6 +42,8 @@ unsafe extern "system" fn post_step_sync_detour(physics_scene: usize) {
     let _ = std::panic::catch_unwind(|| crate::game::flight::on_post_step_sync(physics_scene));
     let _ = std::panic::catch_unwind(|| crate::pilot::gload::on_tick(physics_scene));
     let _ = std::panic::catch_unwind(crate::game::flight::poll_host_link);
+    let _ = std::panic::catch_unwind(crate::modjet::net::tick);
+    let _ = std::panic::catch_unwind(crate::modjet::audio::tick);
 }
 
 type SetDamping = unsafe extern "system" fn(usize, usize, f32, f32);
@@ -169,6 +172,8 @@ pub(crate) unsafe fn install_camera_hook() -> Result<(), String> {
     crate::rotor::coaxport::install(base);
     crate::rotor::paintpick::install(base);
     crate::rotor::propport::hooks::install(base);
+    crate::modjet::inventory::install(base);
+    crate::modjet::draw::install(base);
     if let Err(e) = crate::fx::draw::install(base) {
         log_line(&e);
     }
@@ -485,9 +490,9 @@ unsafe extern "system" fn prop_tick_detour(comp: usize, a2: usize, a3: usize, a4
         }
     }
     if let (Some(before), Some(w)) = (angle, w_in) {
-        true_spin(comp, before, w);
-        let step = f32::from_bits(crate::memory::read_u32_at(comp + OFF_PROP_ANGLE)) - before;
-        let _ = std::panic::catch_unwind(|| crate::rotor::blur::track_hinge(comp, step as f64));
+        if let Some(step) = true_spin(comp, before, w) {
+            let _ = std::panic::catch_unwind(|| crate::rotor::blur::track_hinge(comp, step));
+        }
     }
     r
 }
@@ -530,20 +535,24 @@ unsafe fn keep_hub_awake(comp: usize, scene: usize) {
 /// Air props and rotors drawn at their real speed (shaft RPS × rotation_speed rev/s). The game
 /// turns them by `w_prev·rotation_speed·0.5/60`, 4π too slow, and `w_prev` is the speed after
 /// the load, not the shaft's: use the shaft speed the tick started from.
-unsafe fn true_spin(comp: usize, before: f32, w_in: f32) {
+unsafe fn true_spin(comp: usize, before: f32, w_in: f32) -> Option<f64> {
     let def = read_usize_at(comp + OFF_COMP_DEF);
     if !crate::game::editor::ptr_ok(def + OFF_DEF_PROP_FLAGS, 4) || crate::memory::read_u32_at(def + OFF_DEF_PROP_FLAGS) & 2 != 0 {
-        return;
+        return None;
     }
     if !crate::game::editor::ptr_ok(def, OFF_DEF_ROTATION_SPEED + 4) {
-        return;
+        return None;
     }
     let tau = std::f32::consts::TAU;
     let at = (comp + OFF_PROP_ANGLE) as *mut f32;
     let rot = f32::from_bits(crate::memory::read_u32_at(def + OFF_DEF_ROTATION_SPEED));
-    let next = (before + w_in * rot * tau / 60.0).rem_euclid(tau);
+    let delta = w_in as f64 * rot as f64 * std::f64::consts::TAU / 60.0;
+    let next = (before + delta as f32).rem_euclid(tau);
     if next.is_finite() {
         at.write_unaligned(next);
+        Some(delta)
+    } else {
+        None
     }
 }
 
@@ -626,6 +635,9 @@ pub(crate) unsafe fn install_flight_hooks() -> Result<(), String> {
     crate::pilot::gload::install();
     install_thrust_hooks();
     install_prop_hook();
+    if let Err(e) = crate::modjet::audio::install(base) {
+        log_line(&format!("modjet audio disabled: {e}"));
+    }
     // Ground effect: the game's raycast and water height (called, not hooked).
     if let (Some(r_ray), Some(r_water)) = (a.raycast_closest, a.water_height) {
         let _ = crate::game::flight::RAYCAST.set(std::mem::transmute::<usize, crate::game::flight::Raycast>(base + r_ray));

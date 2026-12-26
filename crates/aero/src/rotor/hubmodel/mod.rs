@@ -193,9 +193,9 @@ impl Fit {
         Fit { chord: self.chord * w / self.width, thick: self.thick * w / self.width, width: w, ..self }
     }
 
-    /// The cut blade's scale in its grip: the part's blade scale, widened across the span.
+    /// Width is already in the blade sections. Only uniform scale preserves the bent centreline.
     pub fn blade_scale(&self) -> Xf {
-        Xf::scale([self.scale, self.scale * self.width, self.scale * self.width])
+        Xf::scale([self.scale; 3])
     }
 
     /// A lean of the mast by `mast` (rad) as a map of the part frame.

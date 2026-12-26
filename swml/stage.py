@@ -293,7 +293,7 @@ def stage_aero() -> None:
     assets_dst = out / "assets"
     if assets_dst.exists():
         shutil.rmtree(assets_dst)
-    for sub in ("icons", "audio", "hubs"):
+    for sub in ("icons", "audio", "hubs", "modjet"):
         shutil.copytree(ROOT / "crates" / "aero" / "assets" / sub, assets_dst / sub)
 
     shutil.copy2(ROOT / "LICENSE", out / "LICENSE")

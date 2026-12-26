@@ -1,0 +1,713 @@
+//! Voxel-grid topology solver for modular jet assemblies.
+//!
+//! Works identically on workbench snapshots (`crate::vehicle::Comp`) and live spawned
+//! vehicle bodies by matching opposing port faces (`cell_a + normal_a == cell_b`,
+//! `normal_a == -normal_b`, equal port size class, compatible port roles).
+
+use std::collections::{HashMap, VecDeque};
+
+use crate::marks::{
+    JetIntakeType, JetMark, JetNozzleMode, JetSpool, JetTvcStyle, JetVectorMode, Mark,
+};
+use crate::math::{v3, V3};
+use crate::modjet::catalog::{lookup, PartKind, PartSpec, PortRole, SizeClass};
+use crate::modjet::sim::{EngineSpec, StaticSpec};
+use crate::physics::model::Designations;
+use crate::vehicle::Comp;
+
+/// One component node fed into the topology solver.
+#[derive(Clone, Debug)]
+pub struct NodeInput {
+    /// Index in the caller's component list.
+    pub index: usize,
+    /// Live component pointer (`0` in workbench / XML tests).
+    pub comp_ptr: usize,
+    pub def: String,
+    pub pos: [i32; 3],
+    pub rot: [i32; 9],
+    pub body: u32,
+    pub mark: JetMark,
+}
+
+/// Diagnostic warning or error produced during topology validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub fatal: bool,
+    pub message: String,
+}
+
+/// Metadata for one nozzle belonging to an assembled engine.
+#[derive(Clone, Debug)]
+pub struct NozzleInfo {
+    pub node_index: usize,
+    pub comp_ptr: usize,
+    pub label: &'static str,
+    pub size: SizeClass,
+    pub is_tvc: bool,
+    pub tvc_style: Option<JetTvcStyle>,
+    pub is_2d_tvc: bool,
+    pub has_reverser: bool,
+    pub allow_vtol: bool,
+    pub mode: JetNozzleMode,
+    pub vec_mode: JetVectorMode,
+    pub max_angle_deg: f64,
+    /// Exhaust exit offset along part-local `+Y`, metres.
+    pub exit_offset_y: f64,
+    /// Local grid position of nozzle origin.
+    pub pos: [i32; 3],
+    /// Local transform matrix (voxel space).
+    pub rot: [i32; 9],
+    /// Nozzle exhaust axis (`+Y` in local part frame) transformed into body grid space.
+    pub exhaust_grid_dir: V3,
+    /// Nozzle local `+X` (pitch gimbal axis) in body grid space.
+    pub pitch_grid_axis: V3,
+    /// Nozzle local `+Z` (yaw gimbal axis) in body grid space.
+    pub yaw_grid_axis: V3,
+}
+
+/// One connected modular jet assembly discovered on a vehicle body.
+#[derive(Clone, Debug)]
+pub struct EngineAssembly {
+    pub engine_key: u64,
+    pub body: u32,
+    /// Indices into the input `nodes` slice (sorted).
+    pub node_indices: Vec<usize>,
+    /// Live component pointers of all parts in this assembly.
+    pub comp_ptrs: Vec<usize>,
+    /// Component pointer -> static catalog spec for fast bridge dispatch.
+    pub part_specs: Vec<(usize, &'static PartSpec)>,
+    pub nozzles: Vec<NozzleInfo>,
+    /// Representative intake model name for workbench display.
+    pub intake_label: &'static str,
+    /// Representative intake position & forward axis (`-Y` local) in grid voxel coords.
+    pub intake_pos: [i32; 3],
+    pub exhaust_pos: [i32; 3],
+    pub forward_grid_dir: V3,
+    pub spec: EngineSpec,
+    pub static_spec: StaticSpec,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Rotate a local integer vector `d` by row-vector voxel matrix `r` (matching `Comp::cell`).
+pub fn rot_dir(r: &[i32; 9], d: [i32; 3]) -> [i32; 3] {
+    [
+        r[0] * d[0] + r[3] * d[1] + r[6] * d[2],
+        r[1] * d[0] + r[4] * d[1] + r[7] * d[2],
+        r[2] * d[0] + r[5] * d[1] + r[8] * d[2],
+    ]
+}
+
+fn cell_of(pos: [i32; 3], rot: &[i32; 9], o: [i32; 3]) -> [i32; 3] {
+    let d = rot_dir(rot, o);
+    [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]]
+}
+
+fn grid_unit(r: &[i32; 9], d: [i32; 3]) -> V3 {
+    let v = rot_dir(r, d);
+    v3(v[0] as f64, v[1] as f64, v[2] as f64).norm()
+}
+
+/// Analyze a workbench vehicle from its components and parallel `Mark` list.
+pub fn analyze_vehicle(comps: &[Comp], marks: &[Mark]) -> Vec<EngineAssembly> {
+    let nodes: Vec<NodeInput> = comps
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| lookup(&c.def).is_some())
+        .map(|(i, c)| NodeInput {
+            index: i,
+            comp_ptr: 0,
+            def: c.def.clone(),
+            pos: c.pos,
+            rot: c.rot,
+            body: c.body,
+            mark: marks.get(i).and_then(|m| m.jet).unwrap_or_default(),
+        })
+        .collect();
+    analyze_nodes(&nodes)
+}
+
+/// Analyze a workbench vehicle from its components and `Designations`.
+pub fn analyze_vehicle_des(comps: &[Comp], des: &Designations) -> Vec<EngineAssembly> {
+    let nodes: Vec<NodeInput> = comps
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| lookup(&c.def).is_some())
+        .map(|(i, c)| NodeInput {
+            index: i,
+            comp_ptr: 0,
+            def: c.def.clone(),
+            pos: c.pos,
+            rot: c.rot,
+            body: c.body,
+            mark: des.jet_marks.get(&c.pos).copied().unwrap_or_default(),
+        })
+        .collect();
+    analyze_nodes(&nodes)
+}
+
+#[derive(Clone, Copy)]
+struct WorldPort {
+    node: usize,
+    cell: [i32; 3],
+    normal: [i32; 3],
+    size: SizeClass,
+    role: PortRole,
+}
+
+/// Discover all connected modular jet engine assemblies from `nodes`.
+pub fn analyze_nodes(nodes: &[NodeInput]) -> Vec<EngineAssembly> {
+    let specs: Vec<Option<&'static PartSpec>> = nodes.iter().map(|n| lookup(&n.def)).collect();
+    let active: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|_| i))
+        .collect();
+    if active.is_empty() {
+        return Vec::new();
+    }
+
+    // Index all ports by (body, cell) so opposing face lookups are O(1).
+    let mut port_map: HashMap<(u32, [i32; 3]), Vec<WorldPort>> = HashMap::new();
+    let mut node_ports: Vec<Vec<WorldPort>> = vec![Vec::new(); nodes.len()];
+    for &i in &active {
+        let n = &nodes[i];
+        let spec = specs[i].unwrap();
+        for p in spec.ports {
+            let wp = WorldPort {
+                node: i,
+                cell: cell_of(n.pos, &n.rot, p.offset),
+                normal: rot_dir(&n.rot, p.normal),
+                size: p.size,
+                role: p.role,
+            };
+            port_map.entry((n.body, wp.cell)).or_default().push(wp);
+            node_ports[i].push(wp);
+        }
+    }
+
+    // Build undirected adjacency across matching opposing ports.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for &i in &active {
+        let body = nodes[i].body;
+        for wp in &node_ports[i] {
+            let neighbor_cell = [
+                wp.cell[0] + wp.normal[0],
+                wp.cell[1] + wp.normal[1],
+                wp.cell[2] + wp.normal[2],
+            ];
+            let want_normal = [-wp.normal[0], -wp.normal[1], -wp.normal[2]];
+            if let Some(cands) = port_map.get(&(body, neighbor_cell)) {
+                for other in cands {
+                    if other.node != i
+                        && other.normal == want_normal
+                        && other.size == wp.size
+                        && wp.role.compatible(other.role)
+                    {
+                        if !adj[i].contains(&other.node) {
+                            adj[i].push(other.node);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Connected components via BFS.
+    let mut visited = vec![false; nodes.len()];
+    let mut assemblies = Vec::new();
+    for &start in &active {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        visited[start] = true;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        comp.sort_by_key(|&i| (nodes[i].pos, nodes[i].index));
+        assemblies.push(build_assembly(nodes, &specs, &comp));
+    }
+    assemblies.sort_by_key(|a| (a.body, a.engine_key));
+    assemblies
+}
+
+fn build_assembly(
+    nodes: &[NodeInput],
+    specs: &[Option<&'static PartSpec>],
+    members: &[usize],
+) -> EngineAssembly {
+    let body = nodes[members[0]].body;
+    let mut key: u64 = 0xcbf29ce484222325 ^ (body as u64);
+    for &i in members {
+        for v in nodes[i].pos {
+            key = (key ^ (v as u64)).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    let mut intake_count = 0u32;
+    let mut intake_size = SizeClass::Small;
+    let mut intake_type = JetIntakeType::Pitot;
+    let mut intake_label: &'static str = "None";
+    let mut intake_pos = nodes[members[0]].pos;
+    let mut forward_grid_dir = v3(0.0, -1.0, 0.0);
+
+    let mut fan_count = 0u32;
+    let mut fan_size = SizeClass::Small;
+    let mut bpr_sum = 0.0f64;
+
+    let mut hp_comp = 0u32;
+    let mut lp_comp = 0u32;
+    let mut hp_pr_sum = 0.0;
+    let mut lp_pr_sum = 0.0;
+    let mut hp_hi_pr = 0u32;
+    let mut lp_hi_pr = 0u32;
+
+    let mut comb_count = 0u32;
+    let mut core_size = SizeClass::Small;
+    let mut fuel_trim_sum = 0.0f64;
+    let mut spool_rate_sum = 0.0;
+
+    let mut hp_turb = 0u32;
+    let mut lp_turb = 0u32;
+
+    let mut pto_count = 0u32;
+    let mut pto_gear_sum = 0.0f64;
+    let mut pto_gov_sum = 0.0f64;
+
+    let mut ab_count = 0u32;
+    let mut ab_boost_sum = 0.0f64;
+    let mut plume_style = 0u8;
+    let mut plume_scale = 1.0;
+
+    let mut duct_count = 0u32;
+    let mut bend_count = 0u32;
+    let mut splitter_count = 0u32;
+
+    let mut nozzles = Vec::new();
+    let mut comp_ptrs = Vec::with_capacity(members.len());
+    let mut part_specs = Vec::with_capacity(members.len());
+
+    for &i in members {
+        let n = &nodes[i];
+        let s = specs[i].unwrap();
+        let m = n.mark;
+        comp_ptrs.push(n.comp_ptr);
+        part_specs.push((n.comp_ptr, s));
+
+        match s.kind {
+            PartKind::Intake => {
+                if intake_count == 0 || s.size > intake_size {
+                    intake_size = s.size;
+                    intake_type = m.intake;
+                    intake_label = intake_type.label();
+                    intake_pos = n.pos;
+                    forward_grid_dir = grid_unit(&n.rot, [0, -1, 0]);
+                }
+                intake_count += 1;
+            }
+            PartKind::Fan => {
+                if fan_count == 0 || s.size > fan_size {
+                    fan_size = s.size;
+                }
+                fan_count += 1;
+                bpr_sum += m.bpr() as f64;
+            }
+            PartKind::Compressor => {
+                if comb_count == 0 && s.size > core_size {
+                    core_size = s.size;
+                }
+                let pr = f64::from(m.comp_pr_x10) / 10.0;
+                match m.spool {
+                    JetSpool::Hp => {
+                        hp_comp += 1;
+                        hp_pr_sum += pr;
+                        hp_hi_pr += u32::from(pr >= 2.5);
+                    }
+                    JetSpool::Lp => {
+                        lp_comp += 1;
+                        lp_pr_sum += pr;
+                        lp_hi_pr += u32::from(pr >= 2.5);
+                    }
+                }
+            }
+            PartKind::Combustor => {
+                if comb_count == 0 || s.size > core_size {
+                    core_size = s.size;
+                }
+                comb_count += 1;
+                fuel_trim_sum += m.fuel_trim() as f64;
+                spool_rate_sum += f64::from(m.spool_rate_x100) / 100.0;
+            }
+            PartKind::Turbine => match m.spool {
+                JetSpool::Hp => hp_turb += 1,
+                JetSpool::Lp => lp_turb += 1,
+            },
+            PartKind::Pto => {
+                pto_count += 1;
+                pto_gear_sum += m.gear_ratio() as f64;
+                pto_gov_sum += m.gov_rps_f32() as f64;
+            }
+            PartKind::Afterburner => {
+                if ab_count == 0 {
+                    plume_style = m.plume.index() as u8;
+                    plume_scale = m.plume_scale();
+                }
+                ab_count += 1;
+                ab_boost_sum += m.reheat_boost() as f64;
+            }
+            PartKind::NozzleVar => {
+                let style = m.nozzle_style;
+                let has_reverser = style.has_reverser();
+                let mut mode = m.nozzle_mode.unwrap_or_else(|| style.default_mode());
+                if !has_reverser && mode == JetNozzleMode::Reverser {
+                    mode = style.default_mode();
+                }
+                nozzles.push(NozzleInfo {
+                    node_index: n.index,
+                    comp_ptr: n.comp_ptr,
+                    label: style.label(),
+                    size: s.size,
+                    is_tvc: false,
+                    tvc_style: None,
+                    is_2d_tvc: false,
+                    has_reverser,
+                    allow_vtol: false,
+                    mode,
+                    vec_mode: JetVectorMode::Pitch2D,
+                    max_angle_deg: 0.0,
+                    exit_offset_y: s.exit_offset[1],
+                    pos: n.pos,
+                    rot: n.rot,
+                    exhaust_grid_dir: grid_unit(&n.rot, [0, 1, 0]),
+                    pitch_grid_axis: grid_unit(&n.rot, [1, 0, 0]),
+                    yaw_grid_axis: grid_unit(&n.rot, [0, 0, 1]),
+                });
+            }
+            PartKind::NozzleTvc => {
+                let style = m.tvc_style;
+                let vec_mode = if style.is_2d() {
+                    JetVectorMode::Pitch2D
+                } else {
+                    let vm = m.vec_mode.unwrap_or_else(|| style.default_vec_mode());
+                    if !style.allow_vtol() && vm == JetVectorMode::Vtol90 {
+                        style.default_vec_mode()
+                    } else {
+                        vm
+                    }
+                };
+                nozzles.push(NozzleInfo {
+                    node_index: n.index,
+                    comp_ptr: n.comp_ptr,
+                    label: style.label(),
+                    size: s.size,
+                    is_tvc: true,
+                    tvc_style: Some(style),
+                    is_2d_tvc: style.is_2d(),
+                    has_reverser: false,
+                    allow_vtol: style.allow_vtol(),
+                    mode: JetNozzleMode::VariableCd,
+                    vec_mode,
+                    max_angle_deg: m.max_angle_deg() as f64,
+                    exit_offset_y: s.exit_offset[1],
+                    pos: n.pos,
+                    rot: n.rot,
+                    exhaust_grid_dir: grid_unit(&n.rot, [0, 1, 0]),
+                    pitch_grid_axis: grid_unit(&n.rot, [1, 0, 0]),
+                    yaw_grid_axis: grid_unit(&n.rot, [0, 0, 1]),
+                });
+            }
+            PartKind::Duct => duct_count += 1,
+            PartKind::Bend => bend_count += 1,
+            PartKind::Splitter => splitter_count += 1,
+            PartKind::Adapter => {}
+        }
+    }
+
+    let exhaust_pos = nozzles
+        .first()
+        .map(|z| z.pos)
+        .unwrap_or_else(|| nodes[*members.last().unwrap()].pos);
+    if intake_count == 0 {
+        if let Some(nz) = nozzles.first() {
+            forward_grid_dir = -nz.exhaust_grid_dir;
+        }
+    }
+
+    // Topology validation and clear diagnostic messages.
+    let mut diagnostics = Vec::new();
+    let total_comp = hp_comp + lp_comp;
+    let total_turb = hp_turb + lp_turb;
+
+    if members.len() == 1 {
+        let s = specs[members[0]].unwrap();
+        diagnostics.push(Diagnostic {
+            fatal: true,
+            message: format!("Unconnected {}", s.kind.display_name()),
+        });
+    } else {
+        if intake_count == 0 {
+            diagnostics.push(Diagnostic { fatal: true, message: "No intake".into() });
+        }
+        if total_comp == 0 {
+            diagnostics.push(Diagnostic { fatal: true, message: "No compressor".into() });
+        }
+        if comb_count == 0 {
+            diagnostics.push(Diagnostic { fatal: true, message: "No combustor".into() });
+        }
+        if total_turb == 0 {
+            diagnostics.push(Diagnostic { fatal: true, message: "No turbine".into() });
+        }
+        if nozzles.is_empty() && pto_count == 0 {
+            diagnostics.push(Diagnostic { fatal: true, message: "No exhaust nozzle or PTO".into() });
+        }
+        if hp_comp > 4 {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: "Over 4 Core Shaft compressor stages (diminishing returns)".into(),
+            });
+        }
+        if total_turb > 0 && total_turb < (total_comp + 1) / 2 {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: "Turbine stages undersized for compressor load".into(),
+            });
+        }
+        if hp_comp > 0 && hp_turb == 0 && lp_turb > 0 {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: "No Core Shaft turbine; switch a turbine to Core Shaft".into(),
+            });
+        }
+        if (fan_count > 0 || lp_comp > 0) && lp_turb == 0 && hp_turb > 0 {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: "Add a Fan Shaft turbine for full fan efficiency".into(),
+            });
+        }
+        if ab_count > 0 && nozzles.is_empty() {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: "Afterburner has no downstream nozzle".into(),
+            });
+        }
+    }
+
+    let valid = !diagnostics.iter().any(|d| d.fatal);
+    let primary_nozzle = nozzles.first();
+    let duct_loss = (duct_count as f64 * 0.004
+        + bend_count as f64 * 0.015
+        + splitter_count as f64 * 0.025)
+        .min(0.25);
+
+    let spec = EngineSpec {
+        core_size,
+        intake_size: if intake_count > 0 { intake_size } else { core_size },
+        intake_type,
+        has_fan: fan_count > 0,
+        fan_size: if fan_count > 0 { fan_size } else { core_size },
+        bpr: if fan_count > 0 { bpr_sum / fan_count as f64 } else { 0.0 },
+        hp_comp_stages: hp_comp,
+        lp_comp_stages: lp_comp,
+        hp_avg_stage_pr: if hp_comp > 0 { hp_pr_sum / hp_comp as f64 } else { 2.2 },
+        lp_avg_stage_pr: if lp_comp > 0 { lp_pr_sum / lp_comp as f64 } else { 2.2 },
+        hp_high_pr: hp_hi_pr,
+        lp_high_pr: lp_hi_pr,
+        hp_turb_stages: hp_turb,
+        lp_turb_stages: lp_turb,
+        fuel_trim: if comb_count > 0 { fuel_trim_sum / comb_count as f64 } else { 1.0 },
+        spool_rate: if comb_count > 0 { spool_rate_sum / comb_count as f64 } else { 1.0 },
+        has_pto: pto_count > 0,
+        pto_gear_ratio: if pto_count > 0 { pto_gear_sum / pto_count as f64 } else { 1.0 },
+        pto_gov_rps: if pto_count > 0 { pto_gov_sum / pto_count as f64 } else { 20.0 },
+        has_ab: ab_count > 0,
+        ab_boost: if ab_count > 0 { ab_boost_sum / ab_count as f64 } else { 1.6 },
+        plume_style,
+        plume_scale,
+        nozzle_count: nozzles.len() as u32,
+        nozzle_mode: primary_nozzle.map_or(JetNozzleMode::VariableCd, |n| n.mode),
+        has_reverser: nozzles.iter().any(|n| n.has_reverser),
+        is_tvc: primary_nozzle.is_some_and(|n| n.is_tvc),
+        vec_mode: primary_nozzle.map_or(JetVectorMode::Pitch2D, |n| n.vec_mode),
+        max_angle_deg: primary_nozzle.map_or(20.0, |n| n.max_angle_deg),
+        duct_loss,
+        valid,
+    };
+
+    let static_spec = spec.predict_static();
+    let node_indices: Vec<usize> = members.iter().map(|&i| nodes[i].index).collect();
+
+    EngineAssembly {
+        engine_key: key,
+        body,
+        node_indices,
+        comp_ptrs,
+        part_specs,
+        nozzles,
+        intake_label,
+        intake_pos,
+        exhaust_pos,
+        forward_grid_dir,
+        spec,
+        static_spec,
+        diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vehicle::IDENTITY;
+
+    fn node(index: usize, def: &str, pos: [i32; 3], rot: [i32; 9], mark: JetMark) -> NodeInput {
+        NodeInput { index, comp_ptr: index + 1000, def: def.into(), pos, rot, body: 0, mark }
+    }
+
+    #[test]
+    fn straight_3x3_afterburning_turbojet_with_ramp_and_f119_assembles() {
+        use crate::marks::JetTvcStyle;
+        let ramp = JetMark { intake: JetIntakeType::VariableRamp, ..Default::default() };
+        let comp = JetMark { comp_pr_x10: 25, ..Default::default() };
+        let comb = JetMark { spool_rate_x100: 140, ..Default::default() };
+        let ab = JetMark { plume: crate::marks::JetPlumeStyle::WhiteBlue, plume_scale_x100: 125, ..Default::default() };
+        let f119 = JetMark { tvc_style: JetTvcStyle::F119, ..Default::default() };
+        // 3x3 lengths: intake=2, comp=2, comp=2, comb=2, turb=2, ab=4, nozzle=3.
+        let nodes = vec![
+            node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, ramp),
+            node(1, "aj_compressor_3x3", [0, 2, 0], IDENTITY, JetMark::default()),
+            node(2, "aj_compressor_3x3", [0, 4, 0], IDENTITY, comp),
+            node(3, "aj_combustor_3x3", [0, 6, 0], IDENTITY, comb),
+            node(4, "aj_turbine_3x3", [0, 8, 0], IDENTITY, JetMark::default()),
+            node(5, "aj_afterburner_3x3", [0, 10, 0], IDENTITY, ab),
+            node(6, "aj_nozzle_tvc_3x3", [0, 14, 0], IDENTITY, f119),
+        ];
+        let asms = analyze_nodes(&nodes);
+        assert_eq!(asms.len(), 1);
+        let a = &asms[0];
+        assert!(a.spec.valid, "diagnostics: {:?}", a.diagnostics);
+        assert_eq!(a.spec.intake_type, JetIntakeType::VariableRamp);
+        assert_eq!(a.intake_label, "Variable Ramp");
+        assert_eq!(a.spec.hp_comp_stages, 2);
+        assert_eq!(a.spec.hp_avg_stage_pr, 2.35);
+        assert_eq!(a.spec.hp_high_pr, 1);
+        assert_eq!(a.spec.spool_rate, 1.4);
+        assert_eq!((a.spec.plume_style, a.spec.plume_scale), (3, 1.25));
+        assert!(a.spec.has_ab);
+        assert!(a.spec.is_tvc);
+        assert_eq!(a.spec.vec_mode, JetVectorMode::Pitch2D);
+        assert_eq!(a.nozzles[0].label, "P&W F119 (2D)");
+        assert_eq!(a.nozzles[0].exit_offset_y, 0.625);
+        assert!(a.static_spec.wet_thrust_kn > a.static_spec.dry_thrust_kn * 1.3);
+    }
+
+    #[test]
+    fn nozzle_styles_pick_their_own_physical_defaults() {
+        use crate::marks::{JetNozzleStyle, JetTvcStyle};
+        let build = |nozzle: &str, nm: JetMark| {
+            let dsi = JetMark { intake: JetIntakeType::Dsi, ..Default::default() };
+            let nodes = vec![
+                node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, dsi),
+                node(1, "aj_compressor_3x3", [0, 2, 0], IDENTITY, JetMark::default()),
+                node(2, "aj_combustor_3x3", [0, 4, 0], IDENTITY, JetMark::default()),
+                node(3, "aj_turbine_3x3", [0, 6, 0], IDENTITY, JetMark::default()),
+                node(4, nozzle, [0, 8, 0], IDENTITY, nm),
+            ];
+            analyze_nodes(&nodes).pop().unwrap()
+        };
+        let al31 = build("aj_nozzle_tvc_3x3", JetMark { tvc_style: JetTvcStyle::Al31, ..Default::default() });
+        assert_eq!(al31.spec.intake_type, JetIntakeType::Dsi);
+        assert_eq!(al31.spec.vec_mode, JetVectorMode::Full3D);
+
+        let f135 = build("aj_nozzle_tvc_3x3", JetMark { tvc_style: JetTvcStyle::F135, ..Default::default() });
+        assert_eq!(f135.spec.vec_mode, JetVectorMode::Vtol90);
+
+        let rev = build("aj_nozzle_var_3x3", JetMark { nozzle_style: JetNozzleStyle::Reverser, ..Default::default() });
+        assert!(rev.spec.has_reverser);
+        assert_eq!(rev.spec.nozzle_mode, JetNozzleMode::Convergent);
+
+        let f100 = build("aj_nozzle_var_3x3", JetMark { nozzle_style: JetNozzleStyle::F100, ..Default::default() });
+        assert!(!f100.spec.has_reverser);
+        assert_eq!(f100.spec.nozzle_mode, JetNozzleMode::VariableCd);
+        assert!(!f100.spec.is_tvc);
+    }
+
+    #[test]
+    fn high_bypass_5x5_to_3x3_turbofan_via_adapter_assembles() {
+        let mut fan_m = JetMark::default();
+        fan_m.set_bpr(8.0);
+        let lp_turb_m = JetMark { spool: JetSpool::Lp, ..Default::default() };
+        // 5x5 intake=3 (0..2), 5x5 fan=3 (3..5), adapter_5to3=2 (6..7), 3x3 parts=2 each.
+        let nodes = vec![
+            node(0, "aj_intake_5x5", [0, 0, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_fan_5x5", [0, 3, 0], IDENTITY, fan_m),
+            node(2, "aj_adapter_5to3", [0, 6, 0], IDENTITY, JetMark::default()),
+            node(3, "aj_compressor_3x3", [0, 8, 0], IDENTITY, JetMark::default()),
+            node(4, "aj_compressor_3x3", [0, 10, 0], IDENTITY, JetMark::default()),
+            node(5, "aj_combustor_3x3", [0, 12, 0], IDENTITY, JetMark::default()),
+            node(6, "aj_turbine_3x3", [0, 14, 0], IDENTITY, JetMark::default()),
+            node(7, "aj_turbine_3x3", [0, 16, 0], IDENTITY, lp_turb_m),
+            node(8, "aj_nozzle_var_3x3", [0, 18, 0], IDENTITY, JetMark::default()),
+        ];
+        let asms = analyze_nodes(&nodes);
+        assert_eq!(asms.len(), 1);
+        let a = &asms[0];
+        assert!(a.spec.valid, "diagnostics: {:?}", a.diagnostics);
+        assert!(a.spec.has_fan);
+        assert_eq!(a.spec.fan_size, SizeClass::Large);
+        assert_eq!(a.spec.core_size, SizeClass::Medium);
+        assert!(a.static_spec.bpr >= 8.0);
+        assert!(a.diagnostics.is_empty(), "expected clean dual-spool turbofan: {:?}", a.diagnostics);
+    }
+
+    #[test]
+    fn size_mismatch_does_not_connect_without_adapter() {
+        let nodes = vec![
+            node(0, "aj_intake_5x5", [0, 0, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_compressor_3x3", [0, 3, 0], IDENTITY, JetMark::default()),
+        ];
+        let asms = analyze_nodes(&nodes);
+        assert_eq!(asms.len(), 2, "5x5 and 3x3 should not connect without an adapter");
+        assert!(asms.iter().all(|a| !a.spec.valid));
+    }
+
+    #[test]
+    fn bend_and_splitter_connect_correctly() {
+        let rot_y_to_z = [1, 0, 0, 0, 0, 1, 0, -1, 0];
+        let cone = JetMark { intake: JetIntakeType::ShockCone, ..Default::default() };
+        // 3x3 intake (0..1) -> bend centered at (0,3,0) has inlet (0,2,0) & outlet (0,3,1) -> +Z parts len=2.
+        let nodes = vec![
+            node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, cone),
+            node(1, "aj_bend_3x3", [0, 3, 0], IDENTITY, JetMark::default()),
+            node(2, "aj_compressor_3x3", [0, 3, 2], rot_y_to_z, JetMark::default()),
+            node(3, "aj_combustor_3x3", [0, 3, 4], rot_y_to_z, JetMark::default()),
+            node(4, "aj_turbine_3x3", [0, 3, 6], rot_y_to_z, JetMark::default()),
+            node(5, "aj_nozzle_var_3x3", [0, 3, 8], rot_y_to_z, JetMark::default()),
+        ];
+        let asms = analyze_nodes(&nodes);
+        assert_eq!(asms.len(), 1);
+        assert!(asms[0].spec.valid, "bent duct engine should assemble: {:?}", asms[0].diagnostics);
+        assert_eq!(asms[0].spec.intake_type, JetIntakeType::ShockCone);
+    }
+
+    #[test]
+    fn missing_parts_report_clear_diagnostics() {
+        let nodes = vec![
+            node(0, "aj_compressor_3x3", [0, 0, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_turbine_3x3", [0, 2, 0], IDENTITY, JetMark::default()),
+        ];
+        let asms = analyze_nodes(&nodes);
+        assert_eq!(asms.len(), 1);
+        assert!(!asms[0].spec.valid);
+        let msgs: Vec<&str> = asms[0].diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(msgs.contains(&"No intake"));
+        assert!(msgs.contains(&"No combustor"));
+        assert!(msgs.contains(&"No exhaust nozzle or PTO"));
+    }
+}

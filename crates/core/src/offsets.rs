@@ -20,6 +20,7 @@ pub const OFF_DEF_MIRROR: usize = 0x40;
 pub const OFF_DEF_EXTENDER: usize = 0x378;
 /// Definition name as written to the vehicle XML `d` attribute: `{char* data; u32 len}`.
 pub const OFF_DEF_NAME: usize = 0x288;
+pub const OFF_DEF_CATEGORY: usize = 0x2A8; // u32 inventory category (XML `category`)
 pub const OFF_DEF_CLASS: usize = 0x2AC; // i32 component class (XML `type`)
 
 // Type-2 force emitter (propeller / rotor) state.

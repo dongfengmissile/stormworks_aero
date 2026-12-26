@@ -83,8 +83,8 @@ struct Head {
     pieces: Vec<Option<Obj>>,
     /// Pieces that ride a blade (blurred with it).
     rides: Vec<bool>,
-    /// The blade at each bend level: (tip angle, rad; mesh).
-    levels: Vec<(f64, Obj)>,
+    /// The blade at each bend level: tip angle (rad), mesh and its centreline for the blur.
+    levels: Vec<(f64, Obj, Arc<bladebend::Bend>)>,
     /// Disc colour profile built from the custom blade mesh so blurred discs use its paint slots.
     disc: Option<Arc<crate::rotor::blur::DiscShape>>,
     ready: AtomicBool,
@@ -508,7 +508,7 @@ unsafe fn build(key: Key, part: &Part, length: f64, width: f64, tilt: f64, evq: 
         };
         pieces.push(Some(o));
     }
-    let disc = blade_disc(&blade, kit.fit.width);
+    let disc = blade_disc(&blade);
     let span = bladebend::span_of(&blade)?;
     let mut levels = Vec::new();
     // Propeller and tail rotor blades are rigid: the unbent one only.
@@ -516,8 +516,9 @@ unsafe fn build(key: Key, part: &Part, length: f64, width: f64, tilt: f64, evq: 
     let mut deg = lo;
     while deg <= hi + 1e-9 {
         let lift = bladebend::lift_for(span, deg.to_radians());
-        let m = if deg == 0.0 { blade.clone() } else { bladebend::bend(&blade, span, lift) };
-        levels.push((if deg == 0.0 { 0.0 } else { bladebend::tip_angle(span, lift) }, Obj::load(&m, evq)?));
+        let curve = Arc::new(bladebend::Bend::new(span, lift));
+        let m = if deg == 0.0 { blade.clone() } else { curve.mesh(&blade, 1.0) };
+        levels.push((deg.to_radians(), Obj::load(&m, evq)?, curve));
         deg += 1.0;
     }
     log_line(&format!(
@@ -533,22 +534,20 @@ unsafe fn build(key: Key, part: &Part, length: f64, width: f64, tilt: f64, evq: 
     Some(Arc::new(Head { base: key.def, evq, kit, pieces, rides, levels, disc, ready: AtomicBool::new(false), born: Instant::now(), thread: thread_id(), late: AtomicBool::new(false) }))
 }
 
-/// Build the blur disc profile from the custom blade mesh (with `Blade Width` applied to chord and
-/// thickness, and outward winding matching vertex normals so `disc_profile` sees the right faces).
-fn blade_disc(mesh: &bladebend::Mesh, width: f64) -> Option<Arc<crate::rotor::blur::DiscShape>> {
-    let w = width.max(1e-3);
+/// The custom blade already includes its width. Wind faces outward for `disc_profile`.
+fn blade_disc(mesh: &bladebend::Mesh) -> Option<Arc<crate::rotor::blur::DiscShape>> {
     let mut tris = Vec::with_capacity(mesh.indices.len() / 3);
     let mut cols = Vec::with_capacity(mesh.indices.len() / 3);
     let mut tip = 0.0f64;
     for t in mesh.indices.chunks_exact(3) {
         let [v0, v1, v2] = [t[0] as usize, t[1] as usize, t[2] as usize].map(|i| &mesh.verts[i]);
-        let mut p = [v0, v1, v2].map(|v| crate::math::v3(v.pos[0] as f64, v.pos[1] as f64 * w, v.pos[2] as f64 * w));
+        let mut p = [v0, v1, v2].map(|v| crate::math::v3(v.pos[0] as f64, v.pos[1] as f64, v.pos[2] as f64));
         let mut c = [v0.rgba, v1.rgba, v2.rgba];
         let g = (p[1] - p[0]).cross(p[2] - p[0]);
         let vn = crate::math::v3(
             (v0.normal[0] + v1.normal[0] + v2.normal[0]) as f64,
-            (v0.normal[1] + v1.normal[1] + v2.normal[1]) as f64 / w,
-            (v0.normal[2] + v1.normal[2] + v2.normal[2]) as f64 / w,
+            (v0.normal[1] + v1.normal[1] + v2.normal[1]) as f64,
+            (v0.normal[2] + v1.normal[2] + v2.normal[2]) as f64,
         );
         if g.dot(vn) < 0.0 {
             p.swap(1, 2);
@@ -1043,24 +1042,27 @@ pub(crate) unsafe fn draw_hub(variant: usize, q: usize, ma: usize, mb: usize, a5
             continue;
         }
         let mut c3 = a7;
-        let (obj, turn) = match a.piece {
+        let (obj, turn, curve) = match a.piece {
             Piece::Mesh(i) => match &head.pieces[i] {
                 Some(o) => {
                     if head.kit.meshes[i].0.starts_with("prop_spinner") {
                         c3 = &spin_c3 as *const u32 as usize;
                     }
-                    (o, 0.0)
+                    (o, 0.0, None)
                 }
                 None => continue,
             },
             Piece::Blade(_) => {
                 let l = head.levels.iter().min_by(|x, y| (x.0 - a.bend).abs().total_cmp(&(y.0 - a.bend).abs()))?;
-                (&l.1, a.bend - l.0)
+                (&l.1, a.bend - l.0, Some(&l.2))
             }
         };
         // The rest of a blade's bend: turned at the hub, tip up (the blade spans its mesh −x).
         let rest = Xf::rot(Z, -turn);
         let (wa, wb) = (placed(&(d.lean * a.xf * rest), &d.pa, s), placed(&(d.lean * b.xf * rest), &d.pb, s));
+        if let Some(curve) = curve {
+            crate::rotor::blur::capture_blade(variant, &wa, Some(curve), 1.0);
+        }
         let Some(x) = with_variant(variant, obj.block, |v| orig(v, q, wa.as_ptr() as usize, wb.as_ptr() as usize, a5, a6, c3, a8, a9)) else {
             hub_fail("stand-in definition not built");
             return None;

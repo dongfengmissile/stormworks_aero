@@ -70,6 +70,11 @@ pub(crate) static TICKS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static APPLIED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static VEHICLES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MODELS: AtomicU64 = AtomicU64::new(0);
+
+/// Current physics step counter (incremented once per `on_post_step_sync`).
+pub(crate) fn current_step() -> u64 {
+    STEP.load(Ordering::Relaxed)
+}
 /// A model build is running (one at a time: a world can hold many vehicles).
 static BUILDING: AtomicBool = AtomicBool::new(false);
 
@@ -186,10 +191,10 @@ static STATE: std::sync::LazyLock<Mutex<State>> = std::sync::LazyLock::new(|| Mu
 pub(super) unsafe fn f64_at(a: usize) -> f64 {
     f64::from_bits(read_usize_at(a) as u64)
 }
-pub(super) unsafe fn f32_at(a: usize) -> f32 {
+pub(crate) unsafe fn f32_at(a: usize) -> f32 {
     f32::from_bits(read_u32_at(a))
 }
-pub(super) unsafe fn v3_f64(a: usize) -> V3 {
+pub(crate) unsafe fn v3_f64(a: usize) -> V3 {
     v3(f64_at(a), f64_at(a + 8), f64_at(a + 16))
 }
 pub(super) unsafe fn v3_f32(a: usize) -> V3 {
@@ -577,11 +582,17 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         flex::on_world_reset();
         FORCED_WATCH.store(0, Ordering::Relaxed);
         audio::reset();
+        crate::modjet::bridge::clear();
+        crate::modjet::audio::reset();
+        crate::modjet::draw::on_world_reset();
         crate::rotor::blur::on_world_reset();
         crate::rotor::hubdraw::on_world_reset();
     }
     let Some(records) = ring(scene + OFF_SCENE_VEHICLES, 1 << 16) else {
+        crate::pilot::gload::set_exhaust_damage(HashMap::new());
         audio::reset();
+        crate::modjet::bridge::clear();
+        crate::modjet::audio::reset();
         FLOWN.write().unwrap_or_else(|p| p.into_inner()).clear();
         ENGINE_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
         FLEX_LOCAL_FORCES.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -601,6 +612,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         return;
     };
     let mut seen = HashSet::new();
+    let mut live_bodies: HashMap<usize, u32> = HashMap::new();
     let client = net_client();
     static WAS_CLIENT: AtomicBool = AtomicBool::new(false);
     if WAS_CLIENT.swap(client, Ordering::Relaxed) != client {
@@ -667,6 +679,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             continue;
         }
         seen.insert(id);
+        for &b in &bodies {
+            live_bodies.insert(b, id);
+        }
         // Change test: bodies and their component counts.
         let mut key: u64 = 0xcbf29ce484222325;
         for &b in &bodies {
@@ -847,7 +862,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     continue;
                 }
                 if audio_on && audio::main_rotor(u.def.flags, u.airscrew, u.tail_rotor) {
-                    if let Some((s, _, _)) = prop_live_state(ptr, true).filter(|(s, _, _)| s.w.abs() * u.def.rotation_speed > 0.15) {
+                    if let Some((s, _, _, _)) = prop_live_state(ptr, true).filter(|(s, _, _, _)| s.w.abs() * u.def.rotation_speed > 0.15) {
                         if let Some(lb) = bodies.get(u.body as usize).and_then(|&b| body_pose(b)) {
                             let inflow = craft.prop_v.get(k).copied().unwrap_or_default();
                             let out = model.prop_live(k, &lb, &s, inflow, false);
@@ -858,7 +873,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 let mut poses = rotor_poses();
                 if let Some(p) = poses.get_mut(&ptr) {
                     p.1 = step;
-                } else if let Some((s, _, _)) = prop_live_state(ptr, u.def.rotor()) {
+                } else if let Some((s, _, _, _)) = prop_live_state(ptr, u.def.rotor()) {
                     let (cone, bend) = model.prop_rest(k, &s);
                     poses.insert(ptr, (crate::rotor::bladepose::RotorPose { disc: [0.0, 1.0, 0.0], cone, bend, ..Default::default() }, step));
                 }
@@ -882,7 +897,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                             continue;
                         }
                         let Some(lb) = lbs.get(u.body as usize) else { continue };
-                        let Some((s, linked, _)) = craft.comp_ptrs.get(u.comp).and_then(|&p| prop_live_state(p, u.def.rotor())) else { continue };
+                        let Some((s, linked, _, _)) = craft.comp_ptrs.get(u.comp).and_then(|&p| prop_live_state(p, u.def.rotor())) else { continue };
                         let hub = lb.to_world(u.hub);
                         let omega = std::f64::consts::TAU * s.w.abs() * u.def.rotation_speed;
                         let radius = model.prop_geom(k, s.blades, s.length).radius;
@@ -918,7 +933,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             if props_on && audio_on {
                 for u in model.props.iter().filter(|u| audio::main_rotor(u.def.flags, u.airscrew, u.tail_rotor)) {
                     let Some(&ptr) = craft.comp_ptrs.get(u.comp) else { continue };
-                    if prop_live_state(ptr, true).is_some_and(|(s, _, _)| s.w.abs() * u.def.rotation_speed > 0.15) {
+                    if prop_live_state(ptr, true).is_some_and(|(s, _, _, _)| s.w.abs() * u.def.rotation_speed > 0.15) {
                         repeated.push(ptr);
                     }
                 }
@@ -974,7 +989,13 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
         // Safety net against a blow-up: no single force above 60 g of the whole vehicle.
         let fmax = 60.0 * 9.81 * total_mass.max(1.0);
         let rbs: HashSet<usize> = live.iter().flatten().map(|l| l.1).collect();
-        let jet_fill = fill_jets(&rbs, apply_force);
+        let mut jet_fill = fill_jets(&rbs, apply_force);
+        if !client {
+            let mj = crate::modjet::bridge::take_forces(&rbs, apply_force);
+            if mj.1 > 0 {
+                jet_fill = (jet_fill.0 + mj.0, jet_fill.1 + mj.1, jet_fill.2 + mj.2, jet_fill.3 + mj.3);
+            }
+        }
         let (ground, wing_height) = if craft.sw.ground.unwrap_or_else(|| on(S_GROUND)) {
             ground_factors(physics_scene, scene, &model, &lbs, main, &bodies)
         } else {
@@ -1022,7 +1043,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             .map(|k| {
                 let u = &model.props[k];
                 let lb = live.get(u.body as usize).copied().flatten()?.0;
-                let (s, linked, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
+                let (s, linked, _, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
                 let below = lb.to_world(u.hub).y <= 0.0;
                 let slip = (props_on && linked && !below).then(|| model.slipstream(k, &lb, &s, craft.prop_v[k] + craft.prop_ring[k], (!u.airscrew).then(|| lb.dir_to_world(craft.prop_flap[k])))).flatten();
                 if want_debug && craft.in_debug_range {
@@ -1065,12 +1086,12 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             let Some(lb) = live.get(u.body as usize).copied().flatten().map(|l| l.0) else {
                 continue;
             };
-            let state = prop_live_state(ptr, u.def.rotor()).map(|(s, linked, hinged)| {
+            let state = prop_live_state(ptr, u.def.rotor()).map(|(s, linked, coupling, hinged)| {
                 let load = model.prop_load(k, s.blades, s.length, s.w);
-                (s, linked, hinged, load)
+                (s, linked, coupling, hinged, load)
             });
             // Under water (air props only push in air) or folded: the game's own behaviour.
-            let Some((s, linked, _, (mass, per_nm, i_phys, i_slot))) = state.filter(|_| lb.to_world(u.hub).y > 0.0) else {
+            let Some((s, linked, coupling, _, (mass, per_nm, i_phys, i_slot))) = state.filter(|_| lb.to_world(u.hub).y > 0.0) else {
                 prop_loads().remove(&ptr);
                 craft.prop_omega[k] = None;
                 continue;
@@ -1116,7 +1137,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
                 let fwd = (lb.vel + lb.omega.cross(at - lb.com) - lb.wind).dot(axis);
                 log_line(&format!(
-                    "prop {k}: shaft {:.2} blade {:.2} rev/s, input {:.2} angle {:.1} deg, axial speed {fwd:.1} m/s, inflow {:.1}/{:.1} m/s, thrust {:.0} N (along nose {:.0}), torque {:.0} Nm, power {:.0} kW, stalled {:.2}, shaft drop {:.3}/tick, rev {} flip {} linked {linked}",
+                    "prop {k}: shaft {:.2} blade {:.2} rev/s, input {:.2} angle {:.1} deg, axial speed {fwd:.1} m/s, inflow {:.1}/{:.1} m/s, thrust {:.0} N (along nose {:.0}), torque {:.0} Nm, power {:.0} kW, stalled {:.2}, shaft drop {:.3}/tick, rev {} flip {} linked {linked} coupled {coupling:.2}",
                     s.w,
                     out.omega / (2.0 * std::f64::consts::PI),
                     s.pitch,
@@ -1157,7 +1178,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     ));
                 }
             }
-            update_prop_load(ptr, PropLoad { torque: out.torque, sign: if s.w < 0.0 { -1.0 } else { 1.0 }, per_nm, step, mass, i_phys, i_slot, prev_next: None });
+            update_prop_load(ptr, PropLoad { torque: out.torque, sign: if s.w < 0.0 { -1.0 } else { 1.0 }, per_nm, step, mass, i_phys, i_slot, coupled: coupling > 0.0, prev_next: None });
             // Lead-lag (`lag`): every blade's steady lag under the torque, and the cyclic lag,
             // which the hub's sway drives and which pushes the hub back (ground resonance).
             let lag = match model.prop_lag(k, s.blades, s.length).filter(|_| !u.airscrew) {
@@ -1207,16 +1228,18 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 };
                 rotor_poses().insert(ptr, (pose, step));
             }
-            // The air's torque on the spin axis reaches the airframe through a driven shaft (the
-            // engine or hinge motor holds it); a free rotor just changes speed. A hinge motor only
-            // holds the hub's speed: the air never loads the hub, so it reacts with nothing itself.
+            // The air's torque on the spin axis reaches the airframe only through an actually
+            // coupled shaft (`coupling > 0`, i.e. an engine/motor/turbine/other shaft mass behind
+            // an engaged clutch); a free rotor or one behind a disengaged clutch just changes speed.
             // A driven propeller's slipstream swirl hands part of that torque back through the wing and tail.
             // A driven mast also carries what speeds the blades up: Q_aero + I·dΩ/dt, so its reaction
             // on the airframe is −spin·I·dΩ/dt about the axis on top of the air's (out.moment · axis
             // = −spin·Q_aero). A free rotor's (I·dΩ/dt = −Q_aero) is nothing, as above.
-            let torque = if linked {
+            let torque = if coupling > 0.0 {
                 let axis = lb.dir_to_world(u.axis).norm() * if s.reversed { -1.0 } else { 1.0 };
-                out.moment + slips[k].filter(|_| u.airscrew).map_or(V3::ZERO, |sl| model.swirl_recovery(&sl, &lbs, &out)) - axis * (i_phys * craft.prop_domega[k] * out.spin)
+                let swirl = slips[k].filter(|_| u.airscrew).map_or(V3::ZERO, |sl| model.swirl_recovery(&sl, &lbs, &out));
+                let axial_reaction = out.axial + swirl - axis * (i_phys * craft.prop_domega[k] * out.spin);
+                (out.moment - out.axial) + axial_reaction * coupling
             } else {
                 out.moment - out.axial
             };
@@ -1277,7 +1300,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     let idle = (props_on && !u.airscrew && !u.tail_rotor)
                         .then(|| {
                             let lb = live.get(u.body as usize).copied().flatten()?.0;
-                            let (s, linked, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
+                            let (s, linked, _, _) = prop_live_state(*craft.comp_ptrs.get(u.comp)?, u.def.rotor())?;
                             let hub = lb.to_world(u.hub);
                             let omega = craft.prop_omega[k].unwrap_or(0.0).abs();
                             let radius = model.prop_geom(k, s.blades, s.length).radius;
@@ -1500,6 +1523,11 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             }
         }
         APPLIED.fetch_add(1, Ordering::Relaxed);
+    }
+    crate::modjet::bridge::prune_dead_bodies(&live_bodies);
+    if !client {
+        crate::modjet::bridge::flush_remaining_forces(physics_scene, apply_force);
+        crate::modjet::blast::apply_world(&live_bodies, scene, physics_scene, apply_force);
     }
     audio::sweep(step, &mut sounds, &repeated);
     *FLOWN.write().unwrap_or_else(|p| p.into_inner()) = flown;

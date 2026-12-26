@@ -162,24 +162,25 @@ unsafe fn is_main_view(rt_set: usize, view: usize, renderer: usize) -> bool {
 }
 
 unsafe fn draw_post(rt_set: usize, view: usize, renderer: usize) {
-    if !is_main_view(rt_set, view, renderer) {
+    if !is_main_view(rt_set, view, renderer) || stormworks_core::unload::STOP.load(Ordering::Relaxed) {
         return;
     }
     let Some(p) = PENDING_NEAR.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     if let Some(r) = renderer_gl() {
-        // Leaves blending off, as the game has it after the glass pass.
+        let _state = r.gl.save_state();
         r.draw(&r.dust, p.dust_near.as_flattened(), &DUST_ATTRS, &p.rel, p.size, p.depth, p.gcolor, p.gnormal, p.fog, &p.light, None, GL_TRIANGLES);
     }
 }
 
 unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
     use crate::offsets::*;
-    if !is_main_view(rt_set, view, renderer) {
+    if !is_main_view(rt_set, view, renderer) || stormworks_core::unload::STOP.load(Ordering::Relaxed) {
         return;
     }
     // Nothing left from a frame whose post-glass call never came.
     *PENDING_NEAR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let mut snaps = if crate::fx::ENABLED.load(Ordering::Relaxed) { crate::fx::SNAPSHOT.lock().map(|s| s.clone()).unwrap_or_default() } else { Vec::new() };
+    let enabled = crate::fx::ENABLED.load(Ordering::Relaxed);
+    let mut snaps = if enabled { crate::fx::SNAPSHOT.lock().map(|s| s.clone()).unwrap_or_default() } else { Vec::new() };
     // The bodies the next frame's draw capture looks for: where the game draws them, exactly.
     let mut track: Vec<usize> = Vec::new();
     for s in &snaps {
@@ -197,7 +198,8 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
         }
     }
     *crate::game::drawcap::TRACK_FX.lock().unwrap_or_else(|p| p.into_inner()) = track;
-    if snaps.is_empty() && discs.is_empty() {
+    let plumes_snap = crate::modjet::snap::snapshot_visuals();
+    if snaps.is_empty() && discs.is_empty() && plumes_snap.is_empty() {
         return;
     }
     let (Some(vp), Some((alpha, _))) = (crate::game::flight::main_viewproj(), crate::game::flight::render_frame()) else {
@@ -263,6 +265,13 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
         .min_by(f64::total_cmp)
         .or_else(|| snaps.iter().filter_map(|s| s.pace.map(|p| (p.2 - eye).dot(p.2 - eye))).min_by(f64::total_cmp));
     let (dust_far, dust_near) = if crate::fx::DUST.load(Ordering::Relaxed) { crate::fx::dust::dust_mesh_split(&snaps, eye, alpha as f64, split_dist_sq) } else { (Vec::new(), Vec::new()) };
+    let time = crate::modjet::snap::now_ms() as f64 * 0.001;
+    let plumes = crate::fx::jet_plume::plume_mesh(&plumes_snap, eye, time);
+    let haze = if enabled && crate::fx::HEAT_HAZE.load(Ordering::Relaxed) {
+        crate::fx::jet_plume::haze_mesh(&plumes_snap, eye, time)
+    } else {
+        Vec::new()
+    };
     #[cfg(feature = "logging")]
     if log_now {
         log_line(&format!(
@@ -272,7 +281,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
             discs.iter().map(|d| format!("{:.0} mm deep, cover {:.3}", d.slabs[36][0] as f64 * d.radius * 1000.0, d.rings[0][36][3])).collect::<Vec<_>>().join(", ")
         ));
     }
-    if mesh.is_empty() && clouds.is_empty() && cones.is_empty() && dust_far.is_empty() && dust_near.is_empty() && disc_draws.is_empty() {
+    if mesh.is_empty() && clouds.is_empty() && cones.is_empty() && dust_far.is_empty() && dust_near.is_empty() && disc_draws.is_empty() && plumes.is_empty() && haze.is_empty() {
         return;
     }
     let target = read_usize_at(rt_set + 8);
@@ -295,6 +304,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
     }
     let rel: [f32; 16] = rel.map(|v| v as f32);
     if let Some(r) = renderer_gl() {
+        let _state = r.gl.save_state();
         let light = read_light(view);
         let probes = if gcolor != 0 && !(dust_far.is_empty() && dust_near.is_empty()) { crate::fx::dust::dust_cache_probes(&snaps, eye) } else { Vec::new() };
         if !probes.is_empty() {
@@ -312,8 +322,10 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
             r.draw(&r.discs, &d.box_mesh, &DISC_ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, Some(d), GL_TRIANGLES);
         }
         r.draw(&r.ribbons, mesh.as_flattened(), &RIBBON_ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, None, GL_TRIANGLES);
-        // The game enabled blending right before this call and its glass pass relies on it.
-        (r.gl.Enable)(GL_BLEND);
+        if depth != 0 && crate::fx::jet_plume::haze_in_view(&haze, &rel) && r.copy_scene(size) {
+            r.draw(&r.haze, haze.as_flattened(), &crate::fx::jet_plume::ATTRS, &rel, size, depth, 0, 0, fog, &light, None, GL_TRIANGLES);
+        }
+        r.draw(&r.plumes, plumes.as_flattened(), &crate::fx::jet_plume::ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, None, GL_TRIANGLES);
         if !dust_near.is_empty() {
             *PENDING_NEAR.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingNear { dust_near, rel, size, depth, gcolor, gnormal, fog, light });
         }
@@ -464,6 +476,8 @@ gl_fns! {
     Enable = c"glEnable": fn(u32);
     Disable = c"glDisable": fn(u32);
     BlendFunc = c"glBlendFunc": fn(u32, u32);
+    BlendFuncSeparate = c"glBlendFuncSeparate": fn(u32, u32, u32, u32);
+    IsEnabled = c"glIsEnabled": fn(u32) -> u8;
     DepthMask = c"glDepthMask": fn(u8);
     ColorMask = c"glColorMask": fn(u8, u8, u8, u8);
     ActiveTexture = c"glActiveTexture": fn(u32);
@@ -474,6 +488,9 @@ gl_fns! {
     GenFramebuffers = c"glGenFramebuffers": fn(i32, *mut u32);
     BindFramebuffer = c"glBindFramebuffer": fn(u32, u32);
     FramebufferTexture2D = c"glFramebufferTexture2D": fn(u32, u32, u32, u32, i32);
+    CheckFramebufferStatus = c"glCheckFramebufferStatus": fn(u32) -> u32;
+    BlitFramebuffer = c"glBlitFramebuffer": fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
+    ReadBuffer = c"glReadBuffer": fn(u32);
     Viewport = c"glViewport": fn(i32, i32, i32, i32);
 }
 
@@ -481,6 +498,7 @@ struct Program {
     id: u32,
     u_view_proj: i32,
     u_gdepth: i32,
+    u_scene_copy: i32,
     u_gcolor: i32,
     u_has_gcolor: i32,
     u_gnormal: i32,
@@ -515,6 +533,9 @@ struct Renderer {
     cones: Program,
     dust: Program,
     discs: Program,
+    plumes: Program,
+    haze: Program,
+    scene_copy: Mutex<SceneCopy>,
     /// Each vehicle's last ground material seen under its dust, a texel each (16x1 RGBA8), and
     /// the framebuffer that writes it.
     dust_cache: Program,
@@ -549,6 +570,8 @@ unsafe fn make_renderer() -> Result<Renderer, String> {
     let cones = link(&gl, CONE_VERTEX, CONE_FRAGMENT).map_err(|e| format!("vapour cone {e}"))?;
     let dust = link(&gl, DUST_VERTEX, DUST_FRAGMENT).map_err(|e| format!("rotor wash dust {e}"))?;
     let discs = link(&gl, DISC_VERTEX, DISC_FRAGMENT).map_err(|e| format!("propeller disc {e}"))?;
+    let plumes = link(&gl, crate::fx::jet_plume::VERTEX, crate::fx::jet_plume::FRAGMENT).map_err(|e| format!("jet plume {e}"))?;
+    let haze = link(&gl, crate::fx::jet_plume::VERTEX, crate::fx::jet_plume::HAZE_FRAGMENT).map_err(|e| format!("heat haze {e}"))?;
     let dust_cache = link(&gl, DUST_CACHE_VERTEX, DUST_CACHE_FRAGMENT).map_err(|e| format!("dust material cache {e}"))?;
     let (mut vao, mut vbo) = (0, 0);
     (gl.GenVertexArrays)(1, &mut vao);
@@ -590,7 +613,7 @@ unsafe fn make_renderer() -> Result<Renderer, String> {
     (gl.FramebufferTexture2D)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mat_tex, 0);
     (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, prev_fbo as u32);
     log_line("effects: shaders ready");
-    Ok(Renderer { gl, vao, vbo, ribbons, clouds, cones, dust, discs, dust_cache, mat_fbo, mat_tex, noise_tex })
+    Ok(Renderer { gl, vao, vbo, ribbons, clouds, cones, dust, discs, plumes, haze, scene_copy: Mutex::default(), dust_cache, mat_fbo, mat_tex, noise_tex })
 }
 
 unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String> {
@@ -638,6 +661,7 @@ unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String>
         id: program,
         u_view_proj: u(c"view_proj"),
         u_gdepth: u(c"gdepth"),
+        u_scene_copy: u(c"scene_copy"),
         u_gcolor: u(c"gcolor"),
         u_has_gcolor: u(c"has_gcolor"),
         u_gnormal: u(c"gnormal"),
@@ -704,7 +728,127 @@ const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const GL_VIEWPORT: u32 = 0x0BA2;
 
+const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
+const GL_READ_BUFFER: u32 = 0x0C02;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+const GL_RGBA16F: i32 = 0x881A;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
+const GL_ARRAY_BUFFER_BINDING: u32 = 0x8894;
+const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
+const GL_DEPTH_WRITEMASK: u32 = 0x0B72;
+const GL_COLOR_WRITEMASK: u32 = 0x0C23;
+const GL_BLEND_SRC_RGB: u32 = 0x80C9;
+const GL_BLEND_DST_RGB: u32 = 0x80C8;
+const GL_BLEND_SRC_ALPHA: u32 = 0x80CB;
+const GL_BLEND_DST_ALPHA: u32 = 0x80CA;
+
+impl Gl {
+    unsafe fn integer(&self, name: u32) -> u32 {
+        let mut v = 0;
+        (self.GetIntegerv)(name, &mut v);
+        v as u32
+    }
+
+    /// Save once per batch, not once per volume or rotor disc.
+    unsafe fn save_state(&self) -> impl Drop + '_ {
+        let active = self.integer(GL_ACTIVE_TEXTURE);
+        let bindings = [GL_TEXTURE0, GL_TEXTURE1, GL_TEXTURE2, GL_TEXTURE3, GL_TEXTURE4].map(|unit| {
+            (self.ActiveTexture)(unit);
+            (unit, self.integer(GL_TEXTURE_BINDING_2D))
+        });
+        let program = self.integer(GL_CURRENT_PROGRAM);
+        let vao = self.integer(GL_VERTEX_ARRAY_BINDING);
+        let buffer = self.integer(GL_ARRAY_BUFFER_BINDING);
+        let caps = [GL_BLEND, GL_CULL_FACE, GL_DEPTH_TEST].map(|cap| (cap, (self.IsEnabled)(cap) != 0));
+        let [src, dst, src_a, dst_a] = [GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA, GL_BLEND_DST_ALPHA].map(|n| self.integer(n));
+        let depth = self.integer(GL_DEPTH_WRITEMASK);
+        let mut mask = [0; 4];
+        (self.GetIntegerv)(GL_COLOR_WRITEMASK, mask.as_mut_ptr());
+
+        struct Restore<F: Fn()>(F);
+        impl<F: Fn()> Drop for Restore<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        Restore(move || {
+            (self.UseProgram)(program);
+            (self.BindVertexArray)(vao);
+            (self.BindBuffer)(GL_ARRAY_BUFFER, buffer);
+            for (unit, tex) in bindings {
+                (self.ActiveTexture)(unit);
+                (self.BindTexture)(GL_TEXTURE_2D, tex);
+            }
+            (self.ActiveTexture)(active);
+            (self.BlendFuncSeparate)(src, dst, src_a, dst_a);
+            (self.DepthMask)(depth as u8);
+            (self.ColorMask)(mask[0] as u8, mask[1] as u8, mask[2] as u8, mask[3] as u8);
+            for (cap, on) in caps {
+                (if on { self.Enable } else { self.Disable })(cap);
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct SceneCopy {
+    scene_copy_tex: u32,
+    copy_fbo: u32,
+    size: (i32, i32),
+}
+
 impl Renderer {
+    /// Copy the lit draw attachment, which need not be the current read FBO.
+    /// Leave the copy on unit 1 for the haze shader (which never reads
+    /// albedo). The batch guard restores texture bindings after the draw.
+    unsafe fn copy_scene(&self, size: (f32, f32)) -> bool {
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        let gl = &self.gl;
+        let draw = gl.integer(GL_DRAW_FRAMEBUFFER_BINDING);
+        if w <= 0 || h <= 0 || draw == 0 {
+            return false;
+        }
+        let mut copy = self.scene_copy.lock().unwrap_or_else(|e| e.into_inner());
+        if copy.copy_fbo == 0 {
+            (gl.GenFramebuffers)(1, &mut copy.copy_fbo);
+            (gl.GenTextures)(1, &mut copy.scene_copy_tex);
+        }
+        (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, copy.copy_fbo);
+        (gl.ActiveTexture)(GL_TEXTURE1);
+        (gl.BindTexture)(GL_TEXTURE_2D, copy.scene_copy_tex);
+        if copy.size != (w, h) {
+            (gl.TexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, std::ptr::null());
+            for (name, value) in [(GL_TEXTURE_MIN_FILTER, GL_LINEAR), (GL_TEXTURE_MAG_FILTER, GL_LINEAR), (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE), (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)] {
+                (gl.TexParameteri)(GL_TEXTURE_2D, name, value as i32);
+            }
+            (gl.FramebufferTexture2D)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, copy.scene_copy_tex, 0);
+            if (gl.CheckFramebufferStatus)(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, draw);
+                return false;
+            }
+            copy.size = (w, h);
+        }
+        let read = gl.integer(GL_READ_FRAMEBUFFER_BINDING);
+        (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, draw);
+        let read_buffer = gl.integer(GL_READ_BUFFER);
+        (gl.ReadBuffer)(GL_COLOR_ATTACHMENT0);
+        let scissor = (gl.IsEnabled)(GL_SCISSOR_TEST) != 0;
+        if scissor {
+            (gl.Disable)(GL_SCISSOR_TEST);
+        }
+        (gl.BlitFramebuffer)(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if scissor {
+            (gl.Enable)(GL_SCISSOR_TEST);
+        }
+        (gl.ReadBuffer)(read_buffer);
+        (gl.BindFramebuffer)(GL_READ_FRAMEBUFFER, read);
+        (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, draw);
+        true
+    }
+
     /// Writes each probe's ground material into its texel of `mat_tex` (`DUST_CACHE_VERTEX`); a
     /// probe whose ground is off screen leaves its texel as it was.
     #[allow(clippy::too_many_arguments)]
@@ -722,8 +866,7 @@ impl Renderer {
     }
 
     /// Premultiplied-alpha triangles over the lit scene; hidden behind geometry by the shader (the
-    /// G-buffer depth), so no depth test. Leaves blending off: `draw_pre` turns it back on for the
-    /// game's glass pass (which sets depth and cull itself).
+    /// G-buffer depth), so no depth test. Refraction replaces the scene colour directly.
     #[allow(clippy::too_many_arguments)]
     /// `gcolor`, `gnormal`: the G-buffer's albedo and normals (0: unknown), for shaders that read
     /// them; `disc`: the disc
@@ -738,6 +881,7 @@ impl Renderer {
         (gl.UseProgram)(p.id);
         (gl.UniformMatrix4fv)(p.u_view_proj, 1, 0, view_proj.as_ptr());
         (gl.Uniform1i)(p.u_gdepth, 0);
+        (gl.Uniform1i)(p.u_scene_copy, 1);
         (gl.Uniform1i)(p.u_gcolor, 1);
         (gl.Uniform1i)(p.u_has_gcolor, (gcolor != 0) as i32);
         (gl.Uniform1i)(p.u_gnormal, 3);
@@ -762,8 +906,6 @@ impl Renderer {
             (gl.Uniform4fv)(p.u_disc_eye, 1, d.eye.as_ptr());
             (gl.Uniform4fv)(p.u_disc_box, 1, d.slab.as_ptr());
         }
-        let mut prev_vao = 0i32;
-        (gl.GetIntegerv)(GL_VERTEX_ARRAY_BINDING, &mut prev_vao);
         (gl.BindVertexArray)(self.vao);
         let reads_gcolor = p.u_gcolor >= 0;
         if reads_gcolor {
@@ -801,38 +943,16 @@ impl Renderer {
         (gl.DepthMask)(0);
         (gl.Disable)(GL_CULL_FACE);
         (gl.ColorMask)(1, 1, 1, 1);
-        if mode == GL_POINTS {
+        if mode == GL_POINTS || p.u_scene_copy >= 0 {
             (gl.Disable)(GL_BLEND);
         } else {
             (gl.Enable)(GL_BLEND);
             (gl.BlendFunc)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
         (gl.DrawArrays)(mode, 0, (data.len() / stride) as i32);
-        (gl.Disable)(GL_BLEND);
         for i in 0..attrs.len() {
             (gl.DisableVertexAttribArray)(i as u32);
         }
-        (gl.BindBuffer)(GL_ARRAY_BUFFER, 0);
-        (gl.BindVertexArray)(prev_vao as u32);
-        (gl.BindTexture)(GL_TEXTURE_2D, 0);
-        if reads_gcolor {
-            (gl.ActiveTexture)(GL_TEXTURE1);
-            (gl.BindTexture)(GL_TEXTURE_2D, 0);
-        }
-        if reads_cache {
-            (gl.ActiveTexture)(GL_TEXTURE2);
-            (gl.BindTexture)(GL_TEXTURE_2D, 0);
-        }
-        if reads_gnormal {
-            (gl.ActiveTexture)(GL_TEXTURE3);
-            (gl.BindTexture)(GL_TEXTURE_2D, 0);
-        }
-        if reads_noise {
-            (gl.ActiveTexture)(GL_TEXTURE4);
-            (gl.BindTexture)(GL_TEXTURE_2D, 0);
-        }
-        (gl.ActiveTexture)(GL_TEXTURE0);
-        (gl.UseProgram)(0);
     }
 }
 

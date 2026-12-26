@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex};
 
 use crate::game::editor::ptr_ok;
 use crate::logging::log_line;
-use crate::memory::{read_u32_at, read_usize_at};
+use crate::memory::{read_u32_at, read_usize_at, readable, PTR_MIN};
 use crate::offsets::*;
 
 /// The propeller tick hook is in: the plugin may take over propellers (else the game's stay).
@@ -28,6 +28,7 @@ pub(super) struct PropLoad {
     pub(super) mass: f64,
     pub(super) i_phys: f64,
     pub(super) i_slot: f64,
+    pub(super) coupled: bool,
     pub(super) prev_next: Option<f64>,
 }
 static PROP_LOADS: std::sync::LazyLock<Mutex<HashMap<usize, PropLoad>>> = std::sync::LazyLock::new(Default::default);
@@ -89,7 +90,11 @@ pub(crate) unsafe fn prop_after_tick(comp: usize, w_in: f32) {
 /// speed by only `i_slot / i_phys` of it, so an unpowered rotor coasts and winds up as real blades
 /// would.
 fn next_speed(l: &PropLoad, w_in: f64) -> f64 {
-    let j_drive = l.prev_next.map_or(0.0, |pn| (l.mass * (w_in - pn) * l.sign).max(0.0));
+    let j_drive = if l.coupled {
+        l.prev_next.map_or(0.0, |pn| (l.mass * (w_in - pn) * l.sign).max(0.0))
+    } else {
+        0.0
+    };
     let q_drive = if l.mass * l.per_nm > 1e-12 { j_drive / (l.mass * l.per_nm) } else { 0.0 };
     let q_eff = if l.i_slot < l.i_phys {
         let alpha_i = (l.i_slot / l.i_phys).clamp(0.02, 1.0);
@@ -134,8 +139,100 @@ pub(crate) unsafe fn prop_shaft_speed(comp: usize) -> f64 {
     f32::from_bits(read_u32_at(comp + if linked { OFF_PROP_SHAFT } else { OFF_PROP_SPEED })) as f64
 }
 
-/// Live state of a propeller part.
-pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::physics::model::PropLive, bool, bool)> {
+/// How strongly a propeller or rotor is coupled to external shaft mass (`0.0` = free-spinning
+/// or behind a disengaged clutch, `1.0` = driven/braked by an engine, motor, turbine, or other
+/// coupled shaft mass). Walks the live shaft net and active bridges (`factor > 0.001`), skipping
+/// this part's own slots. Falls back to `1.0` if the net layout fails self-verification.
+pub(super) unsafe fn prop_shaft_coupling(comp: usize) -> f64 {
+    const OFF_SLOT_A: usize = 0x1B8;
+    const OFF_SLOT_B: usize = 0x208;
+    const SLOT_NET: usize = 0x20;
+    const SLOT_MASS: usize = 0x28;
+    const SLOT_FLOW: usize = 0x30;
+    const SLOT_TOTAL_MASS: usize = 0x34;
+    const SLOT_PARTNER: usize = 0x38;
+    const SLOT_FACTOR: usize = 0x40;
+    const NET_W: usize = 0x00;
+    const NET_TOTAL_MASS: usize = 0x08;
+    const NET_RING_DATA: usize = 0x10;
+    const NET_RING_CAP: usize = 0x18;
+    const NET_RING_OFF: usize = 0x1C;
+    const NET_RING_COUNT: usize = 0x20;
+    const NET_SIZE: usize = 0x30;
+    const SLOT_SIZE: usize = 0x48;
+
+    let slot_a = comp + OFF_SLOT_A;
+    let slot_b = comp + OFF_SLOT_B;
+    let net0 = read_usize_at(slot_a + SLOT_NET);
+    if net0 == 0 {
+        return 0.0;
+    }
+    if net0 < PTR_MIN || !ptr_ok(net0, NET_SIZE) {
+        return 1.0;
+    }
+    // Self-verify the net struct layout against the slot values the solver wrote back.
+    if read_u32_at(net0 + NET_W) != read_u32_at(slot_a + SLOT_FLOW)
+        || read_u32_at(net0 + NET_TOTAL_MASS) != read_u32_at(slot_a + SLOT_TOTAL_MASS)
+    {
+        return 1.0;
+    }
+    let mut visited = [0usize; 32];
+    let mut queue = [(0usize, 0.0f64); 32];
+    let (mut head, mut tail, mut n_vis) = (0usize, 1usize, 1usize);
+    visited[0] = net0;
+    queue[0] = (net0, 1.0);
+
+    let mut found_self = false;
+    let mut other_mass = 0.0f64;
+
+    while head < tail {
+        let (net, f_acc) = queue[head];
+        head += 1;
+        let data = read_usize_at(net + NET_RING_DATA);
+        let cap = read_u32_at(net + NET_RING_CAP) as usize;
+        let off = read_u32_at(net + NET_RING_OFF) as usize;
+        let count = read_u32_at(net + NET_RING_COUNT) as usize;
+        if data < PTR_MIN || cap == 0 || cap > 4096 || count > cap || !readable(data, cap * 8) {
+            return if net == net0 { 1.0 } else { (other_mass / 0.25).clamp(0.0, 1.0) };
+        }
+        for i in 0..count {
+            let slot = read_usize_at(data + ((off + i) % cap) * 8);
+            if slot == slot_a {
+                found_self = true;
+            }
+            if slot < PTR_MIN || !ptr_ok(slot, SLOT_SIZE) {
+                continue;
+            }
+            if slot != slot_a && slot != slot_b {
+                let m = f32::from_bits(read_u32_at(slot + SLOT_MASS)) as f64;
+                if m.is_finite() && m > 1e-4 {
+                    other_mass += m * f_acc;
+                }
+            }
+            let partner = read_usize_at(slot + SLOT_PARTNER);
+            if partner >= PTR_MIN && ptr_ok(partner, SLOT_SIZE) {
+                let factor = f32::from_bits(read_u32_at(slot + SLOT_FACTOR)) as f64;
+                if factor.is_finite() && factor > 0.001 {
+                    let pnet = read_usize_at(partner + SLOT_NET);
+                    if pnet >= PTR_MIN && ptr_ok(pnet, NET_SIZE) && !visited[..n_vis].contains(&pnet) && n_vis < visited.len() {
+                        visited[n_vis] = pnet;
+                        n_vis += 1;
+                        queue[tail] = (pnet, f_acc * factor * 0.95);
+                        tail += 1;
+                    }
+                }
+            }
+        }
+        if net == net0 && !found_self {
+            return 1.0;
+        }
+    }
+
+    (other_mass / 0.25).clamp(0.0, 1.0)
+}
+
+/// Live state of a propeller part: `(live, linked, coupling, hinged)`.
+pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate::physics::model::PropLive, bool, f64, bool)> {
     let a = stormworks_core::addrs::get();
     let off_force_acc = a.off_prop_force_acc.unwrap_or(OFF_PROP_FORCE_ACC);
     let off_reverse = a.off_prop_reverse.unwrap_or(OFF_PROP_REVERSE);
@@ -152,6 +249,7 @@ pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate:
     let angle = f(OFF_PROP_ANGLE);
     let pitch = (read_u32_at(comp + OFF_PROP_PITCH) as i32 as f64 + f(OFF_PROP_COLLECTIVE)).clamp(-1.0, 1.0);
     let linked = read_usize_at(comp + OFF_PROP_LINK) != 0;
+    let coupling = if linked { prop_shaft_coupling(comp) } else { 0.0 };
     let live = crate::physics::model::PropLive {
         w: prop_shaft_speed(comp),
         pitch,
@@ -165,7 +263,7 @@ pub(super) unsafe fn prop_live_state(comp: usize, rotor: bool) -> Option<(crate:
         flip: crate::rotor::blur::hinge_against(comp),
     };
     let ok = [live.w, live.pitch, live.cyclic[0], live.cyclic[1], live.length].iter().all(|v| v.is_finite()) && active > 0;
-    ok.then_some((live, linked, read_usize_at(comp + OFF_PROP_HINGE) != 0))
+    ok.then_some((live, linked, coupling, read_usize_at(comp + OFF_PROP_HINGE) != 0))
 }
 
 #[cfg(test)]
@@ -173,7 +271,7 @@ mod tests {
     use super::*;
 
     fn load(torque: f64, prev_next: Option<f64>) -> PropLoad {
-        PropLoad { torque, sign: 1.0, per_nm: 1e-4, step: 0, mass: 10.0, i_phys: 1000.0, i_slot: 100.0, prev_next }
+        PropLoad { torque, sign: 1.0, per_nm: 1e-4, step: 0, mass: 10.0, i_phys: 1000.0, i_slot: 100.0, coupled: true, prev_next }
     }
 
     /// Unpowered (nothing added since the last tick), drag slows the shaft at the slot's share of
@@ -190,6 +288,9 @@ mod tests {
         let driven = next_speed(&load(500.0, Some(w - 0.03)), w);
         let q = 300.0 + 0.6 * 200.0;
         assert!((driven - (w * 0.9999 - 1e-4 * q)).abs() < 1e-9, "{driven}");
+        // Uncoupled (e.g. disengaged clutch): solver lag must not look like engine drive.
+        let free = next_speed(&PropLoad { coupled: false, ..load(500.0, Some(w - 0.03)) }, w);
+        assert!((free - coast).abs() < 1e-9, "{free} vs {coast}");
         // A windmilling rotor (the air drives it) speeds up on the blades' own inertia too.
         assert!((next_speed(&load(-500.0, Some(w)), w) - (w * 0.9999 + 0.005)).abs() < 1e-9);
     }

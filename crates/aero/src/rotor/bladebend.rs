@@ -258,47 +258,67 @@ fn shape_slope(s: f64) -> f64 {
 /// Steps the bent centreline is traced in.
 const TRACE: usize = 512;
 
-/// The blade bent along its span so the tip rises `lift` × the bent length (negative: droops),
-/// keeping its length: each point keeps its distance along the curved centreline (mesh y = 0) and
-/// its height off it, and normals turn with the local slope. Inward of the root nothing moves.
+/// Arc-length lookup shared by a sharp blade and the rings of its blurred disc.
+pub struct Bend {
+    span: Span,
+    lift: f64,
+    table: Vec<(f64, f64)>,
+}
+
+impl Bend {
+    pub fn new(span: Span, lift: f64) -> Self {
+        Self { span, lift, table: trace(lift) }
+    }
+
+    pub fn radius(&self) -> f64 {
+        self.span.root + self.span.len
+    }
+
+    /// Mesh x, height and rotation about +z at unbent radius `r`. The grip stays straight.
+    pub fn centre(&self, r: f64) -> (f64, f64, f64) {
+        let span = self.span;
+        let s = (r - span.root) / span.len;
+        let th = self.lift * shape_slope(s);
+        let (a, y) = if s <= 0.0 {
+            return (span.sign * r, 0.0, 0.0);
+        } else if s >= 1.0 {
+            let (a, y) = self.table[TRACE];
+            (a + (s - 1.0) * th.cos(), y + (s - 1.0) * th.sin())
+        } else {
+            let f = s * TRACE as f64;
+            let i = (f as usize).min(TRACE - 1);
+            let t = f - i as f64;
+            let (a0, y0) = self.table[i];
+            let (a1, y1) = self.table[i + 1];
+            (a0 + (a1 - a0) * t, y0 + (y1 - y0) * t)
+        };
+        (span.sign * (span.root + a * span.len), y * span.len, span.sign * th)
+    }
+
+    /// Widen each section before turning it with the local slope. Its normal takes the
+    /// inverse transpose of the section scale, never a scale of the curved centreline.
+    pub fn mesh(&self, m: &Mesh, width: f64) -> Mesh {
+        let verts = m.verts.iter().map(|v| {
+            let (x, y, angle) = self.centre(self.span.sign * v.pos[0] as f64);
+            let (sn, cs) = angle.sin_cos();
+            let h = v.pos[1] as f64 * width;
+            let [nx, ny, nz] = v.normal.map(f64::from);
+            let nx = nx * width;
+            let norm = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+            Vert {
+                pos: [(x - h * sn) as f32, (y + h * cs) as f32, (v.pos[2] as f64 * width) as f32],
+                rgba: v.rgba,
+                normal: [nx * cs - ny * sn, nx * sn + ny * cs, nz].map(|n| (n / norm) as f32),
+            }
+        }).collect();
+        let mut out = Mesh { verts, indices: m.indices.clone(), subs: m.subs.clone() };
+        fit_boxes(&mut out);
+        out
+    }
+}
+
 pub fn bend(m: &Mesh, span: Span, lift: f64) -> Mesh {
-    let theta = |s: f64| lift * shape_slope(s);
-    let table = trace(lift);
-    let centre = |s: f64| -> (f64, f64, f64) {
-        if s <= 0.0 {
-            return (s, 0.0, 0.0);
-        }
-        let th_tip = theta(1.0);
-        if s >= 1.0 {
-            let (a, u) = table[TRACE];
-            return (a + (s - 1.0) * th_tip.cos(), u + (s - 1.0) * th_tip.sin(), th_tip);
-        }
-        let f = s * TRACE as f64;
-        let i = (f as usize).min(TRACE - 1);
-        let t = f - i as f64;
-        let (a0, u0) = table[i];
-        let (a1, u1) = table[i + 1];
-        (a0 + (a1 - a0) * t, u0 + (u1 - u0) * t, theta(s))
-    };
-    let verts = m
-        .verts
-        .iter()
-        .map(|v| {
-            let u = span.sign * v.pos[0] as f64;
-            let s = (u - span.root) / span.len;
-            let (a, c, th) = centre(s);
-            let (sn, cs) = th.sin_cos();
-            let y = v.pos[1] as f64;
-            let u2 = span.root + a * span.len - y * sn;
-            let y2 = c * span.len + y * cs;
-            let (nu, ny) = (span.sign * v.normal[0] as f64, v.normal[1] as f64);
-            let (nu2, ny2) = (nu * cs - ny * sn, nu * sn + ny * cs);
-            Vert { pos: [(span.sign * u2) as f32, y2 as f32, v.pos[2]], rgba: v.rgba, normal: [(span.sign * nu2) as f32, ny2 as f32, v.normal[2]] }
-        })
-        .collect();
-    let mut out = Mesh { verts, indices: m.indices.clone(), subs: m.subs.clone() };
-    fit_boxes(&mut out);
-    out
+    Bend::new(span, lift).mesh(m, 1.0)
 }
 
 /// The bent centreline (along, up) in blade lengths at `TRACE + 1` even steps: it turns by
@@ -394,6 +414,46 @@ mod tests {
             assert!(n.y * cut.verts[t[0] as usize].normal[1] as f64 > 0.0);
         }
         assert!(parse(&write(&cut).unwrap()).is_some());
+    }
+
+    #[test]
+    fn width_only_scales_the_section_not_bend_or_droop() {
+        let m = plank();
+        let span = span_of(&m).unwrap();
+        for angle in [-0.08, 0.14] {
+            let bend = Bend::new(span, lift_for(span, angle));
+            let reference = bend.mesh(&m, 1.0);
+            for w in [0.25, 0.5, 1.0, 1.5, 2.0] {
+                let b = bend.mesh(&m, w);
+                let tip = &b.verts[1];
+                assert_eq!(tip.pos[..2], reference.verts[1].pos[..2]);
+                assert_eq!(tip.normal, reference.verts[1].normal);
+                assert!((tip.pos[2] as f64 + w * 0.1).abs() < 1e-7);
+                let h = b.verts[5].pos;
+                let thickness = (tip.pos[0] - h[0]).hypot(tip.pos[1] - h[1]);
+                assert!((thickness as f64 - w * 0.02).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn blur_rings_follow_the_drawn_bent_centreline_and_normals() {
+        use crate::math::v3;
+        let m = plank();
+        let span = span_of(&m).unwrap();
+        let cut = subdivide(&m, span, &stations(span, 24));
+        for angle in [-0.06, 0.13] {
+            let curve = Bend::new(span, lift_for(span, angle));
+            let bent = curve.mesh(&cut, 1.0);
+            let (s, c) = 0.04_f64.sin_cos();
+            let axes = [v3(c, -s, 0.0), v3(s, c, 0.0), v3(0.0, 0.0, 1.0)];
+            for (p, q) in cut.verts.iter().zip(&bent.verts).filter(|(p, _)| p.pos[1] == 0.0) {
+                let (centre, frame) = super::super::bladepose::blade_ring(Some(&curve), -p.pos[0] as f64, axes);
+                let height = axes[0].y * q.pos[0] as f64 + axes[1].y * q.pos[1] as f64;
+                assert!((centre.y - height).abs() < 1e-6);
+                assert!((frame[1].y - (axes[0].y * q.normal[0] as f64 + axes[1].y * q.normal[1] as f64)).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

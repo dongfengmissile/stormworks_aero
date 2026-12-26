@@ -114,7 +114,7 @@ mod file {
         use super::{flags, floats, ANALYSIS_KEY, FLIGHT_DATA_KEY, UNDO_KEY, VEHICLES_KEY, WING_PICK_KEY, WING_SELECT_KEY};
 
         /// What the mod manager shows: the "All vehicles" settings and every key.
-        fn list() -> [Setting; 21] {
+        fn list() -> [Setting; 22] {
             let labels = [
                 ("Plugin flight model", "Use custom aerodynamics instead of stock air physics. Water physics are unchanged."),
                 ("Propeller and rotor model", "Simulate propellers and rotors with blade-element theory and propwash."),
@@ -123,7 +123,7 @@ mod file {
                 ("Rotor blur", "Render motion blur on fast-spinning blades."),
                 ("Jet exhaust smoke", "Enable exhaust smoke on jet engines."),
                 ("Jet engine tweaks", "Increase jet thrust with airspeed (ram-air effect)."),
-                ("Aerodynamic effects", "Enable wingtip vortices, wing condensation, and Mach clouds in humid air."),
+                ("Effects", "Show wingtip vortices, condensation, Mach clouds, rotor wash dust, and jet heat haze."),
                 ("Condensation in any weather", "Show condensation effects regardless of humidity."),
                 ("Addon and mission vehicles", "Apply custom aerodynamics to addon and mission vehicles."),
                 ("G-force effects", "Seated players grey out, black out and pass out under high g, with red-out under negative g, and take damage at extreme g."),
@@ -131,6 +131,7 @@ mod file {
                 ("Wing flex affects flight", "Wing bending, twisting, and flutter affect lift, roll control, and handling."),
                 ("Mach clouds", "Show transonic vapor cones around aircraft near the speed of sound."),
                 ("Rotor wash dust", "Show dust, snow and spray kicked up by rotor downwash near the ground."),
+                ("Heat haze", "Refract the view behind hot jet exhausts, with or without afterburner."),
             ];
             const FLIGHT: Option<&str> = Some("Flight");
             const DISPLAY: Option<&str> = Some("Display");
@@ -160,6 +161,7 @@ mod file {
                 flag(8, DISPLAY, 1, &["aero_effects"]),
                 flag(13, DISPLAY, 1, &["aero_effects"]),
                 flag(14, DISPLAY, 1, &["aero_effects"]),
+                flag(15, DISPLAY, 1, &["aero_effects"]),
                 Setting {
                     id: "analysis_window",
                     label: "Analysis window",
@@ -256,7 +258,7 @@ mod file {
         }
     }
 
-    fn flags() -> [(&'static str, &'static AtomicBool); 15] {
+    fn flags() -> [(&'static str, &'static AtomicBool); 16] {
         [
             ("flight_model", &crate::game::flight::ENABLED),
             ("propeller_model", &crate::game::flight::PROPS),
@@ -273,6 +275,7 @@ mod file {
             ("wing_flex_aero", &crate::game::flight::WING_FLEX_AERO),
             ("aero_effects_mach_clouds", &crate::fx::MACH_CLOUDS),
             ("aero_effects_rotor_dust", &crate::fx::DUST),
+            ("aero_effects_heat_haze", &crate::fx::HEAT_HAZE),
         ]
     }
 
@@ -456,6 +459,15 @@ mod tests {
         let with_f = encode_all(&[("flight_model", true)], &[("g_force_intensity", 1.5)]);
         assert_eq!(decode_f32(&with_f, "g_force_intensity"), Some(1.5));
         assert_eq!(decode_f32(&with_f, "missing"), None);
+    }
+
+    #[test]
+    fn heat_haze_and_parent_save_independently() {
+        let old = encode(&[("aero_effects", false)]);
+        assert_eq!(decode(&old, "aero_effects_heat_haze"), None);
+        let text = encode(&[("aero_effects_heat_haze", false), ("aero_effects", true)]);
+        assert_eq!(decode(&text, "aero_effects"), Some(true));
+        assert_eq!(decode(&text, "aero_effects_heat_haze"), Some(false));
     }
 
     #[test]

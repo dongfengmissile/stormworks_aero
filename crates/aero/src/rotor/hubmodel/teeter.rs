@@ -14,8 +14,8 @@ use super::shape::*;
 use super::swash::{End, Swash};
 use super::{dir, new_mesh, put, Check, Fit, Input, Piece, Placed};
 
-/// Built-in precone, rad (Bell heads: a few degrees; estimate).
-pub const PRECONE: f64 = 2.5 * std::f64::consts::PI / 180.0;
+use crate::physics::prop::TEETER_PRECONE as PRECONE;
+
 /// Teeter stops, rad (estimate; beyond them the blades bend).
 pub const STOP: f64 = 11.0 * std::f64::consts::PI / 180.0;
 
@@ -181,7 +181,7 @@ pub fn pose(g: &Geo, fit: &Fit, inp: &Input, out: &mut Vec<Placed>) -> Check {
         put(out, g.m.grip, grip, Some(i));
         // Blade: the rest of its flap (coning past the precone, the disc past the stops) is bend.
         let side = if i == 0 { 1.0 } else { -1.0 };
-        let bend = inp.flap_at(psi) - (PRECONE + side * t);
+        let bend = inp.bend + (inp.flap_at(psi) - inp.cone - side * t);
         out.push(Placed { piece: Piece::Blade(i), xf: grip * fit.blade_scale(), turns: true, blade: Some(i), bend });
         // Mixing lever on the bar frame, its pitch link down to the horn.
         let frame = tilt * turn;

@@ -4,7 +4,7 @@
 //! low-poly look and palette. Built in the game blade's mesh frame (scale 1: the span along −x, the
 //! leading edge toward +z, y up, the pitch axis on x at the quarter chord), so it takes the game
 //! blade's place wherever that is drawn and bent (`bladebend`); the head's `Fit::blade_scale`
-//! draws it at the part's size and width.
+//! draws it at the part's size. Width is built into the sections before bending.
 
 use super::m::*;
 use super::shape::Rgba;
@@ -241,13 +241,7 @@ pub fn make(kit: &Kit, chord: f64, sub0: &Sub) -> Option<Mesh> {
         // (z, y) turned nose up by a about the pitch axis.
         [p[0] * cs - p[1] * sn, p[1] * cs + p[0] * sn]
     };
-    // Part metres to the mesh frame (`Fit::blade_scale` undone): points and normals.
-    let (sx, sw) = (fit.scale, fit.scale * fit.width);
-    let to_mesh = |r: f64, zy: [f64; 2]| [(-r / sx) as f32, (zy[1] / sw) as f32, (zy[0] / sw) as f32];
-    let nrm_mesh = |n: V3| {
-        let m = unit_or([n[0] * sx, n[1] * sw, n[2] * sw], X);
-        m.map(|x| x as f32)
-    };
+    let to_mesh = |r: f64, zy: [f64; 2]| [-r, zy[1], zy[0]].map(|x| (x / fit.scale) as f32);
 
     let rings: Vec<Vec<[f64; 2]>> = st.iter().map(|&r| plan.contour(r).into_iter().map(|p| rot(p, twist(r))).collect()).collect();
     let n = rings[0].len();
@@ -270,7 +264,7 @@ pub fn make(kit: &Kit, chord: f64, sub0: &Sub) -> Option<Mesh> {
             };
             // Flat shaded: the face's own corners, its normal across its diagonals.
             let q = [(k, j), (k, j1), (k + 1, j1), (k + 1, j)];
-            let nm = nrm_mesh(unit_or(cross(sub(at3(k + 1, j1), at3(k, j)), sub(at3(k, j1), at3(k + 1, j))), Y));
+            let nm = unit_or(cross(sub(at3(k + 1, j1), at3(k, j)), sub(at3(k, j1), at3(k + 1, j))), Y).map(|x| x as f32);
             let base = verts.len() as u32;
             for (kk, jj) in q {
                 verts.push(Vert { pos: to_mesh(st[kk], rings[kk][jj]), rgba: col, normal: nm });
@@ -283,7 +277,7 @@ pub fn make(kit: &Kit, chord: f64, sub0: &Sub) -> Option<Mesh> {
         let col = if k > 0 { EDGE } else { BODY };
         let ring = &rings[k];
         let centre = ring.iter().fold([0.0, 0.0], |s, p| [s[0] + p[0] / n as f64, s[1] + p[1] / n as f64]);
-        let nm = nrm_mesh([out, 0.0, 0.0]);
+        let nm = [out as f32, 0.0, 0.0];
         let base = verts.len() as u32;
         verts.push(Vert { pos: to_mesh(st[k], centre), rgba: col, normal: nm });
         for p in ring {

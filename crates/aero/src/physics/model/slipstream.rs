@@ -295,7 +295,7 @@ impl Model {
         let step_up = if prop_like && d.max_force <= 5_000.0 && geom.radius < 1.5 { (w.abs() / 8.0).clamp(1.0, 2.5) } else { 1.0 };
         let per_nm = if mass > 0.0 { step_up * d.rotation_speed / (60.0 * 2.0 * PI * inertia * mass) } else { 0.0 };
         let i_b = 1.225 * 2.0 * PI * geom.chord * geom.radius.powi(4) / crate::physics::prop::LOCK_NUMBER;
-        let i_phys = (1.15 * blades.clamp(1, 8) as f64 * i_b).max(5.0);
+        let i_phys = (1.15 * blades.clamp(1, 8) as f64 * i_b).max(0.005);
         let i_slot = inertia * (1.0 + mass) / d.rotation_speed.powi(2).max(1e-4);
         (mass, per_nm, i_phys, i_slot)
     }
@@ -399,16 +399,15 @@ impl Model {
         crate::rotor::lag::Params::of(&self.prop_geom(k, blades, length), self.props[k].lag_damping)
     }
 
-    /// Forces of propeller `k` on body pose `lb` at mean inflow `v` (m/s).
     /// A stopped rotor's drawn coning and bend (`PropOut::cone`, `bend`), shaft upright: for a body
     /// that is asleep and steps no physics.
     pub fn prop_rest(&self, k: usize, s: &PropLive) -> (f64, f64) {
         let geom = self.prop_geom(k, s.blades, s.length);
         let cone = geom.coning(0.0, 0.0, 9.81);
-        let turn = if s.reversed { -1.0 } else { 1.0 };
-        (cone * turn, geom.bend_of(cone) * turn)
+        (cone, geom.bend_of(cone))
     }
 
+    /// Forces of propeller `k` on body pose `lb` at mean inflow `v` (m/s).
     pub fn prop_live(&self, k: usize, lb: &LiveBody, s: &PropLive, v: f64, vrs: bool) -> PropOut {
         self.prop_live_step(k, lb, s, v, vrs, None, 0.0)
     }
@@ -449,9 +448,9 @@ impl Model {
         // "Coaxial" rotors are one disc with a power output on top for a second rotor.
         let (f, flap) = geom.forces_lagged(&flow, v, prev_flap, dt);
         let q = geom.inflow(&flow, &f, v, vrs);
-        // The thrust and coning act along `axis`, which is the part's shaft turned round when reversed.
-        let cone = geom.coning(f.thrust, flow.omega, 9.81 * axis.y);
+        // The grips, precone and stops stay on the part's own shaft when thrust is reversed.
         let turn = if s.reversed { -1.0 } else { 1.0 };
+        let cone = geom.coning(f.thrust * turn, flow.omega, 9.81 * axis.y * turn);
         let (mut force, mut moment) = (f.force, f.moment);
         // Blades lost unevenly: the rest whirl the hub round with the spin (their centrifugal pull)
         // and lift on one side of it. The averaged-over-a-turn model above has neither.
@@ -503,8 +502,8 @@ impl Model {
             blade_angle: flow.pitch,
             stalled: f.stalled,
             disc: f.axis,
-            cone: cone * turn,
-            bend: geom.bend_of(cone) * turn,
+            cone,
+            bend: geom.bend_of(cone),
             lag_harm: f.lag_harm,
             stop: f.stop,
             gyro: geom.gyro(flow.omega),

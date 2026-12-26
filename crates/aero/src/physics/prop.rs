@@ -408,12 +408,13 @@ const REST_PULL: f64 = 6.0;
 /// rotors (Padfield, Helicopter Flight Dynamics: 5..10). The disc lags a pitching or rolling shaft by
 /// 16·q/(γΩ) rad (Prouty), which is most of a helicopter's pitch and roll damping.
 pub(crate) const LOCK_NUMBER: f64 = 8.0;
-/// Drawn blades (`Prop::coning`): a stopped rotor's blades rest on their droop stops (none on a
-/// hingeless hub) and sag `BLADE_SAG / stiffness` past them; the highest they cone to. rad.
+/// The teetering yoke's built-in grip angle (rad), shared with the drawn head.
+pub(crate) const TEETER_PRECONE: f64 = 2.5 * PI / 180.0;
+/// Articulated hinge travel to the droop stop, elastic sag at one g, and upper stop (rad).
 const DROOP_STOP: f64 = 1.0 * PI / 180.0;
 const BLADE_SAG: f64 = 1.5 * PI / 180.0;
 const CONE_STOP: f64 = 12.0 * PI / 180.0;
-/// Hinged and teetering blades: the share of their coning drawn as the blades bowing (the hub
+/// Articulated blades: the share of their coning drawn as the blades bowing (the hub
 /// turns them through the rest), at stiffness 1.
 const BOW: f64 = 0.3;
 
@@ -427,22 +428,28 @@ impl Prop {
         }
     }
 
-    /// Coning of a rotor's blades (rad, toward the axis `thrust` is taken along), for the draw: each
-    /// blade settles where its lift's flap moment about the hub (thrust / N at 0.75 R) less its
-    /// weight's is held by the spin's stiffening and the hub's spring, I_b·Ω²·ν_β². Blade inertia
-    /// from the Lock number, mass from a uniform blade (I_b = m·R²/3). `g_axial`: gravity's pull
-    /// along that axis, m/s² (9.81 for an upright shaft). A slow rotor's blades droop to the stops
-    /// and sag. Propellers: 0.
+    /// Coning toward the part's own shaft (rad). Thrust is positive along it; `g_axial` is 9.81
+    /// for an upright shaft. The lift at 0.75 R and blade weight at 0.5 R are balanced by static
+    /// bending stiffness about the grip angle and centrifugal stiffness about the disc plane.
     pub fn coning(&self, thrust: f64, omega: f64, g_axial: f64) -> f64 {
         if self.propeller || self.tail_rotor || self.blades == 0 || !(self.radius > 0.0) {
             return 0.0;
         }
         let r = self.radius;
         let i_b = 1.225 * 2.0 * PI * self.chord * r.powi(4) / LOCK_NUMBER;
-        let moment = thrust / self.blades as f64 * 0.75 * r - 3.0 * i_b / (r * r) * g_axial * 0.5 * r;
-        let beta = moment / (i_b * omega * omega * (1.0 + self.hub_spring())).max(1e-9);
+        // Uniform blade: I_b = m R²/3. Calibrate the effective static spring to one g of sag,
+        // including hinge travel only where each blade can flap independently.
+        let weight_arm = 1.5 * i_b / r;
         let sag = BLADE_SAG / self.stiffness.max(0.1);
-        let droop = if Hub::of(self.hub_type) == Hub::Hingeless { sag } else { DROOP_STOP + sag };
+        let (grip, droop) = match Hub::of(self.hub_type).dynamics() {
+            Hub::Teetering => (TEETER_PRECONE, sag),
+            Hub::Hingeless => (0.0, sag),
+            _ => (0.0, DROOP_STOP + sag),
+        };
+        let spring = weight_arm * 9.81 / droop;
+        let spin = i_b * omega * omega * (1.0 + self.hub_spring());
+        let moment = thrust / self.blades as f64 * 0.75 * r - weight_arm * g_axial;
+        let beta = (moment + spring * grip) / (spring + spin);
         if beta.is_finite() {
             beta.clamp(-droop, CONE_STOP)
         } else {
@@ -451,11 +458,13 @@ impl Prop {
     }
 
     /// How much of the drawn coning `beta` (`coning`) is the blades bending, rad: all of it on a
-    /// hingeless hub; on the others the hub turns them through the rest down to the droop stop,
-    /// and they bow `BOW / stiffness` of it and sag past the stop.
+    /// hingeless hub, the departure from precone on a teetering yoke, and the elastic share
+    /// plus any sag past the droop stop on articulated heads.
     pub fn bend_of(&self, beta: f64) -> f64 {
         if self.propeller || self.tail_rotor {
             0.0
+        } else if Hub::of(self.hub_type) == Hub::Teetering {
+            beta - TEETER_PRECONE
         } else if Hub::of(self.hub_type) == Hub::Hingeless {
             beta
         } else {
@@ -1043,9 +1052,30 @@ mod rotors {
         let hingeless = Prop { hub_type: Some(Hub::Hingeless), ..rotor() };
         assert_eq!(hingeless.bend_of(3.0 * deg), 3.0 * deg);
         assert!((hingeless.coning(0.0, 0.0, 9.81) + 1.5 * deg).abs() < 1e-12);
-        // The hub spring holds the coning down a little.
-        let (t, w) = (4000.0, 30.0);
-        assert!((hingeless.coning(t, w, 9.81) / hinged.coning(t, w, 9.81) - 1.05 / 1.2).abs() < 1e-3);
+        // In flight the hingeless head has both the stiffer static spring and the larger
+        // centrifugal term. The ratio tends to 1.05 / 1.2 as speed rises.
+        let ratio = |w| hingeless.coning(4000.0, w, 9.81) / hinged.coning(4000.0, w, 9.81);
+        assert!(ratio(30.0) > 0.8 && ratio(30.0) < ratio(60.0) && ratio(60.0) < 1.05 / 1.2);
+    }
+
+    #[test]
+    fn static_coning_is_continuous_through_zero_speed_and_inversion() {
+        for hub in Hub::ALL {
+            let p = Prop { hub_type: Some(hub), ..rotor() };
+            let grip = if hub == Hub::Teetering { TEETER_PRECONE } else { 0.0 };
+            let rest = p.coning(0.0, 0.0, 9.81);
+            let inverted = p.coning(0.0, 0.0, -9.81);
+            assert!((rest + inverted - 2.0 * grip).abs() < 1e-12);
+            assert!(inverted < 5f64.to_radians());
+            assert!((p.coning(0.0, 0.0, 0.0) - grip).abs() < 1e-12);
+            assert!((p.coning(0.0, 0.01, -9.81) - inverted).abs() < 1e-6);
+            let mut last = inverted;
+            for step in 1..=600 {
+                let b = p.coning(0.0, step as f64 * 0.1, -9.81);
+                assert!(b > 0.0 && b < last && last - b < 0.001, "{hub:?}: {last} -> {b}");
+                last = b;
+            }
+        }
     }
 
     /// Cyclic tilts the thrust toward the side asked for, a quarter turn after the pitch change.

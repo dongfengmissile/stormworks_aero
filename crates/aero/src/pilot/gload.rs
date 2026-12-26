@@ -22,12 +22,13 @@ use crate::offsets::*;
 use crate::state::MODULE_BASE;
 
 // Players (c_scene_object_character) and their data (D).
-const OFF_SCENE_CHARACTERS: usize = 0x6430; // ring of D
+pub(crate) const OFF_SCENE_CHARACTERS: usize = 0x6430; // ring of D
 const OFF_SCENE_LOCAL: usize = 0xbbc10; // record, kind 4 = a character; `**(rec+0x90)` = the local player
 const OFF_D_PLAYER: usize = 0x90; // `**` = player, null for NPCs
 const OFF_D_CHAR_ID: usize = 0x98; // u32, the same on every machine
 const OFF_PLAYER_DATA: usize = 0x258; // D*
 const OFF_PLAYER_STATE: usize = 0x28C; // i32, 1 = seated
+const OFF_PLAYER_CAPSULE: usize = 0x478; // physics scene object
 const OFF_PLAYER_SEAT: usize = 0x2100; // seat component
 const OFF_PLAYER_BUTTONS: usize = 0x23A0; // 16 bytes
 const OFF_PLAYER_ANALOG: usize = 0x23E0; // u8
@@ -75,6 +76,12 @@ fn applied(char_id: u32) -> Option<Applied> {
     APPLIED.read().unwrap_or_else(|p| p.into_inner()).get(&char_id).copied()
 }
 
+static EXHAUST_DAMAGE: LazyLock<RwLock<HashMap<u32, f32>>> = LazyLock::new(Default::default);
+
+pub(crate) fn set_exhaust_damage(map: HashMap<u32, f32>) {
+    *EXHAUST_DAMAGE.write().unwrap_or_else(|p| p.into_inner()) = map;
+}
+
 /// This machine's own player's vision: dark, desat, red, out, and when it was set.
 #[derive(Clone, Copy, Default)]
 struct Vision {
@@ -91,6 +98,11 @@ static LOCAL_OUT: AtomicBool = AtomicBool::new(false);
 static LOCAL_OUT_MS: AtomicU64 = AtomicU64::new(0);
 
 fn clear_applied_state() {
+    set_exhaust_damage(HashMap::new());
+    clear_g_state();
+}
+
+fn clear_g_state() {
     APPLIED.write().unwrap_or_else(|p| p.into_inner()).clear();
     *VISION.lock().unwrap_or_else(|p| p.into_inner()) = Vision::default();
     LOCAL_OUT.store(false, Ordering::Relaxed);
@@ -159,6 +171,14 @@ unsafe fn player_of(d: usize) -> usize {
     if ptr_ok(p, OFF_PLAYER_SEAT + 8) { p } else { 0 }
 }
 
+pub(crate) unsafe fn player_data(d: usize) -> Option<(u32, usize)> {
+    if !ptr_ok(d, OFF_D_CHAR_ID + 4) {
+        return None;
+    }
+    let player = player_of(d);
+    (player != 0).then(|| (read_u32_at(d + OFF_D_CHAR_ID), player))
+}
+
 /// This machine's own player.
 unsafe fn local_player(scene: usize) -> usize {
     if !ptr_ok(scene + OFF_SCENE_LOCAL, 8) {
@@ -178,8 +198,33 @@ unsafe fn by_comp_rot(comp: usize, d: V3) -> V3 {
     row(0) * d.x + row(1) * d.y + row(2) * d.z
 }
 
+struct SeatMotion {
+    body: usize,
+    obj: usize,
+    rb: usize,
+    at: V3,
+    up: V3,
+    fwd: V3,
+    v: V3,
+}
+
+pub(crate) enum PlayerLocation {
+    Seated { body: usize, rb: usize, at: V3 },
+    OnFoot { capsule: usize },
+}
+
+/// A missing or invalid seat is not permission to push the player's capsule.
+pub(crate) unsafe fn player_location(player: usize) -> Option<PlayerLocation> {
+    if read_u32_at(player + OFF_PLAYER_STATE) == 1 {
+        let SeatMotion { body, rb, at, .. } = seat_motion(player)?;
+        Some(PlayerLocation::Seated { body, rb, at })
+    } else {
+        Some(PlayerLocation::OnFoot { capsule: read_usize_at(player + OFF_PLAYER_CAPSULE) })
+    }
+}
+
 /// The seated player's seat: occupant up and forward (world, unit) and the seat point's velocity.
-unsafe fn seat_motion(player: usize) -> Option<(usize, V3, V3, V3)> {
+unsafe fn seat_motion(player: usize) -> Option<SeatMotion> {
     if *((player + OFF_PLAYER_STATE) as *const i32) != 1 {
         return None;
     }
@@ -210,8 +255,8 @@ unsafe fn seat_motion(player: usize) -> Option<(usize, V3, V3, V3)> {
     let at = to_world(pos + voxel * 0.25 - v3_f32(body + OFF_BODY_ORIGIN)) + v3(m[12], m[13], m[14]);
     let (com, vel, omega) = (v3_f64(rb + OFF_RB_COM), v3_f64(rb + OFF_RB_LIN_VEL), v3_f64(rb + OFF_RB_ANG_VEL));
     let v = vel + omega.cross(at - com);
-    let ok = [up, fwd, v].iter().all(|x| x.x.is_finite() && x.y.is_finite() && x.z.is_finite()) && up.len() > 0.5 && fwd.len() > 0.5;
-    ok.then(|| (obj, up * (1.0 / up.len()), fwd * (1.0 / fwd.len()), v))
+    let ok = [up, fwd, v, at].iter().all(|x| x.x.is_finite() && x.y.is_finite() && x.z.is_finite()) && up.len() > 0.5 && fwd.len() > 0.5;
+    ok.then(|| SeatMotion { body, obj, rb, at, up: up.norm(), fwd: fwd.norm(), v })
 }
 
 fn to_u8(x: f32) -> u8 {
@@ -233,7 +278,8 @@ pub(crate) unsafe fn on_tick(physics_scene: usize) {
     }
     if !enabled {
         host.tracks.clear();
-        clear_applied_state();
+        // Exhaust damage was refreshed by flight this tick, independently of G-force.
+        clear_g_state();
         if matches!(role, Role::Client(_)) {
             let _ = stormworks_core::steamnet::Channel(GLOAD_CHANNEL).receive();
         }
@@ -292,16 +338,12 @@ unsafe fn host_tick(host: &mut Host, scene: usize, local_id: Option<u32>, hostin
     let tick = host.tick;
     let p = PARAMS.scaled(crate::game::flight::g_force_intensity());
     for d in chars {
-        let player = player_of(d);
-        if player == 0 || !ptr_ok(d + OFF_D_CHAR_ID, 4) {
-            continue;
-        }
-        let id = read_u32_at(d + OFF_D_CHAR_ID);
+        let Some((id, player)) = player_data(d) else { continue };
         let t = host.tracks.entry(id).or_insert_with(Track::new);
         t.seen = tick;
         let k = 1.0 - (-DT / INPUT_TAU).exp();
         match seat_motion(player) {
-            Some((obj, up, fwd, v)) => {
+            Some(SeatMotion { obj, up, fwd, v, .. }) => {
                 t.seated = true;
                 match t.prev {
                     Some((o, pv)) if o == obj && (v - pv).len() < GLITCH_DV => {
@@ -450,15 +492,21 @@ type PlayerHealth = unsafe extern "system" fn(usize, usize, usize, usize, usize,
 static O_PLAYER_HEALTH: stormworks_core::hook::Original<PlayerHealth> = stormworks_core::hook::Original::new();
 
 /// `character_tick_player_health(.., player, ..)`, once per player per tick: host and single
-/// player add the g damage as a health rate (the game zeroes it after each tick, and syncs the
+/// player add g and exhaust damage as a health rate (the game zeroes it after each tick, and syncs the
 /// result to clients). Only runs with the game's player damage on.
 unsafe extern "system" fn player_health_detour(a1: usize, a2: usize, a3: usize, a4: usize, player: usize, a6: usize, a7: usize) -> usize {
     let Some(orig) = stormworks_core::hook::get_orig(&O_PLAYER_HEALTH) else { return 0 };
-    if !crate::game::flight::net_client() && ptr_ok(player + OFF_PLAYER_DAMAGE_RATE, 4) {
-        if let Some(s) = char_id_of(player).and_then(applied).filter(|s| s.damage > 0.0) {
-            // The game's one other writer (a -1200 hp/s kill) must not be softened.
-            let rate = (player + OFF_PLAYER_DAMAGE_RATE) as *mut f32;
-            rate.write_unaligned(rate.read_unaligned().min(-s.damage));
+    // Validate the aligned player base; the f32 rate field isn't pointer-aligned.
+    if !crate::game::flight::net_client() && ptr_ok(player, OFF_PLAYER_DAMAGE_RATE + 4) {
+        if let Some(id) = char_id_of(player) {
+            let g_damage = applied(id).map_or(0.0, |s| s.damage);
+            let exhaust = EXHAUST_DAMAGE.read().unwrap_or_else(|p| p.into_inner()).get(&id).copied().unwrap_or(0.0);
+            let damage = g_damage + exhaust;
+            if damage > 0.0 {
+                // The game's one other writer (a -1200 hp/s kill) must not be softened.
+                let rate = (player + OFF_PLAYER_DAMAGE_RATE) as *mut f32;
+                rate.write_unaligned(rate.read_unaligned().min(-damage));
+            }
         }
     }
     orig(a1, a2, a3, a4, player, a6, a7)

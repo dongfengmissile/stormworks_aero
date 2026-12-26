@@ -202,6 +202,8 @@ mod standalone {
             },
             || {
                 crate::rotor::audio::reset();
+                crate::modjet::audio::reset();
+                crate::modjet::snap::clear();
                 crate::game::flight::restore_air_constants();
             },
         )

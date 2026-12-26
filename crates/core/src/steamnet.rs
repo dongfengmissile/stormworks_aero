@@ -262,6 +262,7 @@ mod imp {
     const CH_MOTION: i32 = 0x5357_4146;
     const CH_GLOAD: i32 = 0x5357_4147;
     const CH_FLEX: i32 = 0x5357_4148;
+    const CH_MODJET: i32 = 0x5357_414A;
 
     fn topic_name(channel: i32) -> Option<&'static str> {
         match channel {
@@ -269,6 +270,7 @@ mod imp {
             CH_MOTION => Some("motion"),
             CH_GLOAD => Some("gload"),
             CH_FLEX => Some("flex"),
+            CH_MODJET => Some("modjet"),
             _ => None,
         }
     }
@@ -327,13 +329,17 @@ mod imp {
     fn on_flex(m: &swml::net::Message<'_>) {
         push_msg(CH_FLEX, m);
     }
+    fn on_modjet(m: &swml::net::Message<'_>) {
+        push_msg(CH_MODJET, m);
+    }
 
     pub(super) fn subscribe_all() {
         SUBSCRIBED.call_once(|| {
             let ok = swml::net::on_message("sync", on_sync)
                 && swml::net::on_message("motion", on_motion)
                 && swml::net::on_message("gload", on_gload)
-                && swml::net::on_message("flex", on_flex);
+                && swml::net::on_message("flex", on_flex)
+                && swml::net::on_message("modjet", on_modjet);
             if !ok {
                 log_line("swml net: failed to subscribe to one or more message topics");
             }

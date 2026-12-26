@@ -53,7 +53,12 @@ pub fn build(fit: &Fit, meshes: &mut Vec<(&'static str, Mesh)>) -> Geo {
             // Bearing flange, fork cheeks round the blade root, two bolts, the horn below.
             b.put(a("fork_base"), us);
             let cheek = a("fork_cheek");
-            let half_w = cheek.mesh.bounds().1[2].max(1e-6);
+            let half = cheek.mesh.bounds().1;
+            let half_w = half[2].max(1e-6);
+            // The bolted portion stays in the fork instead of swinging through the cheeks
+            // when the flexible portion just outside it flaps.
+            let g = grip(fit);
+            b.put(cheek, Xf::tr([-0.78 * u, 0.0, 0.0]) * Xf::scale([u, g.half_t / half[1].max(1e-6), g.half_w / half_w]));
             for s in [-1.0, 1.0] {
                 b.put(cheek, Xf::tr([-0.78 * u, s * fy, 0.0]) * Xf::scale([u, u, fz / half_w]));
             }
@@ -75,7 +80,7 @@ pub fn build(fit: &Fit, meshes: &mut Vec<(&'static str, Mesh)>) -> Geo {
 pub fn grip(fit: &Fit) -> super::blade::Grip {
     let u = fit.unit();
     let (fz, fy) = fork_size(fit);
-    super::blade::Grip { x0: 0.58 * u, x1: 0.99 * u, half_w: 0.92 * fz, half_t: fy - 0.022 * u }
+    super::blade::Grip { x0: 0.95 * u, x1: 0.99 * u, half_w: 0.92 * fz, half_t: fy - 0.022 * u }
 }
 
 pub fn pose(g: &Geo, fit: &Fit, inp: &Input, out: &mut Vec<Placed>) -> Check {
@@ -89,9 +94,13 @@ pub fn pose(g: &Geo, fit: &Fit, inp: &Input, out: &mut Vec<Placed>) -> Check {
         let psi = inp.psi(i, n);
         let fork = bf * Xf::rot(X, -(inp.pitch_at(psi) + fit.grip_pitch()));
         put(out, g.m.fork, fork, Some(i));
-        // All of the flap is bending outboard of the fork, and the lag (the soft root) at its end.
-        let root = bf * Xf::about(Y, -inp.lag_at(psi), [-fit.cut, 0.0, 0.0]) * Xf::rot(X, -(inp.pitch_at(psi) + fit.grip_pitch()));
-        out.push(Placed { piece: Piece::Blade(i), xf: root * fit.blade_scale(), turns: true, blade: Some(i), bend: inp.flap_at(psi) });
+        // Concentrate the once-per-rev flap and lag in the soft root. The root is offset from
+        // the shaft, so turn a little further to put the tip on the requested disc plane.
+        let tilt = inp.flap_at(psi) - inp.cone;
+        let flex = tilt + (fit.cut * tilt.sin() / (fit.radius - fit.cut)).clamp(-1.0, 1.0).asin();
+        let pivot = [-fit.cut, 0.0, 0.0];
+        let root = bf * Xf::about(Z, -flex, pivot) * Xf::about(Y, -inp.lag_at(psi), pivot) * Xf::rot(X, -(inp.pitch_at(psi) + fit.grip_pitch()));
+        out.push(Placed { piece: Piece::Blade(i), xf: root * fit.blade_scale(), turns: true, blade: Some(i), bend: inp.cone });
         let horn = fork.p(g.horn);
         ends.push(End { at: horn, azimuth: g.swash.ball_az(inp.azimuth, i), weight: 1.0 });
     }

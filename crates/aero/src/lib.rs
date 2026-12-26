@@ -28,6 +28,8 @@ pub(crate) mod flex;
 pub mod pilot;
 /// In-game integration: hooks, the flight loop, editor tick, watch camera.
 pub mod game;
+/// Modular jet engine simulation, topology solver, and VFX/audio snapshots.
+pub mod modjet;
 /// Workbench analysis window, toolbar and widgets.
 pub mod gui;
 pub mod marks;

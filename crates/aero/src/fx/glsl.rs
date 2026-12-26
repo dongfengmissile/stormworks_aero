@@ -950,7 +950,7 @@ mod tests {
     /// The shaders compile (skipped without glslangValidator).
     #[test]
     fn shaders_compile() {
-        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT), ("d.vert", super::DISC_VERTEX), ("d.frag", super::DISC_FRAGMENT), ("m.vert", super::CONE_VERTEX), ("m.frag", super::CONE_FRAGMENT), ("u.vert", super::DUST_VERTEX), ("u.frag", super::DUST_FRAGMENT), ("k.vert", super::DUST_CACHE_VERTEX), ("k.frag", super::DUST_CACHE_FRAGMENT)] {
+        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT), ("d.vert", super::DISC_VERTEX), ("d.frag", super::DISC_FRAGMENT), ("m.vert", super::CONE_VERTEX), ("m.frag", super::CONE_FRAGMENT), ("u.vert", super::DUST_VERTEX), ("u.frag", super::DUST_FRAGMENT), ("k.vert", super::DUST_CACHE_VERTEX), ("k.frag", super::DUST_CACHE_FRAGMENT), ("p.vert", crate::fx::jet_plume::VERTEX), ("p.frag", crate::fx::jet_plume::FRAGMENT)] {
             let path = std::env::temp_dir().join(format!("aero_fx_{name}"));
             std::fs::write(&path, src).unwrap();
             let Ok(out) = std::process::Command::new("glslangValidator").arg(&path).output() else { return };

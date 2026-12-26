@@ -22,6 +22,16 @@ const CURVE_SPEEDS: [f64; 61] = {
     }
     v
 };
+/// Mach numbers (0.00..=2.50 in 0.05 steps) of the F7 Modular Jets thrust curve.
+const MODJET_MACHS: [f64; 51] = {
+    let mut v = [0.0; 51];
+    let mut i = 0;
+    while i < 51 {
+        v[i] = i as f64 * 0.05;
+        i += 1;
+    }
+    v
+};
 const CURVE_COLORS: [[f32; 4]; 4] = [CL_COLOR, CM_COLOR, LD_COLOR, CD_COLOR];
 const FLAPS: [&str; 4] = ["Up", "Climb", "Takeoff", "Landing"];
 
@@ -487,6 +497,199 @@ impl Overlay {
         plot(ui, "prop_curve", [avail[0], (avail[1] - 4.0).max(180.0)], &x, &series, series.len(), "Airspeed (km/h) at sea level, best static pitch, and set shaft RPS");
     }
 
+    /// Refresh the cached workbench modular jet assemblies whenever the model or marks change.
+    pub(super) fn refresh_modjets(&mut self, m: &Arc<Model>) {
+        let marks_gen = crate::marks::GEN.load(Ordering::Relaxed);
+        let key = (Arc::as_ptr(m) as usize, marks_gen);
+        if self.modjet_cache.as_ref().is_none_or(|c| (c.0, c.1) != key) {
+            let asms = if let Some(snap) = &self.snapshot {
+                let marks = crate::marks::read(&snap.ptrs);
+                crate::modjet::graph::analyze_vehicle(&snap.comps, &marks)
+            } else {
+                crate::modjet::graph::analyze_vehicle_des(&m.comps, &self.des)
+            };
+            self.modjet_cache = Some((key.0, key.1, asms));
+            self.modjet_curves = None;
+        }
+    }
+
+    /// Modular Jets tab: per-engine configuration, manual nozzle targets, and diagnostics on the left;
+    /// SL static summary table and Thrust-vs-Mach curves on the right.
+    pub(super) fn tab_modjets(&mut self, ui: &Ui, m: &Arc<Model>) {
+        self.refresh_modjets(m);
+        let Some((m_ptr, marks_gen, asms)) = self.modjet_cache.clone() else {
+            return;
+        };
+        if asms.is_empty() {
+            return;
+        }
+        let color = |k: usize| CURVE_COLORS[k % CURVE_COLORS.len()];
+        let cycle_label = |s: &crate::modjet::sim::EngineSpec| {
+            if s.has_pto && s.nozzle_mode == crate::marks::JetNozzleMode::Turboshaft {
+                "Turboshaft"
+            } else if s.has_fan {
+                "Turbofan"
+            } else {
+                "Turbojet"
+            }
+        };
+
+        if let Some(_c) = left_pane(ui) {
+            heading(ui, "Condition");
+            input_f(ui, "Altitude", &mut self.modjet_alt, "%.0f m");
+            self.modjet_alt = self.modjet_alt.clamp(0.0, 25_000.0);
+
+            for (k, a) in asms.iter().enumerate() {
+                let s = &a.spec;
+                let st = &a.static_spec;
+                ui.dummy([0.0, 8.0]);
+                swatch(ui, color(k), &format!("Engine #{}  ({} {})", k + 1, s.core_size.label(), cycle_label(s)));
+                rule(ui);
+                kv(ui, "Intake", a.intake_label);
+                let nozzle_summary = if a.nozzles.is_empty() {
+                    "None".to_string()
+                } else {
+                    let mut names: Vec<&str> = a.nozzles.iter().map(|n| n.label).collect();
+                    names.dedup();
+                    if a.nozzles.len() > 1 {
+                        format!("{}x {}", a.nozzles.len(), names.join(" / "))
+                    } else {
+                        names.join(" / ")
+                    }
+                };
+                kv(ui, "Nozzle", &nozzle_summary);
+                kv(ui, "Compressors", &format!("{} Core / {} Fan", s.hp_comp_stages, s.lp_comp_stages));
+                kv(ui, "Turbines", &format!("{} Core / {} Fan", s.hp_turb_stages, s.lp_turb_stages));
+                kv(ui, "Pressure Ratio", &format!("{:.1}", st.opr));
+                if s.has_fan {
+                    kv(ui, "Bypass Ratio", &format!("{:.1}", st.bpr));
+                }
+                kv(ui, "Fuel Scale", &format!("{:.2}x", s.fuel_trim));
+                if s.has_ab {
+                    kv(ui, "Afterburner", &format!("{:.2}x", s.ab_boost));
+                }
+                if s.has_pto {
+                    kv(ui, "Power Takeoff", &format!("{:.0} kW ({:.2}x / {:.0} RPS)", st.pto_max_kw, s.pto_gear_ratio, s.pto_gov_rps));
+                }
+                if !a.nozzles.is_empty() && s.nozzle_mode != crate::marks::JetNozzleMode::Turboshaft {
+                    let targets = if s.has_ab {
+                        "Idle ~0.46  Dry ~0.58  AB ~1.00"
+                    } else {
+                        "Idle ~0.46  Max Dry ~0.58"
+                    };
+                    kv(ui, "Nozzle Area", targets);
+                    if ui.is_item_hovered() {
+                        hover_tip(ui, "Target manual Nozzle Area (0..1) for your controller. Closing more than 0.12 below target raises backpressure, Exhaust Temp, and risks compressor surge.");
+                    }
+                }
+                for d in &a.diagnostics {
+                    ui.text_colored(if d.fatal { BAD } else { WARN }, format!("- {}", d.message));
+                }
+            }
+        }
+
+        let Some(_r) = right_pane(ui) else { return };
+        heading(ui, "Sea-level static performance");
+        let cols = [("Engine", 0.0), ("Pressure Ratio", 84.0), ("Dry Thrust", 72.0), ("Wet Thrust", 72.0), ("Fuel Economy", 82.0), ("Exhaust Temp", 80.0)];
+        if let Some(_t) = table(ui, "##modjets", &cols) {
+            headers(ui, &cols, 1);
+            for (k, a) in asms.iter().enumerate() {
+                let st = &a.static_spec;
+                ui.table_next_row();
+                ui.table_set_column_index(0);
+                swatch(ui, color(k), &format!("#{} {} {}", k + 1, a.spec.core_size.label(), cycle_label(&a.spec)));
+                if !a.spec.valid {
+                    ui.table_set_column_index(1);
+                    right(ui, "Invalid", Some(BAD));
+                    continue;
+                }
+                let wet_str = if a.spec.has_ab && a.spec.nozzle_count > 0 {
+                    format!("{:.1} kN", st.wet_thrust_kn)
+                } else {
+                    "-".into()
+                };
+                let tsfc_str = if st.tsfc_dry > 0.0 {
+                    format!("{:.0}", st.tsfc_dry)
+                } else {
+                    "-".into()
+                };
+                let vals = [
+                    format!("{:.1}", st.opr),
+                    format!("{:.1} kN", st.dry_thrust_kn),
+                    wet_str,
+                    tsfc_str,
+                    format!("{:.0}°C", st.max_egt_c),
+                ];
+                for (i, v) in vals.iter().enumerate() {
+                    ui.table_set_column_index(1 + i);
+                    right(ui, v, if i == 4 && st.max_egt_c > 1050.0 && !a.spec.has_ab { Some(WARN) } else { None });
+                    if i == 3 && ui.is_item_hovered() {
+                        hover_tip(ui, "Fuel Economy (TSFC) at sea-level max dry thrust, kg / (kN·h). Lower is more fuel-efficient.");
+                    }
+                }
+            }
+        }
+
+        ui.dummy([0.0, 6.0]);
+        heading(ui, "Thrust against Mach");
+        let alt_bits = self.modjet_alt.to_bits();
+        if self.modjet_curves.as_ref().is_none_or(|c| (c.0, c.1, c.2) != (m_ptr, marks_gen, alt_bits)) {
+            let alt = self.modjet_alt as f64;
+            let computed: Vec<(Vec<f64>, Vec<f64>)> = asms
+                .iter()
+                .map(|a| {
+                    let dry: Vec<f64> = MODJET_MACHS.iter().map(|&mach| a.spec.predict_at_mach(mach, alt, false)).collect();
+                    let wet: Vec<f64> = if a.spec.has_ab && a.spec.nozzle_count > 0 {
+                        MODJET_MACHS.iter().map(|&mach| a.spec.predict_at_mach(mach, alt, true)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (dry, wet)
+                })
+                .collect();
+            self.modjet_curves = Some((m_ptr, marks_gen, alt_bits, computed));
+        }
+
+        let Some((_, _, _, curves)) = self.modjet_curves.as_ref() else {
+            return;
+        };
+        let mut labels: Vec<String> = Vec::new();
+        let mut meta: Vec<([f32; 4], usize, bool)> = Vec::new();
+        for (k, a) in asms.iter().enumerate() {
+            if !a.spec.valid || a.spec.nozzle_count == 0 {
+                continue;
+            }
+            let c = color(k);
+            labels.push(format!("Engine #{} Dry (kN)", k + 1));
+            meta.push((c, k, false));
+            if !curves[k].1.is_empty() {
+                let wet_col = [
+                    (c[0] + 0.35).min(1.0),
+                    (c[1] + 0.35).min(1.0),
+                    (c[2] + 0.35).min(1.0),
+                    1.0,
+                ];
+                labels.push(format!("Engine #{} Wet (kN)", k + 1));
+                meta.push((wet_col, k, true));
+            }
+        }
+        if labels.is_empty() {
+            ui.text_colored(DIM, "No valid nozzle-equipped modular jet engines to plot.");
+            return;
+        }
+        let series: Vec<(&str, [f32; 4], Vec<f64>)> = labels
+            .iter()
+            .zip(&meta)
+            .map(|(lbl, &(col, k, wet))| {
+                let ys = if wet { curves[k].1.clone() } else { curves[k].0.clone() };
+                (lbl.as_str(), col, ys)
+            })
+            .collect();
+        let avail = ui.content_region_avail();
+        let x_label = format!("Mach number at {:.0} m altitude (ideal manual nozzle area)", self.modjet_alt);
+        plot(ui, "modjet_mach", [avail[0], (avail[1] - 4.0).max(180.0)], &MODJET_MACHS, &series, series.len(), &x_label);
+    }
+
     /// Settings for all vehicles (kept in aero.xml), and the workbench vehicle's own (stored on its
     /// parts like the marks). A setting that needs another sits under it, and greys out with it.
     pub(super) fn tab_settings(&mut self, ui: &Ui) {
@@ -574,10 +777,11 @@ impl Overlay {
         if let Some(_t) = table(ui, "##display", &SETTING_COLS) {
             saved |= setting_row(ui, 0, "Rotor blur", BLUR_TIP, &crate::rotor::blur::ENABLED, (true, false), None);
             saved |= setting_row(ui, 0, "Jet exhaust smoke", "Enable exhaust smoke on jet engines.", &crate::game::hooks::JET_SMOKE, (true, false), None);
-            saved |= setting_row(ui, 0, "Aerodynamic effects", "Show wingtip vortex trails, wing condensation, and Mach clouds in humid air.", &crate::fx::ENABLED, (true, false), None);
+            saved |= setting_row(ui, 0, "Effects", "Show wingtip vortices, condensation, Mach clouds, rotor wash dust, and jet heat haze.", &crate::fx::ENABLED, (true, false), None);
             saved |= setting_row(ui, 1, "Condensation in any weather", "Force maximum humidity for condensation effects. When off, uses the game's current humidity.", &crate::fx::ANY_WEATHER, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
             saved |= setting_row(ui, 1, "Mach clouds", "Show transonic vapor cones around aircraft near Mach 1 in humid air.", &crate::fx::MACH_CLOUDS, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
             saved |= setting_row(ui, 1, "Rotor wash dust", "Show dust, snow and spray kicked up by rotor downwash near the ground.", &crate::fx::DUST, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
+            saved |= setting_row(ui, 1, "Heat haze", "Refract the view behind hot jet exhausts, with or without afterburner.", &crate::fx::HEAT_HAZE, (crate::fx::ENABLED.load(Ordering::Relaxed), false), None);
         }
 
         if saved {

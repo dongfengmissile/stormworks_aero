@@ -105,6 +105,30 @@ mod game {
         game_fn::<unsafe extern "C" fn(usize, i32) -> *mut u8>(rva)(lua, index)
     }
 
+    /// Read a numeric or boolean Lua argument (1-based index); missing or non-numeric returns 0.
+    unsafe fn lua_arg_number(lua: usize, index: i32) -> f64 {
+        let slot = lua_arg_slot(lua, index);
+        if slot.is_null() || !ptr_ok(slot as usize, 16) {
+            return 0.0;
+        }
+        let raw_tag = *(slot.add(8) as *const u32);
+        match raw_tag & 0x3f {
+            0x03 => {
+                let v = f64::from_bits(*(slot as *const u64));
+                if v.is_finite() { v } else { 0.0 }
+            }
+            0x13 => *(slot as *const i64) as f64,
+            0x01 => {
+                if *(slot as *const u32) != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
     unsafe fn lua_push(lua: usize, value: u64, tag: u32) {
         let top = *(lua as *const usize).add(2);
         *(top as *mut u64) = value;
@@ -263,6 +287,34 @@ mod game {
         })
     }
 
+    extern "C" fn aero_jet_step(lua: *mut c_void) -> i32 {
+        guarded(lua, |lua| unsafe {
+            let comp = lua_component(lua);
+            let Some((body, m)) = sensor(lua) else {
+                return lua_push_numbers(lua, &[0.0; 8]);
+            };
+            let args = std::array::from_fn(|i| lua_arg_number(lua, (i + 1) as i32));
+            let out = crate::modjet::bridge::lua_jet_step(comp, body, m, args);
+            lua_push_numbers(lua, &out)
+        })
+    }
+
+    extern "C" fn aero_jet_telem(lua: *mut c_void) -> i32 {
+        guarded(lua, |lua| unsafe {
+            let comp = lua_component(lua);
+            let out = crate::modjet::bridge::lua_jet_telem(comp);
+            lua_push_numbers(lua, &out)
+        })
+    }
+
+    extern "C" fn aero_jet_render(lua: *mut c_void) -> i32 {
+        guarded(lua, |lua| unsafe {
+            let comp = lua_component(lua);
+            let out = crate::modjet::bridge::lua_jet_render(comp);
+            lua_push_numbers(lua, &out)
+        })
+    }
+
     /// Registers the `aero` global the way the game registers its own `component` table.
     unsafe fn register(context: usize) {
         let a = stormworks_core::addrs::get();
@@ -284,6 +336,9 @@ mod game {
             FnPair { name: b"pitot\0".as_ptr(), func: aero_pitot as *const () as usize },
             FnPair { name: b"gload\0".as_ptr(), func: aero_gload as *const () as usize },
             FnPair { name: b"strain\0".as_ptr(), func: aero_strain as *const () as usize },
+            FnPair { name: b"jet_step\0".as_ptr(), func: aero_jet_step as *const () as usize },
+            FnPair { name: b"jet_telem\0".as_ptr(), func: aero_jet_telem as *const () as usize },
+            FnPair { name: b"jet_render\0".as_ptr(), func: aero_jet_render as *const () as usize },
             FnPair { name: std::ptr::null(), func: 0 },
         ];
         reg(context, &name, pairs.as_ptr(), context + 0x28);

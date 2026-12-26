@@ -106,6 +106,8 @@ pub struct Designations {
     pub flex_stiffness: Option<f64>,
     /// Aircraft Propeller look and thrust line by position.
     pub prop_styles: HashMap<[i32; 3], crate::marks::PropStyle>,
+    /// Modular jet part configuration by position.
+    pub jet_marks: HashMap<[i32; 3], crate::marks::JetMark>,
 }
 
 impl Designations {

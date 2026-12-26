@@ -213,6 +213,11 @@ pub(crate) struct Overlay {
     stiff_before_drag: Option<Designations>,
     /// Memoization key for published workbench flex preview: (model_ptr, load_g, stiff, posed).
     flex_pub_key: Option<(usize, u32, u32, bool)>,
+    /// Cached modular jet engine topology analysis for the workbench vehicle: (model_ptr, marks_gen, engines).
+    modjet_cache: Option<(usize, u64, Vec<crate::modjet::graph::EngineAssembly>)>,
+    /// Modular Jets tab: sweep altitude (m) and cached Mach curves: (model_ptr, marks_gen, alt_bits, per-engine (dry_kn, wet_kn)).
+    modjet_alt: f32,
+    modjet_curves: Option<(usize, u64, u32, Vec<(Vec<f64>, Vec<f64>)>)>,
 }
 
 impl Overlay {
@@ -300,6 +305,9 @@ impl Overlay {
             stiff_slider: AltSliderState::default(),
             stiff_before_drag: None,
             flex_pub_key: None,
+            modjet_cache: None,
+            modjet_alt: 0.0,
+            modjet_curves: None,
         }
     }
 
@@ -692,6 +700,7 @@ impl Overlay {
 
     fn frame(&mut self, ui: &Ui) {
         crate::rotor::audio::watchdog();
+        crate::modjet::audio::watchdog();
         let _fault = crate::fault::enter(crate::fault::stage::OVERLAY_RENDER);
         crate::paint::new_frame();
         crate::gui::toolbar::upload_icons();
@@ -741,6 +750,12 @@ impl Overlay {
                 self.undo_designation();
             }
             self.header(ui);
+            if let Some(m) = self.model.clone() {
+                self.refresh_modjets(&m);
+            } else {
+                self.modjet_cache = None;
+                self.modjet_curves = None;
+            }
             if let Some(_bar) = ui.tab_bar("##aero_tabs") {
                 if let Some(m) = self.model.clone() {
                     if let Some(_t) = ui.tab_item("Sweep") {
@@ -767,6 +782,12 @@ impl Overlay {
                         if let Some(_t) = ui.tab_item("Rotors") {
                             ui.dummy([0.0, 4.0]);
                             self.tab_props(ui, &m);
+                        }
+                    }
+                    if self.modjet_cache.as_ref().is_some_and(|c| !c.2.is_empty()) {
+                        if let Some(_t) = ui.tab_item("Modular Jets") {
+                            ui.dummy([0.0, 4.0]);
+                            self.tab_modjets(ui, &m);
                         }
                     }
                 }
