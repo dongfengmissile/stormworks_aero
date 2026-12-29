@@ -190,6 +190,10 @@ pub struct Resolved {
     pub off_prop_reverse: Option<usize>,
     pub off_prop_force_acc: Option<usize>,
 
+    // Derived volatile offsets on solid_rocket (type 47)
+    pub off_rocket_fin_angle: Option<usize>,
+    pub off_rocket_fin_invert: Option<usize>,
+
     // Serialized component setting offsets
     pub off_wheel_size: Option<usize>,
     pub off_wheel_double: Option<usize>,
@@ -654,6 +658,20 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     });
     r.off_joint_invert = record("off_joint_invert", invert);
 
+    // Solid rocket fin invert byte [1] and angle float [0] read back-to-back in `solid_rocket_draw`:
+    // `cmp byte ptr [r13+inv1], 0` (41 80 BD disp32 00) followed by `movss xmm11, [r13+ang0]` (F3 45 0F 10 9D disp32).
+    let rocket_fin_offs = r.solid_rocket_draw.and_then(|f| {
+        let h = pe.find_in_range(f, 0x500, &parse_sig("41 80 BD ?? ?? ?? ?? 00 F3 45 0F 10 9D ?? ?? ?? ??"));
+        if h.len() != 1 {
+            return None;
+        }
+        let inv1 = pe.read_u32(h[0] + 3)? as usize;
+        let ang0 = pe.read_u32(h[0] + 13)? as usize;
+        (inv1 > 0 && ang0 > inv1 && ang0 < 0x4000).then_some((ang0, inv1 - 1))
+    });
+    r.off_rocket_fin_angle = record("off_rocket_fin_angle", rocket_fin_offs.map(|x| x.0));
+    r.off_rocket_fin_invert = record("off_rocket_fin_invert", rocket_fin_offs.map(|x| x.1));
+
     // 5. Derived jet / rudder / rocket / RCS thrust & air-force return addresses
     if let (Some(jt), Some(aft)) = (r.jet_tick, r.apply_force_threshold) {
         let calls = pe.find_calls_to(jt, 0x3500, aft);
@@ -867,6 +885,8 @@ mod tests {
             assert_eq!(r.chooser_sort_layout, Some(0x671370));
             assert_eq!(r.lua_world_draw, Some(0x39e1e0));
             assert_eq!(r.lua_editor_draw, Some(0x38f3b0));
+            assert_eq!(r.off_rocket_fin_angle, Some(0x638));
+            assert_eq!(r.off_rocket_fin_invert, Some(0x5b4));
             assert!(r.editor_rope_compat.is_some());
             return;
         }

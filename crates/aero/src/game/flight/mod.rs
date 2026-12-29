@@ -216,11 +216,14 @@ unsafe fn live_angle(comp: usize, src: LiveSrc) -> Option<f64> {
         }
         LiveSrc::Rocket { a } => a,
     };
-    if !ptr_ok(comp, OFF_ROCKET_FIN_ANGLE + 8) {
+    let a_addrs = stormworks_core::addrs::get();
+    let off_ang = a_addrs.off_rocket_fin_angle.unwrap_or(OFF_ROCKET_FIN_ANGLE);
+    let off_inv = a_addrs.off_rocket_fin_invert.unwrap_or(OFF_ROCKET_FIN_INVERT);
+    if !ptr_ok(comp, off_ang + 8) {
         return None;
     }
-    let ang = |o: usize| f32_at(comp + OFF_ROCKET_FIN_ANGLE + o) as f64;
-    let inv = |o: usize| *((comp + OFF_ROCKET_FIN_INVERT + o) as *const u8) != 0;
+    let ang = |o: usize| f32_at(comp + off_ang + o) as f64;
+    let inv = |o: usize| *((comp + off_inv + o) as *const u8) != 0;
     let s11 = if inv(0) { 1.0 } else { -1.0 } * ang(0);
     let s13 = if inv(1) { -1.0 } else { 1.0 } * ang(4);
     let alpha = if a { -(s13 + s11) } else { s13 - s11 } * std::f64::consts::FRAC_1_SQRT_2;

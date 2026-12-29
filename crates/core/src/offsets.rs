@@ -124,8 +124,9 @@ pub const OFF_BODY_FIRE_STATE: usize = 0x11C0;
 /// linear/quadratic suction drag, viscous air resistance, lift. Water uses other fields.
 pub const AIR_CONSTANTS: [usize; 6] = [0x60, 0x64, 0x68, 0x6C, 0xE8, 0xEC];
 /// Solid rocket (type 47) component: current fin angles f32 rad and their inversion bytes.
-pub const OFF_ROCKET_FIN_ANGLE: usize = 0x608;
-pub const OFF_ROCKET_FIN_INVERT: usize = 0x584;
+/// Fallbacks only: resolved at runtime from `solid_rocket_draw` (`addrs`).
+pub const OFF_ROCKET_FIN_ANGLE: usize = 0x638;
+pub const OFF_ROCKET_FIN_INVERT: usize = 0x5B4;
 /// Type-18 fin / control surface: current angle f32 rad about `dynamic_rotation_axes`.
 pub const OFF_RUDDER_ANGLE: usize = 0x274;
 
