@@ -394,8 +394,8 @@ fn part_anim(
     mach: f64,
 ) -> [f64; 4] {
     match spec.kind {
-        PartKind::Intake => match eng.intake_type {
-            JetIntakeType::Pitot => [st.angle_lp, st.n2, st.ab_frac, st.surge_flash],
+        PartKind::Intake => match eng.intake_type.clamp_for_size(spec.size) {
+            JetIntakeType::Pitot | JetIntakeType::Airliner => [st.angle_lp, st.n2, st.ab_frac, st.surge_flash],
             JetIntakeType::ShockCone => {
                 // Supersonic Mach-driven shock cone spike travel (0 subsonic -> 1 at M 2.4).
                 let travel = ((mach - 0.85) / 1.55).clamp(0.0, 1.0);
@@ -406,16 +406,13 @@ fn part_anim(
                 let ramp = ((mach - 0.90) / 1.50).clamp(0.0, 1.0);
                 [ramp, st.n2, st.ab_frac, st.surge_flash]
             }
-            JetIntakeType::Dsi => [0.0, st.n2, st.ab_frac, st.surge_flash],
+            JetIntakeType::Dsi | JetIntakeType::Industrial => [0.0, st.n2, st.ab_frac, st.surge_flash],
         },
         PartKind::Fan => [st.angle_lp, st.n2, st.ab_frac, st.surge_flash],
         PartKind::Compressor | PartKind::Turbine | PartKind::Pto => {
-            [st.angle_hp, st.n2, st.ab_frac, st.surge_flash]
+            [st.angle_hp, st.angle_lp, st.ab_frac, st.surge_flash]
         }
-        PartKind::NozzleVar => {
-            let rev = if eng.has_reverser { st.reverser } else { 0.0 };
-            [st.nozzle_open, rev, st.ab_frac, st.surge_flash]
-        }
+        PartKind::NozzleVar => [st.nozzle_open, 0.0, st.ab_frac, st.surge_flash],
         PartKind::NozzleTvc => [st.tvc_pitch_rad, st.tvc_yaw_rad, st.nozzle_open, st.surge_flash],
         _ => [st.n1, st.n2, st.ab_frac, st.surge_flash],
     }
@@ -660,7 +657,6 @@ pub unsafe fn lua_jet_step(
         let mut pto_shaft_rps = 0.0f64;
         let mut nozzle_area_cmd = 0.0f64;
         let mut has_nozzle_area = false;
-        let mut reverser_cmd = 0.0f64;
         let mut tvc_pitch = 0.0f64;
         let mut tvc_yaw = 0.0f64;
         let mut tvc_vtol = 0.0f64;
@@ -707,12 +703,9 @@ pub unsafe fn lua_jet_step(
                     fuel_ab_avail += p.fuel_avail.max(0.0);
                 }
                 PartKind::NozzleVar => {
-                    // Exhaust nozzle: in0 = Nozzle Area (0..1), in1 = Reverser (0/1).
+                    // Exhaust nozzle: in0 = Nozzle Area (0..1).
                     nozzle_area_cmd = nozzle_area_cmd.max(p.in0.clamp(0.0, 1.0));
                     has_nozzle_area = true;
-                    if eng.assembly.spec.has_reverser {
-                        reverser_cmd = reverser_cmd.max(p.in1.clamp(0.0, 1.0));
-                    }
                 }
                 PartKind::NozzleTvc => {
                     // Vectoring nozzle: in0 = Pitch (-1..1), in1 = Yaw (-1..1), in2 = Area (0..1), in3 = VTOL (0..1).
@@ -759,7 +752,6 @@ pub unsafe fn lua_jet_step(
             pto_gov_throttle,
             pto_shaft_rps,
             nozzle_area_cmd,
-            reverser_cmd,
             tvc_pitch,
             tvc_yaw,
             tvc_vtol,
@@ -899,10 +891,10 @@ pub unsafe fn lua_jet_step(
             let ax_z = col(&np.world_mat, 2).norm();
             let base_pos = col(&np.world_mat, 3);
             let mount = super::draw::nozzle_mount_mat(nz.offset_m, nz.cant_pitch_rad, nz.cant_yaw_rad);
-            let exit_raw = if nz.tvc_style == Some(JetTvcStyle::F135) {
-                super::draw::f135_exit(nz.width_voxels, eng.state.tvc_pitch_rad, eng.state.tvc_yaw_rad)
-            } else {
-                [0.0, nz.exit_offset_y, 0.0]
+            let exit_raw = match nz.tvc_style {
+                Some(JetTvcStyle::F135) => super::draw::f135_exit(nz.width_voxels, eng.state.tvc_pitch_rad, eng.state.tvc_yaw_rad),
+                Some(JetTvcStyle::Gimbal) => super::draw::gimbal_exit(nz.width_voxels, eng.state.tvc_pitch_rad, eng.state.tvc_yaw_rad),
+                _ => [0.0, nz.exit_offset_y, 0.0],
             };
             let raw_dir = if nz.is_tvc {
                 [local_ex.x, local_ex.y, local_ex.z]
@@ -947,7 +939,6 @@ pub unsafe fn lua_jet_step(
                 contrail: out.contrail as f32,
                 fire_intensity: out.fire_intensity as f32,
                 health: out.health as f32,
-                reverser: eng.state.reverser as f32,
                 nozzle_open: eng.state.nozzle_open as f32,
                 plume_style: spec.plume_style,
                 plume_scale: spec.plume_scale,
@@ -978,7 +969,6 @@ pub unsafe fn lua_jet_step(
             has_fan: spec.has_fan,
             has_pto: spec.has_pto,
             has_ab: spec.has_ab,
-            has_reverser: spec.has_reverser,
             is_tvc: spec.is_tvc,
             hp_comp_stages: spec.hp_comp_stages,
             lp_comp_stages: spec.lp_comp_stages,
@@ -1008,7 +998,6 @@ pub unsafe fn lua_jet_step(
             n2: eng.state.n2 as f32,
             thrust_frac: out.dry_frac.clamp(0.0, 1.2) as f32,
             ab_frac: out.ab_frac as f32,
-            reverser: eng.state.reverser as f32,
             surge_event: eng.state.surge_event,
             running: eng.state.n2 > 0.05 || eng.state.n1 > 0.05,
             igniter: ignition && elec_frac > 0.1 && (!eng.state.lit || eng.state.n2 < 0.45),

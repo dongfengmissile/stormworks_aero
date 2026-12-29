@@ -1,7 +1,7 @@
 //! Dual-spool Brayton-cycle modular jet engine simulation.
 //!
 //! Pure platform-independent physics for turbojets, low/high-bypass turbofans,
-//! afterburners, free power turbines (PTO), thrust reversers, and 2D/3D/VTOL
+//! afterburners, free power turbines (PTO), and 2D/3D/VTOL
 //! thrust-vectoring nozzles.
 //!
 //! All engines run manual ECU fuel control and manual nozzle aperture control so
@@ -66,6 +66,14 @@ pub struct EngineSpec {
     pub lp_high_pr: u32,
     pub hp_turb_stages: u32,
     pub lp_turb_stages: u32,
+    /// Size-normalized HP turbine work capacity (`0.0` falls back to `hp_turb_stages as f64`).
+    pub hp_turb_cap: f64,
+    /// Size-normalized LP turbine work capacity (`0.0` falls back to `lp_turb_stages as f64`).
+    pub lp_turb_cap: f64,
+    /// True when an LP compressor is placed downstream of an HP compressor.
+    pub comp_order_inverted: bool,
+    /// True when an HP turbine is placed downstream of an LP turbine.
+    pub turb_order_inverted: bool,
     /// Combustor fuel trim multiplier (`0.7..=1.3`).
     pub fuel_trim: f64,
     pub spool_rate: f64,
@@ -79,7 +87,6 @@ pub struct EngineSpec {
     pub plume_scale: f32,
     pub nozzle_count: u32,
     pub nozzle_mode: JetNozzleMode,
-    pub has_reverser: bool,
     pub is_tvc: bool,
     pub vec_mode: JetVectorMode,
     pub max_angle_deg: f64,
@@ -98,14 +105,18 @@ impl Default for EngineSpec {
             has_fan: false,
             fan_size: SizeClass::Medium,
             bpr: 0.0,
-            hp_comp_stages: 1,
+            hp_comp_stages: 4,
             lp_comp_stages: 0,
-            hp_avg_stage_pr: 2.2,
-            lp_avg_stage_pr: 2.2,
+            hp_avg_stage_pr: 1.26,
+            lp_avg_stage_pr: 1.26,
             hp_high_pr: 0,
             lp_high_pr: 0,
-            hp_turb_stages: 1,
+            hp_turb_stages: 2,
             lp_turb_stages: 0,
+            hp_turb_cap: 0.0,
+            lp_turb_cap: 0.0,
+            comp_order_inverted: false,
+            turb_order_inverted: false,
             fuel_trim: 1.0,
             spool_rate: 1.0,
             has_pto: false,
@@ -117,7 +128,6 @@ impl Default for EngineSpec {
             plume_scale: 1.0,
             nozzle_count: 1,
             nozzle_mode: JetNozzleMode::VariableCd,
-            has_reverser: false,
             is_tvc: false,
             vec_mode: JetVectorMode::Pitch2D,
             max_angle_deg: 20.0,
@@ -175,8 +185,6 @@ pub struct EngineInputs {
     pub pto_shaft_rps: f64,
     /// Manual nozzle aperture (`0..1`).
     pub nozzle_area_cmd: f64,
-    /// Thrust reverser command (`0..1`), used when `NozzleMode::Reverser`.
-    pub reverser_cmd: f64,
     /// TVC pitch command (`-1..1`).
     pub tvc_pitch: f64,
     /// TVC yaw command (`-1..1`).
@@ -204,7 +212,6 @@ impl Default for EngineInputs {
             pto_gov_throttle: 1.0,
             pto_shaft_rps: 0.0,
             nozzle_area_cmd: 0.58,
-            reverser_cmd: 0.0,
             tvc_pitch: 0.0,
             tvc_yaw: 0.0,
             tvc_vtol: 0.0,
@@ -252,8 +259,6 @@ pub struct EngineState {
     pub unburnt_vapor: f64,
     /// Latched flameout indicator (cleared on relight).
     pub flameout: bool,
-    /// Smoothed thrust reverser deployment (`0..1`).
-    pub reverser: f64,
     /// Smoothed nozzle iris opening (`0..1`).
     pub nozzle_open: f64,
     /// Smoothed TVC pitch deflection, radians.
@@ -291,7 +296,6 @@ impl Default for EngineState {
             unstart_state: 0.0,
             unburnt_vapor: 0.0,
             flameout: false,
-            reverser: 0.0,
             nozzle_open: 0.45,
             tvc_pitch_rad: 0.0,
             tvc_yaw_rad: 0.0,
@@ -304,7 +308,7 @@ impl Default for EngineState {
 /// Output of one simulation tick.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EngineOutput {
-    /// Net total thrust (N); negative when thrust reverser is deployed.
+    /// Net total thrust (N).
     pub thrust_n: f64,
     /// Dry thrust component before afterburner (N).
     pub dry_thrust_n: f64,
@@ -367,6 +371,14 @@ pub fn intake_recovery(kind: JetIntakeType, mach: f64, aoa_rad: f64) -> (f64, f6
                 (0.971 - 0.20 * (m - 0.95).powf(1.50)).clamp(0.35, 0.985)
             }
         }
+        JetIntakeType::Airliner => {
+            // Rounded lip tuned for subsonic cruise, with a steep transonic loss.
+            0.985 + 0.005 * smooth_ramp(m, 0.0, 0.8) - 0.38 * smooth_ramp(m, 0.88, 1.45)
+        }
+        JetIntakeType::Industrial => {
+            // A bellmouth admits still air efficiently but spills flow at speed.
+            0.990 - 0.43 * smooth_ramp(m, 0.10, 1.10)
+        }
         JetIntakeType::ShockCone => {
             if m <= 0.8 {
                 0.935 + 0.025 * m
@@ -409,6 +421,8 @@ pub fn intake_recovery(kind: JetIntakeType, mach: f64, aoa_rad: f64) -> (f64, f6
     };
     let (onset, full, incidence) = match kind {
         JetIntakeType::Pitot => (1.42, 1.65, 0.0),
+        JetIntakeType::Airliner => (1.12, 1.40, 0.0),
+        JetIntakeType::Industrial => (0.85, 1.15, 0.0),
         JetIntakeType::Dsi => (1.92, 2.15, 0.0),
         JetIntakeType::ShockCone => (2.55, 2.85, if m > 1.8 { smooth_ramp(aoa_deg, 10.0, 19.0) } else { 0.0 }),
         JetIntakeType::VariableRamp => (2.65, 3.05, if m > 2.0 { smooth_ramp(aoa_deg, 12.0, 22.0) } else { 0.0 }),
@@ -421,70 +435,150 @@ pub fn intake_recovery(kind: JetIntakeType, mach: f64, aoa_rad: f64) -> (f64, f6
 impl EngineSpec {
     /// Effective HP compressor pressure ratio at 100% N2.
     pub fn hp_design_pr(&self) -> f64 {
-        let stages = self.hp_comp_stages.min(4);
-        if stages == 0 {
+        let stages = self.hp_comp_stages.min(16) as f64;
+        if stages <= 0.0 {
             return 1.0;
         }
-        // Calibrate both shafts through the original 2.2 (standard) and 2.8 (high) ratings.
-        let avg_stage = 2.15 + (self.hp_avg_stage_pr.clamp(1.5, 4.0) - 2.2) * (0.40 / 0.60);
-        let eff_stages = match stages {
-            1 => 1.25,
-            2 => 2.15,
-            3 => 2.85,
-            _ => 3.35,
-        };
-        avg_stage.powf(eff_stages).clamp(2.2, 26.0)
+        let pr = self.hp_avg_stage_pr.clamp(1.15, 1.45);
+        // Mild temperature-rise loading drop across long axial spools.
+        pr.powf(stages.powf(0.95)).clamp(1.15, 42.0)
     }
 
     fn fan_pr(&self) -> f64 {
-        if self.has_fan { 2.85 - 0.14 * self.bpr.clamp(0.3, 10.0) } else { 1.0 }
+        if self.has_fan { (2.85 - 0.14 * self.effective_bpr()).max(1.25) } else { 1.0 }
     }
 
-    /// Effective LP (fan + LP compressor) pressure ratio at 100% N1.
+    /// Effective LP (fan + LP booster) pressure ratio at 100% N1.
     pub fn lp_design_pr(&self) -> f64 {
-        let lp_stages = self.lp_comp_stages.min(3);
-        let lp_pr = if lp_stages == 0 {
+        let lp_stages = self.lp_comp_stages.min(8) as f64;
+        let lp_pr = if lp_stages <= 0.0 {
             1.0
         } else {
-            let avg = 1.55 + (self.lp_avg_stage_pr.clamp(1.5, 4.0) - 2.2) * (0.25 / 0.60);
-            avg.powf(lp_stages as f64 * 0.85)
+            // LP booster spins on the slower fan shaft (~80% of HP per-stage pressure rise).
+            let pr = 1.0 + 0.80 * (self.lp_avg_stage_pr.clamp(1.15, 1.45) - 1.0);
+            pr.powf(lp_stages.powf(0.95))
         };
-        (self.fan_pr() * lp_pr).clamp(1.0, 5.0)
+        (self.fan_pr() * lp_pr).clamp(1.0, 6.5)
     }
 
     /// Overall design pressure ratio at sea-level static max dry.
     pub fn design_opr(&self) -> f64 {
-        (self.hp_design_pr() * self.lp_design_pr()).clamp(1.0, 48.0)
+        (self.hp_design_pr() * self.lp_design_pr()).clamp(1.0, 62.0)
     }
 
-    /// Effective bypass ratio, accounting for fan size vs core size.
+    /// Bypass mass-flow thrust multiplier when a wider front fan feeds a smaller core.
+    fn fan_bypass_boost(&self) -> f64 {
+        if !self.has_fan {
+            return 1.0;
+        }
+        let eff_front = self.fan_size.thrust_scale().min(self.intake_size.thrust_scale());
+        (eff_front / self.core_size.thrust_scale()).clamp(1.0, 6.0).sqrt()
+    }
+
+    /// Effective bypass ratio: computed dynamically from fan/core annulus area ratio whenever
+    /// the turbofan is wider than the core; same-size fans use the internal low-bypass setting.
     pub fn effective_bpr(&self) -> f64 {
         if !self.has_fan {
             return 0.0;
         }
-        let size_ratio = (self.fan_size.thrust_scale() / self.core_size.thrust_scale()).clamp(0.5, 3.0);
-        let scaled = self.bpr.clamp(0.3, 10.0) * size_ratio.powf(0.25);
-        scaled.clamp(0.3, 12.0)
+        if self.fan_size > self.core_size {
+            let d_ratio = self.fan_size.bore_diameter_m() / self.core_size.bore_diameter_m();
+            return (1.23 * d_ratio * d_ratio - 1.0).clamp(0.3, 18.0);
+        }
+        self.bpr.clamp(0.3, 3.0)
     }
 
-    /// Turbine-to-compressor matching factor (`0.55..=1.0`).
+    /// Size-normalized HP turbine capacity vs HP compressor demand (in core-sized turbine stages).
+    pub fn hp_turb_load(&self) -> (f64, f64) {
+        let cap = if self.hp_turb_cap > 0.0 { self.hp_turb_cap } else { self.hp_turb_stages as f64 };
+        let need = if self.hp_comp_stages == 0 {
+            0.0
+        } else {
+            let pr_load = ((self.hp_avg_stage_pr.clamp(1.15, 1.45) - 1.0) / 0.26).powf(0.85);
+            (self.hp_comp_stages.min(16) as f64) * pr_load / 4.2
+        };
+        (cap, need)
+    }
+
+    /// Size-normalized LP turbine capacity vs fan + LP booster demand (in core-sized turbine stages).
+    pub fn lp_turb_load(&self) -> (f64, f64) {
+        let cap = if self.lp_turb_cap > 0.0 { self.lp_turb_cap } else { self.lp_turb_stages as f64 };
+        let fan_need = if !self.has_fan {
+            0.0
+        } else if self.fan_size > self.core_size {
+            0.90 * (self.fan_size.thrust_scale() / self.core_size.thrust_scale())
+        } else {
+            0.55 + 0.40 * self.effective_bpr()
+        };
+        let lp_comp_need = 0.25 * (self.lp_comp_stages.min(8) as f64);
+        (cap, fan_need + lp_comp_need)
+    }
+
+    fn hp_turb_ratio(&self) -> f64 {
+        let (cap, need) = self.hp_turb_load();
+        if need > 0.0 { (cap / need).clamp(0.0, 1.0) } else { 1.0 }
+    }
+
+    fn lp_turb_ratio(&self) -> f64 {
+        let (cap, need) = self.lp_turb_load();
+        if need > 0.0 { (cap / need).clamp(0.0, 1.0) } else { 1.0 }
+    }
+
+    /// HP spool drive authority (`<= 1.0`): undersized HP turbines cannot pull full N2.
+    fn hp_speed_drive(&self) -> f64 {
+        let r = self.hp_turb_ratio();
+        let mut d = (0.30 + 0.70 * r.powf(0.55)).clamp(0.25, 1.0);
+        if self.turb_order_inverted {
+            d *= 0.84;
+        }
+        d
+    }
+
+    /// Extra core EGT (°C) from driving an overloaded turbine or inverted turbine order.
+    fn overload_egt_c(&self, n2: f64) -> f64 {
+        let hp_ov = 1.0 - self.hp_turb_ratio();
+        let (lp_cap, lp_need) = self.lp_turb_load();
+        let lp_ov = if lp_need <= 0.0 {
+            0.0
+        } else if lp_cap <= 0.0 && lp_need <= 1.5 {
+            // Single-spool small low-bypass fan without a dedicated LP turbine runs warm, not instant meltdown.
+            0.30 * (lp_need / 1.5)
+        } else {
+            1.0 - self.lp_turb_ratio()
+        };
+        let inv = if self.turb_order_inverted { 120.0 } else { 0.0 };
+        (380.0 * hp_ov + 420.0 * lp_ov + inv) * n2
+    }
+
+    /// Turbine-to-compressor/fan matching factor (`0.25..=1.0`).
     pub fn turbine_match(&self) -> f64 {
-        let total_comp = self.hp_comp_stages + self.lp_comp_stages;
         let total_turb = self.hp_turb_stages + self.lp_turb_stages;
         if total_turb == 0 {
             return 0.0;
         }
-        let needed = (total_comp + 1) / 2;
-        let mut factor = if total_turb >= needed {
-            1.0
-        } else {
-            (0.65 + 0.35 * (total_turb as f64 / needed.max(1) as f64)).clamp(0.55, 1.0)
-        };
+        let (hp_cap, hp_need) = self.hp_turb_load();
+        let (lp_cap, lp_need) = self.lp_turb_load();
+        let hp_r = self.hp_turb_ratio();
+        let lp_r = self.lp_turb_ratio();
+        let mut hp_f = 0.50 + 0.50 * hp_r;
         if self.hp_comp_stages > 0 && self.hp_turb_stages == 0 {
-            factor *= 0.80;
+            hp_f *= 0.78;
         }
+        let mut lp_f = if lp_need > 0.0 { 0.55 + 0.45 * lp_r } else { 1.0 };
         if (self.has_fan || self.lp_comp_stages > 0) && self.lp_turb_stages == 0 {
-            factor *= 0.82;
+            lp_f *= 0.82;
+        }
+        let mut factor = (hp_f * lp_f).clamp(0.25, 1.0);
+        // Mild over-extraction penalty when stacking far more turbine stages than needed.
+        let excess = (hp_cap + lp_cap - hp_need - lp_need - 3.0).max(0.0);
+        if excess > 0.0 {
+            factor *= (1.0 - 0.02 * excess).max(0.85);
+        }
+        if self.comp_order_inverted {
+            factor *= 0.72;
+        }
+        if self.turb_order_inverted {
+            factor *= 0.74;
         }
         factor
     }
@@ -500,15 +594,31 @@ impl EngineSpec {
     }
 
     fn lp_speed(&self, n2: f64) -> f64 {
-        let drive = if self.lp_turb_stages > 0 { 1.0 } else { 0.84 };
+        let (lp_cap, lp_need) = self.lp_turb_load();
+        let mut drive = if lp_need <= 0.0 {
+            1.0
+        } else if lp_cap <= 0.0 {
+            if lp_need <= 1.5 {
+                0.78
+            } else {
+                (0.78 / (lp_need / 1.5).sqrt()).clamp(0.16, 0.78)
+            }
+        } else {
+            let r = (lp_cap / lp_need).clamp(0.0, 1.0);
+            (0.18 + 0.82 * r.powf(0.58)).clamp(0.18, 1.0)
+        };
+        if self.turb_order_inverted {
+            drive *= 0.78;
+        }
         let gas = ((n2 - 0.15) / 0.85).clamp(0.0, 1.0);
         drive * (gas.powf(1.55) + 1.1 * (n2 - 1.0).max(0.0))
     }
 
     fn compressor(&self, n1: f64, n2: f64, t_t2: f64) -> (f64, f64, f64) {
-        let pr_hp = 1.0 + (self.hp_design_pr() - 1.0) * n2.powf(2.35);
-        let pr_lp = 1.0 + (self.lp_design_pr() - 1.0) * n1.powf(2.15);
-        let opr = (pr_hp * pr_lp).clamp(1.0, 50.0);
+        let order_eff = if self.comp_order_inverted { 0.75 } else { 1.0 };
+        let pr_hp = 1.0 + (self.hp_design_pr() - 1.0) * order_eff * n2.powf(2.35);
+        let pr_lp = 1.0 + (self.lp_design_pr() - 1.0) * order_eff * n1.powf(2.15);
+        let opr = (pr_hp * pr_lp).clamp(1.0, 65.0);
         let t_t25 = t_t2 * (1.0 + (pr_lp.powf(0.2857) - 1.0) / 0.86);
         let t_t3 = t_t2 * (1.0 + (opr.powf(0.2857) - 1.0) / 0.84);
         (opr, t_t25, t_t3)
@@ -546,7 +656,7 @@ impl EngineSpec {
         let drive = self.shaft_drive(ram_p, self.pto_gov_rps, 1.0);
         let fuel_valve = self.governed_fuel(drive);
         let lit = fuel_valve > 0.04;
-        let n2 = if lit { hp_speed(fuel_valve * drive) } else { 0.0 };
+        let n2 = if lit { hp_speed(fuel_valve * drive) * self.hp_speed_drive() } else { 0.0 };
         let n1 = self.lp_speed(n2).max((0.48 * (mach - 0.08)).clamp(0.0, 0.55));
         let use_wet = wet && self.has_ab && self.nozzle_count > 0 && lit;
         let ab_frac = if use_wet { ab_authority(n2, fuel_valve * drive) } else { 0.0 };
@@ -564,7 +674,7 @@ impl EngineSpec {
         };
         let t_t2 = temp_k * ram_t;
         let (_, _, t_t3) = self.compressor(n1, n2, t_t2);
-        st.egt_c = st.core_target_c(temp_k, t_t2, t_t3, fuel_valve, 0.0, false) + REHEAT_C * ab_frac;
+        st.egt_c = st.core_target_c(self, temp_k, t_t2, t_t3, fuel_valve, 0.0, false) + REHEAT_C * ab_frac;
         let inp = EngineInputs {
             dt: 1.0 / 60.0,
             mach,
@@ -675,7 +785,7 @@ impl EngineState {
         }
     }
 
-    fn core_target_c(&self, temp_k: f64, t_t2: f64, t_t3: f64, fuel: f64, choke: f64, hung: bool) -> f64 {
+    fn core_target_c(&self, spec: &EngineSpec, temp_k: f64, t_t2: f64, t_t3: f64, fuel: f64, choke: f64, hung: bool) -> f64 {
         let fire = 350.0 * self.fire_intensity;
         if !self.lit {
             return temp_k - 273.15 + (t_t3 - temp_k) * 0.25 + fire;
@@ -683,7 +793,10 @@ impl EngineState {
         let mixture = fuel / (RATED_FUEL * self.n2.max(0.20));
         let compression = 0.50 * (t_t3 - 273.15) + 1.85 * (t_t2 - 450.0).max(0.0);
         let combustion = 120.0 + 515.0 * mixture.powf(0.84);
-        let faults = 210.0 * self.surge_state + choke * 380.0 * self.n2 + 120.0 * (1.0 - self.health);
+        let faults = 210.0 * self.surge_state
+            + choke * 380.0 * self.n2
+            + 120.0 * (1.0 - self.health)
+            + spec.overload_egt_c(self.n2);
         let hung_heat = if hung { 580.0 * mixture.min(1.0) } else { 0.0 };
         // A pool burns independently of the metering valve until the casing clears.
         let torch = (320.0 + 230.0 * self.pooled_fuel) * self.hot_start_flash;
@@ -852,14 +965,18 @@ impl EngineState {
         } else {
             0.0
         };
-        let high_pr_sensitivity = 1.0 + 0.08 * (spec.hp_high_pr as f64);
+        let high_pr_sensitivity = 1.0
+            + 0.025 * (spec.hp_high_pr.min(12) as f64)
+            + 1.8 * (spec.hp_avg_stage_pr - 1.28).max(0.0);
         let water_penalty = submerged * 1.3;
+        let order_surge_penalty = if spec.comp_order_inverted { 0.28 * self.n2 } else { 0.0 };
         let raw_margin = 0.38
             - overfuel_excess * high_pr_sensitivity
             - choke_penalty
             - aoa_distortion * 0.55
             - 0.55 * self.unstart_state
             - 0.18 * (1.0 - self.health)
+            - order_surge_penalty
             - water_penalty;
         let surge_margin = raw_margin.clamp(-0.5, 1.0);
 
@@ -880,11 +997,13 @@ impl EngineState {
         // already paid for when a subsequent ignition burns it off.
         let opr_design = spec.design_opr();
         let ref_core = spec.ref_core_thrust_n();
+        let fan_boost = spec.fan_bypass_boost();
         let opr_sfc_factor = (5.0 / opr_design.max(3.0)).powf(0.055);
         let air_density_factor = (delta0 / theta0.sqrt()) * (0.35 + 0.65 * ram_p.powf(0.65));
         // Reference TSFC in kg/(kN h), converted at 0.80 kg/L.
         let sfc = 83.0 * opr_sfc_factor * (1.0 - 0.12 * smooth_ramp(bpr, 1.0, 5.0));
-        let base_fuel_lps = ref_core * sfc / 2_880_000.0 * air_density_factor.clamp(0.04, 3.2);
+        let fuel_scale = 1.0 + 0.65 * (fan_boost - 1.0);
+        let base_fuel_lps = ref_core * fuel_scale * sfc / 2_880_000.0 * air_density_factor.clamp(0.04, 3.2);
         let fuel_flow = if has_fuel && !self.seized {
             self.fuel_valve / RATED_FUEL * (0.25 + 0.75 * self.n2)
         } else {
@@ -914,8 +1033,8 @@ impl EngineState {
 
         // HP spool (N2) dynamics.
         let spool_rate = spec.spool_rate.clamp(0.5, 2.0);
-        let n2_tau = (0.80 + 0.85 * size.powf(0.32) + 0.20 * spec.hp_comp_stages.min(4) as f64)
-            .clamp(0.75, 4.2) / spool_rate;
+        let n2_tau = (0.80 + 0.85 * size.powf(0.32) + 0.05 * spec.hp_comp_stages.min(16) as f64)
+            .clamp(0.75, 4.5) / spool_rate;
         let governor = inp.pto_gov_throttle.clamp(0.0, 1.0);
         let mut drive = spec.shaft_drive(ram_p, inp.pto_shaft_rps, governor);
         if spec.nozzle_count > 0 && spec.nozzle_mode != JetNozzleMode::Turboshaft {
@@ -925,7 +1044,9 @@ impl EngineState {
         let n2_target_comb = if hung {
             0.20 + 0.04 * (self.fuel_valve / 0.25).min(1.0)
         } else if self.lit {
-            hp_speed(self.fuel_valve * fuel_ratio * drive) * (1.0 - 0.38 * self.surge_state)
+            hp_speed(self.fuel_valve * fuel_ratio * drive)
+                * spec.hp_speed_drive()
+                * (1.0 - 0.38 * self.surge_state)
         } else {
             0.0
         };
@@ -960,7 +1081,7 @@ impl EngineState {
         // contribution before filtering, then add the new one after AB staging.
         let (opr, t_t25, t_t3) = spec.compressor(self.n1, self.n2, t_t2);
         let fuel = self.fuel_valve * fuel_ratio;
-        let target_egt = self.core_target_c(temp_k, t_t2, t_t3, fuel, choke, hung);
+        let target_egt = self.core_target_c(spec, temp_k, t_t2, t_t3, fuel, choke, hung);
         let egt_tau = if !self.lit { 3.5 } else if self.hot_start_flash > 0.0 { 0.22 } else { 0.85 };
         let old_core = (self.egt_c - REHEAT_C * self.ab_frac).max(ambient_c);
         let core_egt = old_core + (target_egt - old_core) * (dt / egt_tau).min(1.0);
@@ -984,7 +1105,6 @@ impl EngineState {
             && spec.nozzle_count > 0
             && self.lit
             && ab_authority > 0.02
-            && self.reverser < 0.05
             && submerged < 0.15
             && inp.fuel_ab_avail > 1e-6;
         let ab_want = can_ab && ab_cmd > 0.05;
@@ -1028,17 +1148,6 @@ impl EngineState {
 
         self.egt_c = core_egt + REHEAT_C * self.ab_frac;
 
-        // Thrust reverser deployment (interlocked with afterburner).
-        let target_rev = if (spec.has_reverser || spec.nozzle_mode == JetNozzleMode::Reverser)
-            && !spec.is_tvc
-            && self.ab_frac < 0.05
-        {
-            inp.reverser_cmd.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.reverser += (target_rev - self.reverser) * (dt * 2.2).min(1.0);
-
         // TVC gimbal angles.
         let max_rad = spec.max_angle_deg.clamp(5.0, 30.0).to_radians();
         let (target_pitch, target_yaw) = if spec.is_tvc {
@@ -1080,9 +1189,7 @@ impl EngineState {
         let bucket = 1.0 - 0.105 * (1.0 - ((mach - 0.5) / 0.5).powi(2)).max(0.0);
         let recovery = smooth_ramp(mach, 0.85, 2.0);
         let nozzle_supersonic = match spec.nozzle_mode {
-            JetNozzleMode::VariableCd | JetNozzleMode::Reverser
-                if !spec.is_tvc || spec.vec_mode != JetVectorMode::Vtol90 =>
-            {
+            JetNozzleMode::VariableCd if !spec.is_tvc || spec.vec_mode != JetVectorMode::Vtol90 => {
                 1.0 + 0.31 * recovery
             }
             JetNozzleMode::Convergent => (1.0 - 0.24 * (mach - 1.15).max(0.0)).max(0.55),
@@ -1113,7 +1220,7 @@ impl EngineState {
             let fan_drag = smooth_ramp(bpr, 0.3, 5.0);
             let fan_lapse = (1.0 - 0.30 * mach - 0.75 * (mach - 0.90).max(0.0)).max(0.05);
             let fan_mach = (1.0 - fan_drag) * bucket * (1.0 + 0.18 * recovery) + fan_drag * fan_lapse;
-            ref_core * (static_gain - core_extract) * self.n1.powf(2.85) * density_ratio.powf(0.80)
+            ref_core * (static_gain - core_extract) * fan_boost * self.n1.powf(2.85) * density_ratio.powf(0.80)
                 * eta_r * fan_mach * surge_mult * efficiency * fuel_ratio
         } else {
             0.0
@@ -1164,13 +1271,7 @@ impl EngineState {
             0.0
         };
 
-        // Apply thrust reverser deflection (full deployment yields ~50% reverse thrust).
-        let raw_thrust_n = dry_thrust_n + ab_extra_n;
-        let thrust_n = if self.reverser > 0.005 {
-            raw_thrust_n * (1.0 - 1.50 * self.reverser)
-        } else {
-            raw_thrust_n
-        };
+        let thrust_n = dry_thrust_n + ab_extra_n;
 
         // Airflow estimate (kg/s) and normalized dry fraction for VFX/audio.
         let airflow_kg_s = 42.0
@@ -1197,11 +1298,7 @@ impl EngineState {
 
         // Visual shaft rotation angles (wrapped modulo 2*PI).
         let tau = std::f64::consts::TAU;
-        let rpm_scale = match spec.core_size {
-            SizeClass::Small => 1.35,
-            SizeClass::Medium => 1.0,
-            SizeClass::Large => 0.72,
-        };
+        let rpm_scale = spec.core_size.shaft_scale();
         self.angle_lp = (self.angle_lp + self.n1 * 28.0 * rpm_scale * tau * dt).rem_euclid(tau);
         self.angle_hp = (self.angle_hp + self.n2 * 45.0 * rpm_scale * tau * dt).rem_euclid(tau);
 
@@ -1349,7 +1446,7 @@ mod tests {
     }
 
     fn rated() -> (EngineSpec, EngineState, EngineInputs) {
-        let spec = EngineSpec { hp_comp_stages: 2, has_ab: true, ..Default::default() };
+        let spec = EngineSpec { hp_comp_stages: 8, has_ab: true, ..Default::default() };
         let st = EngineState {
             n1: 0.84,
             n2: 1.0,
@@ -1538,7 +1635,7 @@ mod tests {
     fn exhaust_tracks_design_reheat_shutdown_and_ambient_temperature() {
         let (spec, mut st, inp) = rated();
         let fan = EngineSpec {
-            hp_comp_stages: 3, has_fan: true, bpr: 1.0, lp_turb_stages: 1, ..spec.clone()
+            hp_comp_stages: 12, has_fan: true, bpr: 1.0, hp_turb_stages: 3, lp_turb_stages: 1, ..spec.clone()
         };
         let smoky = spec.predict_steady(0.0, 0.0, false);
         let clean = fan.predict_steady(0.0, 0.0, false);
@@ -1571,10 +1668,14 @@ mod tests {
         for (bpr, size, gain, tsfc) in [
             (0.0, SizeClass::Medium, 1.0..=1.0, 80.0..=95.0),
             (0.8, SizeClass::Medium, 1.08..=1.18, 65.0..=80.0),
-            (6.0, SizeClass::Large, 1.35..=1.65, 35.0..=55.0),
+            (6.0, SizeClass::Huge, 1.35..=1.70, 35.0..=55.0),
         ] {
             let spec = EngineSpec {
-                has_fan: bpr > 0.0, bpr, fan_size: size, lp_turb_stages: u32::from(bpr > 0.0), ..jet.clone()
+                has_fan: bpr > 0.0,
+                bpr,
+                fan_size: size,
+                lp_turb_stages: if size > SizeClass::Medium { 4 } else { u32::from(bpr > 0.0) },
+                ..jet.clone()
             };
             let s = spec.predict_static();
             assert!(gain.contains(&(s.dry_thrust_kn / base.dry_thrust_kn)), "{s:?}");
@@ -1591,14 +1692,20 @@ mod tests {
     }
 
     #[test]
-    fn pressure_sliders_preserve_legacy_calibration_on_both_shafts() {
-        let mut spec = EngineSpec { lp_comp_stages: 1, ..Default::default() };
-        for (pr, hp, lp) in [(2.2, 2.15_f64, 1.55_f64), (2.8, 2.55, 1.80)] {
-            spec.hp_avg_stage_pr = pr;
-            spec.lp_avg_stage_pr = pr;
-            assert!((spec.hp_design_pr() - hp.powf(1.25)).abs() < 1e-12);
-            assert!((spec.lp_design_pr() - lp.powf(0.85)).abs() < 1e-12);
-        }
+    fn stage_counts_and_loading_scale_opr_monotonically_on_both_shafts() {
+        let mut spec = EngineSpec { hp_comp_stages: 4, lp_comp_stages: 3, ..Default::default() };
+        spec.hp_avg_stage_pr = 1.28;
+        spec.lp_avg_stage_pr = 1.28;
+        let base_hp = spec.hp_design_pr();
+        let base_lp = spec.lp_design_pr();
+        assert!((2.4..=2.7).contains(&base_hp), "4 HP @ 1.28 = {base_hp}");
+        assert!((1.7..=2.0).contains(&base_lp), "3 LP @ 1.28 = {base_lp}");
+        spec.hp_comp_stages = 10;
+        spec.hp_avg_stage_pr = 1.34;
+        assert!(spec.hp_design_pr() > 12.0 && spec.hp_design_pr() < 16.0);
+        spec.lp_comp_stages = 5;
+        spec.lp_avg_stage_pr = 1.34;
+        assert!(spec.lp_design_pr() > base_lp * 1.3);
     }
 
     #[test]
@@ -1626,8 +1733,8 @@ mod tests {
     fn manual_ecu_starts_idles_ramps_and_shuts_down() {
         let spec = EngineSpec {
             core_size: SizeClass::Medium,
-            hp_comp_stages: 2,
-            hp_turb_stages: 1,
+            hp_comp_stages: 8,
+            hp_turb_stages: 2,
             has_ab: true,
             ab_boost: 1.6,
             ..Default::default()
@@ -1677,7 +1784,7 @@ mod tests {
     fn choking_nozzle_under_afterburner_causes_surge_and_egt_spike() {
         let spec = EngineSpec {
             core_size: SizeClass::Medium,
-            hp_comp_stages: 2,
+            hp_comp_stages: 8,
             hp_turb_stages: 1,
             has_ab: true,
             ab_boost: 1.6,
@@ -1707,8 +1814,8 @@ mod tests {
     fn afterburner_requires_high_spool_and_ramps_gradually() {
         let spec = EngineSpec {
             core_size: SizeClass::Medium,
-            hp_comp_stages: 2,
-            hp_turb_stages: 1,
+            hp_comp_stages: 8,
+            hp_turb_stages: 2,
             has_ab: true,
             ab_boost: 1.6,
             ..Default::default()
@@ -1759,8 +1866,8 @@ mod tests {
             let spec = EngineSpec {
                 core_size: sz,
                 intake_size: sz,
-                hp_comp_stages: 2,
-                hp_turb_stages: 1,
+                hp_comp_stages: 8,
+                hp_turb_stages: 2,
                 has_ab: true,
                 ab_boost: 1.6,
                 ..Default::default()
@@ -1782,14 +1889,13 @@ mod tests {
 
     #[test]
     fn high_bypass_turbofan_has_better_tsfc_and_mach_lapse() {
-        let jet = EngineSpec { hp_comp_stages: 2, hp_turb_stages: 1, ..Default::default() };
+        let jet = EngineSpec { hp_comp_stages: 8, hp_turb_stages: 2, ..Default::default() };
         let fan = EngineSpec {
             has_fan: true,
-            fan_size: SizeClass::Large,
-            bpr: 6.0,
-            hp_comp_stages: 2,
-            hp_turb_stages: 1,
-            lp_turb_stages: 1,
+            fan_size: SizeClass::Huge,
+            hp_comp_stages: 8,
+            hp_turb_stages: 2,
+            lp_turb_stages: 4,
             ..Default::default()
         };
         let sj = jet.predict_static();
@@ -1848,18 +1954,83 @@ mod tests {
     }
 
     #[test]
-    fn thrust_reverser_produces_negative_thrust() {
-        let spec = EngineSpec {
-            nozzle_mode: JetNozzleMode::Reverser,
-            hp_comp_stages: 2,
-            hp_turb_stages: 1,
+    fn subsonic_intakes_and_high_bypass_fans() {
+        use JetIntakeType::{Airliner, Industrial, Pitot};
+        let recovery = |kind, m| intake_recovery(kind, m, 0.0).0;
+        assert!(recovery(Industrial, 0.0) > recovery(Airliner, 0.0));
+        assert!(recovery(Airliner, 0.85) > recovery(Pitot, 0.85));
+        assert!(recovery(Pitot, 0.85) > recovery(Industrial, 0.85));
+        assert!(recovery(Pitot, 1.3) > recovery(Airliner, 1.3));
+        let mut fan = EngineSpec {
+            has_fan: true, bpr: 15.0, fan_size: SizeClass::Large, core_size: SizeClass::Large,
             ..Default::default()
         };
-        let mut st = EngineState { n1: 1.0, n2: 1.0, fuel_valve: RATED_FUEL, lit: true, nozzle_open: 0.58, ..Default::default() };
-        let fwd = run_for(&spec, &mut st, &EngineInputs { throttle: RATED_FUEL, ignition: true, nozzle_area_cmd: 0.58, reverser_cmd: 0.0, ..Default::default() }, 1.0);
-        let rev = run_for(&spec, &mut st, &EngineInputs { throttle: RATED_FUEL, ignition: true, nozzle_area_cmd: 0.58, reverser_cmd: 1.0, ..Default::default() }, 3.0);
-        assert!(fwd.thrust_n > 44_000.0);
-        assert!(rev.thrust_n < -20_000.0, "reverser should reverse thrust: {}", rev.thrust_n);
+        assert_eq!(fan.effective_bpr(), 3.0);
+        fan.fan_size = SizeClass::Mega;
+        assert!((fan.effective_bpr() - 10.6).abs() < 0.15, "13x13/5x5 BPR={}", fan.effective_bpr());
+        fan.core_size = SizeClass::Small;
+        assert_eq!(fan.effective_bpr(), 18.0);
+        assert_eq!(fan.fan_pr(), 1.25);
+    }
+
+    #[test]
+    fn compact_widebody_turbofans_reach_high_opr_and_scale_thrust_with_fan_size() {
+        let build = |front: SizeClass, lp: u32, hp: u32, pr: f64, hp_t: u32, lp_t: u32| EngineSpec {
+            intake_type: JetIntakeType::Airliner,
+            intake_size: front,
+            has_fan: true,
+            fan_size: front,
+            core_size: SizeClass::Large,
+            hp_comp_stages: hp,
+            lp_comp_stages: lp,
+            hp_avg_stage_pr: pr,
+            lp_avg_stage_pr: pr,
+            hp_turb_stages: hp_t,
+            lp_turb_stages: lp_t,
+            nozzle_mode: JetNozzleMode::Convergent,
+            ..Default::default()
+        };
+        let s9 = build(SizeClass::Wide, 3, 9, 1.30, 3, 3).predict_static();
+        let s11 = build(SizeClass::Jumbo, 4, 10, 1.30, 3, 5).predict_static();
+        let s13 = build(SizeClass::Mega, 3, 11, 1.38, 4, 6).predict_static();
+        assert!((38.0..=50.0).contains(&s11.opr), "GEnx-class OPR={}", s11.opr);
+        assert!(s13.opr >= 55.0 && s13.opr <= 62.0, "GE9X-class OPR={}", s13.opr);
+        assert!((230.0..=290.0).contains(&s9.dry_thrust_kn), "9x9 thrust={}", s9.dry_thrust_kn);
+        assert!((300.0..=380.0).contains(&s11.dry_thrust_kn), "11x11 thrust={}", s11.dry_thrust_kn);
+        assert!((410.0..=525.0).contains(&s13.dry_thrust_kn), "13x13 thrust={}", s13.dry_thrust_kn);
+        assert!(s13.dry_thrust_kn > s11.dry_thrust_kn && s11.dry_thrust_kn > s9.dry_thrust_kn);
+        assert!(s11.tsfc_dry < 48.0, "high-BPR TSFC={}", s11.tsfc_dry);
+        // High-BPR widebody thrust lapses sharply past transonic Mach.
+        let genx = build(SizeClass::Jumbo, 4, 10, 1.30, 3, 5);
+        let cruise = genx.predict_at_mach(0.85, 10_500.0, false);
+        let sup = genx.predict_at_mach(1.5, 10_500.0, false);
+        assert!(cruise > 50.0 && sup < cruise * 0.7, "cruise={cruise:.1} sup={sup:.1}");
+
+        // Undersized core/turbine driving a 13x13 fan stalls N1 and overheats EGT.
+        let mismatch = EngineSpec {
+            intake_type: JetIntakeType::Airliner,
+            intake_size: SizeClass::Mega,
+            has_fan: true,
+            fan_size: SizeClass::Mega,
+            core_size: SizeClass::Small,
+            hp_comp_stages: 4,
+            hp_turb_stages: 2,
+            lp_turb_stages: 6,
+            nozzle_mode: JetNozzleMode::Convergent,
+            ..Default::default()
+        };
+        let mut st = EngineState { n1: 0.4, n2: 0.9, fuel_valve: 0.78, lit: true, nozzle_open: 0.58, ..Default::default() };
+        let out = run_for(&mismatch, &mut st, &EngineInputs { throttle: 0.78, ignition: true, nozzle_area_cmd: 0.58, ..Default::default() }, 4.0);
+        assert!(st.n1 < 0.45, "1x1 core driving 13x13 fan must stall N1, got {:.2}", st.n1);
+        assert!(out.heater_temp_c > 1020.0, "overloaded core should overheat EGT, got {:.0}C", out.heater_temp_c);
+
+        // Inverted compressor spool order cuts thrust and sharply drops surge margin.
+        let ok = build(SizeClass::Wide, 3, 8, 1.28, 2, 3);
+        let inv = EngineSpec { comp_order_inverted: true, ..ok.clone() };
+        let ok_out = ok.predict_steady(0.0, 0.0, false);
+        let inv_out = inv.predict_steady(0.0, 0.0, false);
+        assert!(inv_out.thrust_n < ok_out.thrust_n * 0.80, "inverted comp thrust should drop heavily");
+        assert!(inv_out.surge_margin < ok_out.surge_margin - 0.20, "inverted comp should lose surge margin");
     }
 
     #[test]
@@ -1876,8 +2047,8 @@ mod tests {
     fn static_spec_matches_mach_zero_curve_and_long_run_steady_state() {
         let cases = [
             EngineSpec {
-                hp_comp_stages: 3,
-                hp_avg_stage_pr: 3.4,
+                hp_comp_stages: 10,
+                hp_avg_stage_pr: 1.36,
                 hp_turb_stages: 1,
                 fuel_trim: 1.25,
                 spool_rate: 0.5,
@@ -1886,7 +2057,7 @@ mod tests {
                 ..Default::default()
             },
             EngineSpec {
-                hp_comp_stages: 2,
+                hp_comp_stages: 8,
                 hp_turb_stages: 1,
                 fuel_trim: 0.72,
                 spool_rate: 2.0,
@@ -1897,8 +2068,7 @@ mod tests {
             EngineSpec {
                 has_fan: true,
                 fan_size: SizeClass::Large,
-                bpr: 5.0,
-                hp_comp_stages: 2,
+                hp_comp_stages: 8,
                 hp_turb_stages: 1,
                 lp_turb_stages: 0,
                 fuel_trim: 1.10,

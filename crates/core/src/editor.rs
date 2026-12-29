@@ -35,6 +35,9 @@ static TINT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Milliseconds (since bootstrap) of the last editor tick: the editor is open if recent.
 pub static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// Workbench Select tool mode (`editor + OFF_TOOL_MODE`).
+pub const MODE_SELECT: u32 = 2;
+static LAST_TOOL_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 pub static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 pub static REJECTS: AtomicU64 = AtomicU64::new(0);
@@ -47,6 +50,11 @@ pub fn now_ms() -> u64 {
 pub fn editor_active() -> bool {
     let last = LAST_TICK_MS.load(Ordering::Relaxed);
     last != 0 && now_ms().saturating_sub(last) < 1500
+}
+
+/// True while the workbench editor is active and in the Select tool (`tool_mode == 2`).
+pub fn editor_select_mode() -> bool {
+    editor_active() && LAST_TOOL_MODE.load(Ordering::Relaxed) == MODE_SELECT
 }
 
 pub fn ptr_ok(p: usize, len: usize) -> bool {
@@ -306,6 +314,9 @@ pub unsafe fn track_travel_of(comp: usize) -> Option<(f64, f64)> {
 /// Called after every editor tick, on the game thread.
 pub unsafe fn on_tick(editor: usize) {
     LAST_EDITOR.store(editor, Ordering::Relaxed);
+    if readable(editor + crate::toolbar::OFF_TOOL_MODE, 4) {
+        LAST_TOOL_MODE.store(read_u32_at(editor + crate::toolbar::OFF_TOOL_MODE), Ordering::Relaxed);
+    }
     crate::ui_pass::note_editor(editor);
     LAST_TICK_MS.store(now_ms().max(1), Ordering::Relaxed);
     let tick = TICKS.fetch_add(1, Ordering::Relaxed);

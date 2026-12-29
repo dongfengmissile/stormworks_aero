@@ -2,11 +2,11 @@ use super::*;
 
 #[test]
 fn explosions_drain_once_in_size_order() {
-    for size in [SizeClass::Small, SizeClass::Medium, SizeClass::Large] {
+    for size in [SizeClass::Small, SizeClass::Medium, SizeClass::Large, SizeClass::Huge] {
         queue_explosion(v3(2., 4., 8.), size);
     }
     queue_explosion(v3(f64::NAN, 1., 0.), SizeClass::Small);
-    assert_eq!(drain_explosions(), [0.25, 0.45, 0.65].map(|m| ([2., 4., 8.], m)));
+    assert_eq!(drain_explosions(), [0.25, 0.45, 0.65, 0.85].map(|m| ([2., 4., 8.], m)));
     assert!(drain_explosions().is_empty());
 }
 

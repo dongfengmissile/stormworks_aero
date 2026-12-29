@@ -639,7 +639,10 @@ static DOWN_THRUST: SliderRow = SliderRow::new();
 static JET_INTAKE: DropdownRow = DropdownRow::new();
 static JET_BPR: SliderRow = SliderRow::new();
 static JET_SPOOL: DropdownRow = DropdownRow::new();
-static JET_COMP_PR: SliderRow = SliderRow::new();
+static JET_COMP_TYPE: DropdownRow = DropdownRow::new();
+static JET_COMP_STAGES: SliderRow = SliderRow::new();
+static JET_TURB_STAGES: SliderRow = SliderRow::new();
+static JET_STAGE_PR: SliderRow = SliderRow::new();
 static JET_SPOOL_RATE: SliderRow = SliderRow::new();
 static JET_PLUME_SCALE: SliderRow = SliderRow::new();
 static JET_FUEL_TRIM: SliderRow = SliderRow::new();
@@ -649,7 +652,6 @@ static JET_REHEAT: SliderRow = SliderRow::new();
 static JET_PLUME: DropdownRow = DropdownRow::new();
 static JET_NOZZLE_STYLE: DropdownRow = DropdownRow::new();
 static JET_TVC_STYLE: DropdownRow = DropdownRow::new();
-static JET_NOZZLE_MODE: DropdownRow = DropdownRow::new();
 static JET_VEC_MODE: DropdownRow = DropdownRow::new();
 static JET_MAX_ANGLE: SliderRow = SliderRow::new();
 static JET_NOZZLE_SIZE: DropdownRow = DropdownRow::new();
@@ -819,36 +821,94 @@ fn set_jet_mark(comp: usize, f: impl FnOnce(&mut crate::marks::JetMark)) {
     crate::marks::set(comp, Some(m), true);
 }
 
+unsafe fn jet_spec(comp: usize) -> Option<&'static crate::modjet::catalog::PartSpec> {
+    if comp < PTR_MIN || !readable(comp + crate::offsets::OFF_COMP_DEF, 8) {
+        return None;
+    }
+    let def = read_usize_at(comp + crate::offsets::OFF_COMP_DEF);
+    crate::modjet::catalog::lookup(&crate::game::editor::def_name(def)?)
+}
+
+/// True when `comp` is a turbofan whose bypass ratio is determined geometrically by fan vs core size.
+unsafe fn fan_uses_dynamic_bpr(comp: usize, fan_size: crate::modjet::catalog::SizeClass) -> bool {
+    use crate::modjet::catalog::SizeClass;
+    if fan_size >= SizeClass::Huge {
+        return true;
+    }
+    if fan_size == SizeClass::Small {
+        return false;
+    }
+    let veh = crate::game::editor::editor_vehicle();
+    if veh == 0 {
+        return false;
+    }
+    let Some((comps, _, ptrs)) = crate::game::editor::vehicle_comps(veh) else {
+        return false;
+    };
+    let nodes: Vec<crate::modjet::graph::NodeInput> = comps
+        .iter()
+        .zip(&ptrs)
+        .enumerate()
+        .filter(|(_, (c, _))| crate::modjet::catalog::lookup(&c.def).is_some())
+        .map(|(i, (c, &p))| crate::modjet::graph::NodeInput {
+            index: i,
+            comp_ptr: p,
+            def: c.def.clone(),
+            pos: c.pos,
+            rot: c.rot,
+            body: c.body,
+            mirror: c.mirror,
+            mark: crate::marks::get(p).and_then(|m| m.jet).unwrap_or_default(),
+        })
+        .collect();
+    let links = crate::game::editor::vehicle_rope_links(veh);
+    let asms = crate::modjet::graph::analyze_nodes_with_links(&nodes, &links);
+    asms.iter().any(|a| a.comp_ptrs.contains(&comp) && a.spec.fan_size > a.spec.core_size)
+}
+
 /// Add native Select-menu dropdowns and sliders for modular jet (`aj_*`) parts.
 unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
     use crate::marks::*;
-    use crate::modjet::catalog::{lookup, PartKind, SizeClass};
-    if comp < PTR_MIN || !readable(comp + crate::offsets::OFF_COMP_DEF, 8) {
-        return;
-    }
-    let def = read_usize_at(comp + crate::offsets::OFF_COMP_DEF);
-    let Some(name) = crate::game::editor::def_name(def) else {
-        return;
-    };
-    let Some(spec) = lookup(&name) else {
+    use crate::modjet::catalog::{PartKind, SizeClass};
+    let Some(spec) = jet_spec(comp) else {
         return;
     };
     let j = crate::marks::get(comp).and_then(|m| m.jet).unwrap_or_default();
     fn opts<T: Copy>(all: &[T], label: fn(T) -> &'static str) -> Vec<(u32, &'static str)> {
         all.iter().enumerate().map(|(i, &v)| (i as u32, label(v))).collect()
     }
+    fn selected<T: PartialEq>(styles: &[T], style: T) -> u32 {
+        styles.iter().position(|v| *v == style).unwrap_or(0) as u32
+    }
+    fn nozzle_sizes(size: SizeClass) -> &'static [(u32, &'static str)] {
+        match size {
+            SizeClass::Small => &[(0, "1x1"), (1, "2x2")],
+            SizeClass::Medium => &[(0, "3x3"), (1, "4x4")],
+            SizeClass::Large => &[(0, "5x5"), (1, "6x6"), (2, "7x7")],
+            SizeClass::Huge => &[(0, "7x7")],
+            SizeClass::Wide => &[(0, "9x9")],
+            SizeClass::Jumbo => &[(0, "11x11")],
+            SizeClass::Mega => &[(0, "13x13")],
+        }
+    }
     match spec.kind {
+        PartKind::Intake if spec.is_block_variant() => {}
         PartKind::Intake => {
-            JET_INTAKE.add(comp, ctx, panel, "Intake Style", &opts(JetIntakeType::ALL, JetIntakeType::label), j.intake.index() as u32);
+            let styles = JetIntakeType::for_size(spec.size);
+            JET_INTAKE.add(comp, ctx, panel, "Intake Style", &opts(styles, JetIntakeType::label), selected(styles, j.intake_for_size(spec.size)));
         }
         PartKind::Fan => {
-            let (lo, hi) = JET_BPR_RANGE;
-            JET_BPR.add(comp, ctx, panel, "Bypass Ratio", "%.1f", j.bpr(), (lo, hi, 0.1));
+            if !fan_uses_dynamic_bpr(comp, spec.size) {
+                let (lo, hi) = JET_BPR_RANGE;
+                JET_BPR.add(comp, ctx, panel, "Bypass Ratio", "%.1f", j.bpr(), (lo, hi, 0.1));
+            }
         }
         PartKind::Compressor => {
-            JET_SPOOL.add(comp, ctx, panel, "Drive Shaft", &opts(JetSpool::ALL, JetSpool::label), j.spool.index() as u32);
-            let (lo, hi) = JET_COMP_PR_RANGE;
-            JET_COMP_PR.add(comp, ctx, panel, "Pressure Ratio", "%.1f:1", j.comp_pr(), (lo, hi, 0.1));
+            let (s_lo, s_hi) = j.comp_stages_range();
+            let (p_lo, p_hi) = JET_STAGE_PR_RANGE;
+            JET_COMP_TYPE.add(comp, ctx, panel, "Compressor Type", &opts(JetSpool::ALL, JetSpool::comp_label), j.spool.index() as u32);
+            JET_COMP_STAGES.add(comp, ctx, panel, "Stages", "%.0f", j.comp_stages() as f32, (s_lo as f32, s_hi as f32, 1.0));
+            JET_STAGE_PR.add(comp, ctx, panel, "Stage Pressure", "%.2f:1", j.stage_pr(), (p_lo, p_hi, 0.01));
         }
         PartKind::Combustor => {
             let (lo, hi) = JET_FUEL_TRIM_RANGE;
@@ -857,7 +917,9 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             JET_SPOOL_RATE.add(comp, ctx, panel, "Spool Speed", "%.1fx", j.spool_rate(), (lo, hi, 0.1));
         }
         PartKind::Turbine => {
+            let (t_lo, t_hi) = JET_TURB_STAGES_RANGE;
             JET_SPOOL.add(comp, ctx, panel, "Drive Shaft", &opts(JetSpool::ALL, JetSpool::label), j.spool.index() as u32);
+            JET_TURB_STAGES.add(comp, ctx, panel, "Stages", "%.0f", j.turb_stages() as f32, (t_lo as f32, t_hi as f32, 1.0));
         }
         PartKind::Pto => {
             let (glo, ghi) = JET_GEAR_RANGE;
@@ -873,24 +935,10 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             JET_PLUME_SCALE.add(comp, ctx, panel, "Flame Scale", "%.2fx", j.plume_scale(), (lo, hi, 0.05));
         }
         PartKind::NozzleVar => {
-            let style = j.nozzle_style;
-            JET_NOZZLE_STYLE.add(comp, ctx, panel, "Nozzle Style", &opts(JetNozzleStyle::ALL, JetNozzleStyle::label), style.index() as u32);
-            let modes: Vec<(u32, &'static str)> = JetNozzleMode::ALL
-                .iter()
-                .enumerate()
-                .filter(|(_, &m)| m != JetNozzleMode::Reverser)
-                .map(|(i, &m)| (i as u32, m.label()))
-                .collect();
-            let mut cur = j.nozzle_mode.unwrap_or_else(|| style.default_mode());
-            if cur == JetNozzleMode::Reverser {
-                cur = style.default_mode();
-            }
-            JET_NOZZLE_MODE.add(comp, ctx, panel, "Nozzle Mode", &modes, cur.index() as u32);
-            let size_opts: &[(u32, &'static str)] = match spec.size {
-                SizeClass::Small => &[(0, "1x1"), (1, "2x2")],
-                SizeClass::Medium => &[(0, "3x3"), (1, "4x4")],
-                SizeClass::Large => &[(0, "5x5"), (1, "6x6"), (2, "7x7")],
-            };
+            let styles = JetNozzleStyle::for_size(spec.size);
+            let style = j.nozzle_style.clamp_for_size(spec.size);
+            JET_NOZZLE_STYLE.add(comp, ctx, panel, "Nozzle Style", &opts(styles, JetNozzleStyle::label), selected(styles, style));
+            let size_opts = nozzle_sizes(spec.size);
             let cur_extra = j.nozzle_size_extra.min(spec.size.max_nozzle_extra()) as u32;
             JET_NOZZLE_SIZE.add(comp, ctx, panel, "Nozzle Size", size_opts, cur_extra);
             let off = j.nozzle_offset_m();
@@ -904,8 +952,9 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             JET_NOZZLE_CAP.add(comp, ctx, panel, "Inner Bulkhead", j.nozzle_cap_enabled());
         }
         PartKind::NozzleTvc => {
-            let style = j.tvc_style;
-            JET_TVC_STYLE.add(comp, ctx, panel, "Nozzle Style", &opts(JetTvcStyle::ALL, JetTvcStyle::label), style.index() as u32);
+            let styles = JetTvcStyle::for_size(spec.size);
+            let style = j.tvc_style.clamp_for_size(spec.size);
+            JET_TVC_STYLE.add(comp, ctx, panel, "Nozzle Style", &opts(styles, JetTvcStyle::label), selected(styles, style));
             let modes: Vec<(u32, &'static str)> = JetVectorMode::ALL
                 .iter()
                 .enumerate()
@@ -931,11 +980,7 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             JET_VEC_MODE.add(comp, ctx, panel, "Vector Mode", &modes, cur.index() as u32);
             let (lo, hi) = JET_MAX_ANGLE_RANGE;
             JET_MAX_ANGLE.add(comp, ctx, panel, "Max Gimbal", "%.0f deg", j.max_angle_deg(), (lo, hi, 1.0));
-            let size_opts: &[(u32, &'static str)] = match spec.size {
-                SizeClass::Small => &[(0, "1x1"), (1, "2x2")],
-                SizeClass::Medium => &[(0, "3x3"), (1, "4x4")],
-                SizeClass::Large => &[(0, "5x5"), (1, "6x6"), (2, "7x7")],
-            };
+            let size_opts = nozzle_sizes(spec.size);
             let cur_extra = j.nozzle_size_extra.min(spec.size.max_nozzle_extra()) as u32;
             JET_NOZZLE_SIZE.add(comp, ctx, panel, "Nozzle Size", size_opts, cur_extra);
             let off = j.nozzle_offset_m();
@@ -1104,8 +1149,11 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
     {
         use crate::marks::*;
         let pick = |all_len: usize, v: u32| (v as usize).min(all_len - 1);
-        if let Some((comp, v)) = JET_INTAKE.moved(editor) {
-            set_jet_mark(comp, |j| j.intake = JetIntakeType::ALL[pick(JetIntakeType::ALL.len(), v)]);
+        let sized = |(comp, v): (usize, u32)| Some((comp, v as usize, jet_spec(comp)?.size));
+        if let Some((comp, v, size)) = JET_INTAKE.moved(editor).and_then(sized) {
+            if let Some(&style) = JetIntakeType::for_size(size).get(v) {
+                set_jet_mark(comp, |j| j.intake = (v != 0).then_some(style));
+            }
         }
         if let Some((comp, v)) = JET_BPR.moved(editor) {
             set_jet_mark(comp, |j| j.set_bpr(v));
@@ -1113,8 +1161,19 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
         if let Some((comp, v)) = JET_SPOOL.moved(editor) {
             set_jet_mark(comp, |j| j.spool = JetSpool::ALL[pick(JetSpool::ALL.len(), v)]);
         }
-        if let Some((comp, v)) = JET_COMP_PR.moved(editor) {
-            set_jet_mark(comp, |j| j.set_comp_pr(v));
+        if let Some((comp, v)) = JET_COMP_TYPE.moved(editor) {
+            let spool = JetSpool::ALL[pick(JetSpool::ALL.len(), v)];
+            set_jet_mark(comp, |j| j.set_comp_spool(spool));
+            let _ = stormworks_core::toolbar::rebuild_panel(editor, comp);
+        }
+        if let Some((comp, v)) = JET_COMP_STAGES.moved(editor) {
+            set_jet_mark(comp, |j| j.set_comp_stages(v));
+        }
+        if let Some((comp, v)) = JET_TURB_STAGES.moved(editor) {
+            set_jet_mark(comp, |j| j.set_turb_stages(v));
+        }
+        if let Some((comp, v)) = JET_STAGE_PR.moved(editor) {
+            set_jet_mark(comp, |j| j.set_stage_pr(v));
         }
         if let Some((comp, v)) = JET_SPOOL_RATE.moved(editor) {
             set_jet_mark(comp, |j| j.set_spool_rate(v));
@@ -1137,35 +1196,25 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
         if let Some((comp, v)) = JET_PLUME.moved(editor) {
             set_jet_mark(comp, |j| j.plume = JetPlumeStyle::ALL[pick(JetPlumeStyle::ALL.len(), v)]);
         }
-        if let Some((comp, v)) = JET_NOZZLE_STYLE.moved(editor) {
-            let style = JetNozzleStyle::ALL[pick(JetNozzleStyle::ALL.len(), v)];
-            let mut mode_changed = false;
-            set_jet_mark(comp, |j| {
-                let old_def = j.nozzle_style.default_mode();
-                j.nozzle_style = style;
-                if j.nozzle_mode.is_none() && style.default_mode() != old_def {
-                    mode_changed = true;
-                }
-            });
-            if mode_changed {
-                let _ = stormworks_core::toolbar::rebuild_panel(editor, comp);
-            }
+        if let Some((comp, v, size)) = JET_NOZZLE_STYLE.moved(editor).and_then(sized) {
+            let Some(&style) = JetNozzleStyle::for_size(size).get(v) else { return };
+            set_jet_mark(comp, |j| j.nozzle_style = style);
         }
-        if let Some((comp, v)) = JET_TVC_STYLE.moved(editor) {
-            let style = JetTvcStyle::ALL[pick(JetTvcStyle::ALL.len(), v)];
+        if let Some((comp, v, size)) = JET_TVC_STYLE.moved(editor).and_then(sized) {
+            let Some(&style) = JetTvcStyle::for_size(size).get(v) else { return };
             set_jet_mark(comp, |j| {
                 j.tvc_style = style;
                 j.vec_mode = None;
             });
             let _ = stormworks_core::toolbar::rebuild_panel(editor, comp);
         }
-        if let Some((comp, v)) = JET_NOZZLE_MODE.moved(editor) {
-            let mode = JetNozzleMode::ALL[pick(JetNozzleMode::ALL.len(), v)];
-            set_jet_mark(comp, |j| j.nozzle_mode = (j.nozzle_style.default_mode() != mode).then_some(mode));
-        }
-        if let Some((comp, v)) = JET_VEC_MODE.moved(editor) {
-            let mode = JetVectorMode::ALL[pick(JetVectorMode::ALL.len(), v)];
-            set_jet_mark(comp, |j| j.vec_mode = (j.tvc_style.default_vec_mode() != mode).then_some(mode));
+        if let Some((comp, v, size)) = JET_VEC_MODE.moved(editor).and_then(sized) {
+            if let Some(&mode) = JetVectorMode::ALL.get(v) {
+                set_jet_mark(comp, |j| {
+                    let style = j.tvc_style.clamp_for_size(size);
+                    j.vec_mode = (style.default_vec_mode() != mode).then_some(mode);
+                });
+            }
         }
         if let Some((comp, v)) = JET_MAX_ANGLE.moved(editor) {
             set_jet_mark(comp, |j| j.set_max_angle(v));

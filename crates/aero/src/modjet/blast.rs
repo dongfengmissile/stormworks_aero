@@ -20,8 +20,7 @@ struct Jet {
 impl Jet {
     fn new(n: NozzleVisual, vehicle: u32) -> Option<Self> {
         if !(n.thrust_n > 200.0 || n.egt_c > 120.0)
-            || n.reverser >= 0.5
-            || ![n.thrust_n, n.egt_c, n.reverser, n.radius_m, n.ab_frac].iter().all(|v| v.is_finite())
+            || ![n.thrust_n, n.egt_c, n.radius_m, n.ab_frac].iter().all(|v| v.is_finite())
             || !n.world_pos.len().is_finite()
             || !n.exhaust_dir.len().is_finite()
         {
@@ -270,6 +269,10 @@ mod tests {
         assert_eq!(SizeClass::Small.max_core_rps(), 220.0);
         assert_eq!(SizeClass::Medium.max_core_rps(), 150.0);
         assert_eq!(SizeClass::Large.max_core_rps(), 100.0);
+        assert_eq!(SizeClass::Huge.max_core_rps(), 75.0);
+        assert_eq!(SizeClass::Wide.max_core_rps(), 60.0);
+        assert_eq!(SizeClass::Jumbo.max_core_rps(), 50.0);
+        assert_eq!(SizeClass::Mega.max_core_rps(), 42.0);
     }
 
     #[test]
@@ -317,10 +320,8 @@ mod tests {
     }
 
     #[test]
-    fn reversed_inactive_and_invalid_nozzles_do_not_blast() {
+    fn inactive_and_invalid_nozzles_do_not_blast() {
         for n in [
-            NozzleVisual { reverser: 0.5, ..nozzle() },
-            NozzleVisual { reverser: 1.0, ..nozzle() },
             NozzleVisual { thrust_n: 200.0, egt_c: 120.0, ..nozzle() },
             NozzleVisual { thrust_n: f32::NAN, ..nozzle() },
             NozzleVisual { world_pos: v3(f64::INFINITY, 0.0, 0.0), ..nozzle() },

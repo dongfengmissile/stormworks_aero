@@ -1,4 +1,4 @@
-//! Volumetric GL afterburner, standing shock cells, heat haze, reverser jets
+//! Volumetric GL afterburner, standing shock cells, heat haze
 //! and compressor-surge bursts for modular jet nozzles.
 //!
 //! Each active [`NozzleVisual`] emits one camera-relative box per pass (near
@@ -69,7 +69,7 @@ in float v_w;
 flat in vec3 f_origin, f_z, f_x, f_y;
 // geom:  (nozzle radius, box end, box radius, box start), metres
 // state: (dry thrust, wet power, surge flash or haze strength, Mach)
-// style: (palette, reverser, flow phase, flow length in nozzle radii)
+// style: (palette, reserved, flow phase, flow length in nozzle radii)
 flat in vec4 f_geom, f_state, f_style;
 flat in vec2 f_pulse;
 flat in float f_visibility;
@@ -297,7 +297,6 @@ vec4 exhaust(vec3 p, float axial_step, vec2 sight) {
     float z = p.z;
     float r = length(p.xy);
     float entry = smoothstep(-0.50, -0.07, z);
-    float rev = f_style.y;
     float surge = f_state.z;
     float time = f_style.z;
     float soot = 0.0;
@@ -329,19 +328,7 @@ vec4 exhaust(vec3 p, float axial_step, vec2 sight) {
         soot = (1.0 - smoothstep(0.28, 1.0, puff + 0.19 * curls)) * (0.16 + 0.13 * fuel)
              * smoothstep(0.03, 0.37, age) * smoothstep(0.0, 0.63, surge);
     }
-    glow *= entry;
-    float reverse_jet = 0.0;
-    if (rev > 0.01) {
-        // An annular sheet turns out and forward around the reverser buckets.
-        vec2 q = vec2(r - 0.66, z - 0.12);
-        float along = dot(q, vec2(0.83, -0.56));
-        float across = dot(q, vec2(0.56, 0.83));
-        vec2 flow = flow_noise(vec3(p.xy * 5.0, along * 0.84 - time * 43.0));
-        float jet = 1.0 - smoothstep(0.06, 0.19 + 0.10 * max(along, 0.0), abs(across + 0.045 * flow.r));
-        jet *= smoothstep(-0.16, 0.30, along) * (1.0 - smoothstep(0.39, 2.54, along));
-        reverse_jet = 2.8 * rev * f_state.x * jet * (0.82 + 0.73 * flow.g);
-    }
-    return vec4(glow + vec3(0.060, 0.073, 0.09) * reverse_jet, soot * entry)
+    return vec4(glow, soot) * entry
          * (1.0 - smoothstep(0.88 * f_geom.z, f_geom.z, r * f_geom.x));
 }
 
@@ -431,10 +418,9 @@ fn nozzle_mesh(visuals: &[NozzleVisual], eye: V3, time_s: f64, haze: bool) -> Ve
         let dry = if haze && v.dry_frac.is_finite() { v.dry_frac.clamp(0.0, 1.0) } else { fraction(v.dry_frac) };
         let ab = fraction(v.ab_frac);
         let surge = fraction(v.surge_flash);
-        let rev = fraction(v.reverser);
-        let wet = fraction(ab * (1.0 - rev) * (1.0 - surge));
+        let wet = fraction(ab * (1.0 - surge));
         // A hot dry engine has no luminous exhaust, even at military power.
-        if !haze && wet == 0.0 && surge == 0.0 && (rev == 0.0 || dry == 0.0) {
+        if !haze && wet == 0.0 && surge == 0.0 {
             continue;
         }
 
@@ -458,8 +444,6 @@ fn nozzle_mesh(visuals: &[NozzleVisual], eye: V3, time_s: f64, haze: bool) -> Ve
             0.0
         };
 
-        // Keep the entire soft edge of each profile inside the proxy. The
-        // reverser's sheet is the only one that reaches forward of the lip.
         // The burner fade can extend 20% past the nominal shock train.
         let mut end = if haze { flow_len } else { (1.20 * flow_len).max(0.8) };
         let mut radius = if haze { 2.80 } else { 1.24 };
@@ -467,11 +451,7 @@ fn nozzle_mesh(visuals: &[NozzleVisual], eye: V3, time_s: f64, haze: bool) -> Ve
             end = end.max(8.5);
             radius = 2.45;
         }
-        let mut start = if haze { 0.0 } else { -0.50 };
-        if !haze && rev > 0.0 {
-            start = -2.05;
-            radius = 3.35;
-        }
+        let start = if haze { 0.0 } else { -0.50 };
         let plume_len = end * r0;
         let r_box = radius * r0;
 
@@ -512,7 +492,7 @@ fn nozzle_mesh(visuals: &[NozzleVisual], eye: V3, time_s: f64, haze: bool) -> Ve
         let y_f = f3(ax_y);
         let geom = [r0, plume_len, r_box, z_min as f32];
         let state = [dry, wet, strength, mach];
-        let style_v = [style as f32, rev, phase + 64.0 * seed, flow_len];
+        let style_v = [style as f32, 0.0, phase + 64.0 * seed, flow_len];
 
         let vert = |p: V3, inside: bool| -> Vertex {
             let d = p - eye;
@@ -563,7 +543,6 @@ mod tests {
             ab_frac: 0.85,
             egt_c: 920.0,
             surge_flash: 0.0,
-            reverser: 0.0,
             nozzle_open: 0.8,
             plume_style: 0,
             plume_scale: 1.0,
@@ -636,7 +615,6 @@ mod tests {
                     dry_frac,
                     ab_frac: residual,
                     surge_flash: residual,
-                    reverser: residual,
                     ..sample_nozzle()
                 };
                 assert!(plume_mesh(&[dry], V3::ZERO, 0.0).is_empty());
@@ -708,18 +686,6 @@ mod tests {
         assert_ne!(base, phase(n, 0.5));
         assert_ne!(base, phase(NozzleVisual { comp: n.comp + 1, ..n }, 0.25));
         assert_ne!(base, phase(NozzleVisual { vehicle_key: n.vehicle_key + 1, ..n }, 0.25));
-    }
-
-    #[test]
-    fn reverser_covers_the_forward_sheet_and_extinguishes_the_burner() {
-        let n = sample_nozzle();
-        let forward = plume_mesh(&[n], V3::ZERO, 0.0)[0];
-        let reverse = plume_mesh(&[NozzleVisual { reverser: 1.0, ..n }], V3::ZERO, 0.0)[0];
-        assert!(reverse[17] < forward[17]);
-        assert!(reverse[18] > forward[18]);
-        assert!(reverse[19] < -reverse[16]);
-        assert_eq!(reverse[21], 0.0);
-        assert_eq!(reverse[27], 0.0);
     }
 
     #[test]

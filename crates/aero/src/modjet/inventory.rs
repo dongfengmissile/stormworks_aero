@@ -2,6 +2,7 @@
 //! - 16: "Aero Jet Engines 1x1"
 //! - 17: "Aero Jet Engines 3x3"
 //! - 18: "Aero Jet Engines 5x5"
+//! - 19: "Aero Jet Engines 7x7"
 //!
 //! Component XMLs stay on vanilla category 11 so vehicles and mods remain safe without the
 //! plugin. At runtime, definitions are only retagged temporarily during the workbench chooser's
@@ -13,6 +14,10 @@ use crate::modjet::catalog::{lookup, SizeClass};
 pub const CAT_JET_1X1: u32 = 16;
 pub const CAT_JET_3X3: u32 = 17;
 pub const CAT_JET_5X5: u32 = 18;
+pub const CAT_JET_7X7: u32 = 19;
+pub const CAT_JET_9X9: u32 = 20;
+pub const CAT_JET_11X11: u32 = 21;
+pub const CAT_JET_13X13: u32 = 22;
 
 /// Category display heading for custom Aero Jet category IDs.
 pub fn category_label(cat: u32) -> Option<&'static str> {
@@ -20,6 +25,10 @@ pub fn category_label(cat: u32) -> Option<&'static str> {
         CAT_JET_1X1 => Some("Aero Jet Engines 1x1"),
         CAT_JET_3X3 => Some("Aero Jet Engines 3x3"),
         CAT_JET_5X5 => Some("Aero Jet Engines 5x5"),
+        CAT_JET_7X7 => Some("Aero Jet Engines 7x7"),
+        CAT_JET_9X9 => Some("Aero Jet Engines 9x9"),
+        CAT_JET_11X11 => Some("Aero Jet Engines 11x11"),
+        CAT_JET_13X13 => Some("Aero Jet Engines 13x13"),
         _ => None,
     }
 }
@@ -34,18 +43,35 @@ pub fn category_for_part(name: &str) -> Option<u32> {
                 SizeClass::Small => CAT_JET_1X1,
                 SizeClass::Medium => CAT_JET_3X3,
                 SizeClass::Large => CAT_JET_5X5,
+                SizeClass::Huge => CAT_JET_7X7,
+                SizeClass::Wide => CAT_JET_9X9,
+                SizeClass::Jumbo => CAT_JET_11X11,
+                SizeClass::Mega => CAT_JET_13X13,
             },
         });
     }
-    // Fallback for XML display name ("Aero Jet ... 1x1/3x3/5x5").
+    // Fallback for XML display names. Match adapters before the core size suffix.
     if name.starts_with("Aero Jet ") {
-        if name.contains("3x3 to 1x1") || name.ends_with(" 1x1") {
+        let base = name.strip_suffix(" (Block)").unwrap_or(name);
+        if base.contains("3x3 to 1x1") || base.ends_with(" 1x1") {
             return Some(CAT_JET_1X1);
         }
-        if name.contains("5x5 to 3x3") || name.ends_with(" 5x5") {
+        if base.contains("13x13 to ") || base.ends_with(" 13x13") {
+            return Some(CAT_JET_13X13);
+        }
+        if base.contains("11x11 to ") || base.ends_with(" 11x11") {
+            return Some(CAT_JET_11X11);
+        }
+        if base.contains("9x9 to ") || base.ends_with(" 9x9") {
+            return Some(CAT_JET_9X9);
+        }
+        if base.contains("7x7 to ") || base.ends_with(" 7x7") {
+            return Some(CAT_JET_7X7);
+        }
+        if base.contains("5x5 to 3x3") || base.ends_with(" 5x5") {
             return Some(CAT_JET_5X5);
         }
-        if name.ends_with(" 3x3") {
+        if base.ends_with(" 3x3") {
             return Some(CAT_JET_3X3);
         }
     }
@@ -264,7 +290,7 @@ mod hooks {
                 log_line(&format!("modjet inventory categories: {e}"));
                 return;
             }
-            log_line("modjet inventory categories installed (1x1 / 3x3 / 5x5)");
+            log_line("modjet inventory categories installed (1x1 / 3x3 / 5x5 / 7x7)");
         }
         #[cfg(not(feature = "standalone"))]
         {
@@ -278,7 +304,7 @@ mod hooks {
                 && crate::hook::verify(at_cat_layout, &[])
                 && swml::hook_address!(at_cat_layout, chooser_cat_layout_detour, ORIGINAL_CAT_LAYOUT);
             if ok {
-                log_line("modjet inventory categories installed (1x1 / 3x3 / 5x5)");
+                log_line("modjet inventory categories installed (1x1 / 3x3 / 5x5 / 7x7)");
             } else {
                 log_line("modjet inventory categories: SWML hook failed; keeping default category");
             }
@@ -293,17 +319,31 @@ mod tests {
 
     #[test]
     fn every_modjet_part_maps_to_expected_size_category() {
-        let mut counts = [0usize; 3];
+        let mut counts = [0usize; 7];
         for p in PARTS {
             let cat = category_for_part(p.name).expect("every catalog part maps to a category");
             match cat {
                 CAT_JET_1X1 => counts[0] += 1,
                 CAT_JET_3X3 => counts[1] += 1,
                 CAT_JET_5X5 => counts[2] += 1,
+                CAT_JET_7X7 => counts[3] += 1,
+                CAT_JET_9X9 => counts[4] += 1,
+                CAT_JET_11X11 => counts[5] += 1,
+                CAT_JET_13X13 => counts[6] += 1,
                 _ => panic!("unexpected category {cat} for {}", p.name),
             }
         }
-        assert_eq!(counts, [14, 13, 14]);
+        assert_eq!(counts, [16, 15, 16, 4, 4, 4, 4]);
+        assert_eq!(category_for_part("Aero Jet Intake 13x13 (Block)"), Some(CAT_JET_13X13));
+        assert_eq!(category_for_part("Aero Jet Turbofan 11x11 (Block)"), Some(CAT_JET_11X11));
+        assert_eq!(category_for_part("Aero Jet Turbofan 9x9"), Some(CAT_JET_9X9));
+        assert_eq!(category_for_part("Aero Jet Intake 11x11"), Some(CAT_JET_11X11));
+        assert_eq!(category_for_part("Aero Jet Turbofan 13x13"), Some(CAT_JET_13X13));
+        assert_eq!(category_label(CAT_JET_13X13), Some("Aero Jet Engines 13x13"));
+        assert_eq!(category_for_part("Aero Jet Intake 7x7 (Block)"), Some(CAT_JET_7X7));
+        assert_eq!(category_for_part("Aero Jet Turbofan 5x5 (Block)"), Some(CAT_JET_5X5));
+        assert_eq!(category_for_part("Aero Jet Turbofan 7x7"), Some(CAT_JET_7X7));
+        assert_eq!(category_label(CAT_JET_7X7), Some("Aero Jet Engines 7x7"));
         assert_eq!(category_for_part("aj_flex_duct_1x1"), Some(CAT_JET_1X1));
         assert_eq!(category_for_part("aj_flex_duct_3x3"), Some(CAT_JET_3X3));
         assert_eq!(category_for_part("aj_flex_duct_5x5"), Some(CAT_JET_5X5));

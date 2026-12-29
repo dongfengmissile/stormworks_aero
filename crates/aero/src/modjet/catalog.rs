@@ -1,4 +1,4 @@
-//! Registry of all 38 Aero Modular Jet (`aj_*`) parts, their cross-section size classes,
+//! Registry of Aero Modular Jet (`aj_*`) parts, their cross-section size classes,
 //! realistic voxel lengths, and local voxel-grid connection ports.
 
 /// Cross-section size class of a modular jet part.
@@ -7,15 +7,23 @@ pub enum SizeClass {
     Small = 1,
     Medium = 3,
     Large = 5,
+    Huge = 7,
+    Wide = 9,
+    Jumbo = 11,
+    Mega = 13,
 }
 
 impl SizeClass {
-    /// Width across X and Z in voxels (1, 3, or 5).
+    /// Width across X and Z in voxels (1, 3, 5, 7, 9, 11, or 13).
     pub const fn width_voxels(self) -> i32 {
         match self {
             SizeClass::Small => 1,
             SizeClass::Medium => 3,
             SizeClass::Large => 5,
+            SizeClass::Huge => 7,
+            SizeClass::Wide => 9,
+            SizeClass::Jumbo => 11,
+            SizeClass::Mega => 13,
         }
     }
 
@@ -25,6 +33,10 @@ impl SizeClass {
             SizeClass::Small => 0.11,
             SizeClass::Medium => 0.34,
             SizeClass::Large => 0.56,
+            SizeClass::Huge => 0.78,
+            SizeClass::Wide => 1.00,
+            SizeClass::Jumbo => 1.22,
+            SizeClass::Mega => 1.44,
         }
     }
 
@@ -34,6 +46,7 @@ impl SizeClass {
             SizeClass::Small => 1,
             SizeClass::Medium => 1,
             SizeClass::Large => 2,
+            SizeClass::Huge | SizeClass::Wide | SizeClass::Jumbo | SizeClass::Mega => 0,
         }
     }
 
@@ -51,8 +64,26 @@ impl SizeClass {
 
     /// Exhaust exit plane local `+Y` offset (metres) for an effective nozzle width in voxels.
     pub fn nozzle_exit_y_for_width(width_voxels: u8) -> f64 {
-        let sy = (1.0 + width_voxels as f64 / 3.0) * 0.5;
+        let sy = match width_voxels {
+            0..=3 => (1.0 + width_voxels as f64 / 3.0) * 0.5,
+            4 | 5 => 1.0,
+            6 => 7.0 / 6.0,
+            _ => 4.0 / 3.0,
+        };
         -0.125 + 0.75 * sy
+    }
+
+    /// Relative shaft speed for rotor animation and sound pitch.
+    pub const fn shaft_scale(self) -> f64 {
+        match self {
+            SizeClass::Small => 1.35,
+            SizeClass::Medium => 1.0,
+            SizeClass::Large => 0.72,
+            SizeClass::Huge => 0.54,
+            SizeClass::Wide => 0.43,
+            SizeClass::Jumbo => 0.35,
+            SizeClass::Mega => 0.29,
+        }
     }
 
     /// Core shaft speed at rated N2, in revolutions per second.
@@ -61,6 +92,10 @@ impl SizeClass {
             SizeClass::Small => 220.0,
             SizeClass::Medium => 150.0,
             SizeClass::Large => 100.0,
+            SizeClass::Huge => 75.0,
+            SizeClass::Wide => 60.0,
+            SizeClass::Jumbo => 50.0,
+            SizeClass::Mega => 42.0,
         }
     }
 
@@ -70,6 +105,10 @@ impl SizeClass {
             SizeClass::Small => 0.135,
             SizeClass::Medium => 1.00,
             SizeClass::Large => 2.25,
+            SizeClass::Huge => 3.80,
+            SizeClass::Wide => 5.20,
+            SizeClass::Jumbo => 7.80,
+            SizeClass::Mega => 12.00,
         }
     }
 
@@ -79,6 +118,23 @@ impl SizeClass {
             SizeClass::Small => 0.55,
             SizeClass::Medium => 1.00,
             SizeClass::Large => 1.55,
+            SizeClass::Huge => 2.05,
+            SizeClass::Wide => 2.45,
+            SizeClass::Jumbo => 2.85,
+            SizeClass::Mega => 3.25,
+        }
+    }
+
+    /// Physical inner bore diameter of this size class in metres (matches generated meshes).
+    pub const fn bore_diameter_m(self) -> f64 {
+        match self {
+            SizeClass::Small => 0.25 * 0.72,
+            SizeClass::Medium => 0.75 * 0.72,
+            SizeClass::Large => 1.25 * 0.72,
+            SizeClass::Huge => 1.75 * 0.77,
+            SizeClass::Wide => 2.25 * 0.83,
+            SizeClass::Jumbo => 2.75 * 0.815,
+            SizeClass::Mega => 3.25 * 0.85,
         }
     }
 
@@ -87,6 +143,10 @@ impl SizeClass {
             SizeClass::Small => "1x1",
             SizeClass::Medium => "3x3",
             SizeClass::Large => "5x5",
+            SizeClass::Huge => "7x7",
+            SizeClass::Wide => "9x9",
+            SizeClass::Jumbo => "11x11",
+            SizeClass::Mega => "13x13",
         }
     }
 }
@@ -182,6 +242,12 @@ pub struct PartSpec {
     pub exit_offset: [f64; 3],
 }
 
+impl PartSpec {
+    pub fn is_block_variant(&self) -> bool {
+        self.name.contains("_block_")
+    }
+}
+
 const fn p(offset: [i32; 3], normal: [i32; 3], size: SizeClass, role: PortRole) -> PortDesc {
     PortDesc { offset, normal, size, role }
 }
@@ -196,12 +262,16 @@ const fn part(
     PartSpec { name, kind, size, ports, exit_offset }
 }
 
-// Intakes: 1x1 y=0..0, 3x3 y=0..1, 5x5 y=0..2.
+// Intakes: 1x1 y=0..0, 3x3..11x11 y=0..1, 13x13 y=0..2.
 const PORTS_INTAKE_S: &[PortDesc] = &[p([0, 0, 0], [0, 1, 0], SizeClass::Small, PortRole::Outlet)];
 const PORTS_INTAKE_M: &[PortDesc] = &[p([0, 1, 0], [0, 1, 0], SizeClass::Medium, PortRole::Outlet)];
-const PORTS_INTAKE_L: &[PortDesc] = &[p([0, 2, 0], [0, 1, 0], SizeClass::Large, PortRole::Outlet)];
+const PORTS_INTAKE_L: &[PortDesc] = &[p([0, 1, 0], [0, 1, 0], SizeClass::Large, PortRole::Outlet)];
+const PORTS_INTAKE_H: &[PortDesc] = &[p([0, 1, 0], [0, 1, 0], SizeClass::Huge, PortRole::Outlet)];
+const PORTS_INTAKE_W: &[PortDesc] = &[p([0, 1, 0], [0, 1, 0], SizeClass::Wide, PortRole::Outlet)];
+const PORTS_INTAKE_J: &[PortDesc] = &[p([0, 1, 0], [0, 1, 0], SizeClass::Jumbo, PortRole::Outlet)];
+const PORTS_INTAKE_M13: &[PortDesc] = &[p([0, 2, 0], [0, 1, 0], SizeClass::Mega, PortRole::Outlet)];
 
-// Inline 1-voxel / 2-voxel / 3-voxel flow-through parts.
+// Inline flow-through parts, one to three voxels long.
 const PORTS_INLINE_1_S: &[PortDesc] = &[
     p([0, 0, 0], [0, -1, 0], SizeClass::Small, PortRole::Inlet),
     p([0, 0, 0], [0, 1, 0], SizeClass::Small, PortRole::Outlet),
@@ -214,9 +284,21 @@ const PORTS_INLINE_2_L: &[PortDesc] = &[
     p([0, 0, 0], [0, -1, 0], SizeClass::Large, PortRole::Inlet),
     p([0, 1, 0], [0, 1, 0], SizeClass::Large, PortRole::Outlet),
 ];
-const PORTS_INLINE_3_L: &[PortDesc] = &[
-    p([0, 0, 0], [0, -1, 0], SizeClass::Large, PortRole::Inlet),
-    p([0, 2, 0], [0, 1, 0], SizeClass::Large, PortRole::Outlet),
+const PORTS_INLINE_2_H: &[PortDesc] = &[
+    p([0, 0, 0], [0, -1, 0], SizeClass::Huge, PortRole::Inlet),
+    p([0, 1, 0], [0, 1, 0], SizeClass::Huge, PortRole::Outlet),
+];
+const PORTS_INLINE_3_W: &[PortDesc] = &[
+    p([0, 0, 0], [0, -1, 0], SizeClass::Wide, PortRole::Inlet),
+    p([0, 2, 0], [0, 1, 0], SizeClass::Wide, PortRole::Outlet),
+];
+const PORTS_INLINE_3_J: &[PortDesc] = &[
+    p([0, 0, 0], [0, -1, 0], SizeClass::Jumbo, PortRole::Inlet),
+    p([0, 2, 0], [0, 1, 0], SizeClass::Jumbo, PortRole::Outlet),
+];
+const PORTS_INLINE_3_M13: &[PortDesc] = &[
+    p([0, 0, 0], [0, -1, 0], SizeClass::Mega, PortRole::Inlet),
+    p([0, 2, 0], [0, 1, 0], SizeClass::Mega, PortRole::Outlet),
 ];
 
 // Afterburners: 1x1 y=0..1 (2 vox), 3x3 y=0..3 (4 vox), 5x5 y=0..4 (5 vox).
@@ -233,7 +315,7 @@ const PORTS_AB_L: &[PortDesc] = &[
     p([0, 4, 0], [0, 1, 0], SizeClass::Large, PortRole::Outlet),
 ];
 
-// Nozzles: inlet at y=0 (-Y); 1x1 y=0..1 (exit 0.375), 3x3 y=0..2 (exit 0.625), 5x5 y=0..3 (exit 0.875).
+// Nozzles: inlet at y=0 (-Y); 1x1 y=0..1 (exit 0.375), 3x3 & 5x5 y=0..2 (exit 0.625).
 const PORTS_NOZZLE_S: &[PortDesc] = &[p([0, 0, 0], [0, -1, 0], SizeClass::Small, PortRole::Inlet)];
 const PORTS_NOZZLE_M: &[PortDesc] = &[p([0, 0, 0], [0, -1, 0], SizeClass::Medium, PortRole::Inlet)];
 const PORTS_NOZZLE_L: &[PortDesc] = &[p([0, 0, 0], [0, -1, 0], SizeClass::Large, PortRole::Inlet)];
@@ -283,7 +365,7 @@ const PORTS_SPLIT_L: &[PortDesc] = &[
     p([-2, 0, 0], [-1, 0, 0], SizeClass::Large, PortRole::BiDir),
 ];
 
-// Size adapters: y=0..1.
+// Size adapters for non-fan duct transitions between 1x1, 3x3, and 5x5.
 const PORTS_ADAPTER_3TO1: &[PortDesc] = &[
     p([0, 0, 0], [0, -1, 0], SizeClass::Medium, PortRole::BiDir),
     p([0, 1, 0], [0, 1, 0], SizeClass::Small, PortRole::BiDir),
@@ -308,16 +390,39 @@ const PORTS_FLEX_L: &[PortDesc] = &[
     p([0, 0, 0], [0, 1, 0], SizeClass::Large, PortRole::BiDir),
 ];
 
-/// Complete catalog of all 41 modular jet part definitions (`13` per size + `2` adapters).
+/// Complete catalog of modular jet part definitions.
 pub const PARTS: &[PartSpec] = &[
-    // Intakes (style selectable via Select menu: Pitot, Shock Cone, Variable Ramp, DSI)
+    // Intakes (style selectable via Select menu)
     part("aj_intake_1x1", PartKind::Intake, SizeClass::Small, PORTS_INTAKE_S, [0.0, 0.0, 0.0]),
     part("aj_intake_3x3", PartKind::Intake, SizeClass::Medium, PORTS_INTAKE_M, [0.0, 0.0, 0.0]),
     part("aj_intake_5x5", PartKind::Intake, SizeClass::Large, PORTS_INTAKE_L, [0.0, 0.0, 0.0]),
+    part("aj_intake_7x7", PartKind::Intake, SizeClass::Huge, PORTS_INTAKE_H, [0.0, 0.0, 0.0]),
+    part("aj_intake_9x9", PartKind::Intake, SizeClass::Wide, PORTS_INTAKE_W, [0.0, 0.0, 0.0]),
+    part("aj_intake_11x11", PartKind::Intake, SizeClass::Jumbo, PORTS_INTAKE_J, [0.0, 0.0, 0.0]),
+    part("aj_intake_13x13", PartKind::Intake, SizeClass::Mega, PORTS_INTAKE_M13, [0.0, 0.0, 0.0]),
+    // Block intakes use native side faces and fixed Airliner recovery.
+    part("aj_intake_block_1x1", PartKind::Intake, SizeClass::Small, PORTS_INTAKE_S, [0.0, 0.0, 0.0]),
+    part("aj_intake_block_3x3", PartKind::Intake, SizeClass::Medium, PORTS_INTAKE_M, [0.0, 0.0, 0.0]),
+    part("aj_intake_block_5x5", PartKind::Intake, SizeClass::Large, PORTS_INTAKE_L, [0.0, 0.0, 0.0]),
+    part("aj_intake_block_7x7", PartKind::Intake, SizeClass::Huge, PORTS_INTAKE_H, [0.0, 0.0, 0.0]),
+    part("aj_intake_block_9x9", PartKind::Intake, SizeClass::Wide, PORTS_INTAKE_W, [0.0, 0.0, 0.0]),
+    part("aj_intake_block_11x11", PartKind::Intake, SizeClass::Jumbo, PORTS_INTAKE_J, [0.0, 0.0, 0.0]),
+    part("aj_intake_block_13x13", PartKind::Intake, SizeClass::Mega, PORTS_INTAKE_M13, [0.0, 0.0, 0.0]),
     // Turbofans
     part("aj_fan_1x1", PartKind::Fan, SizeClass::Small, PORTS_INLINE_1_S, [0.0, 0.0, 0.0]),
     part("aj_fan_3x3", PartKind::Fan, SizeClass::Medium, PORTS_INLINE_2_M, [0.0, 0.0, 0.0]),
-    part("aj_fan_5x5", PartKind::Fan, SizeClass::Large, PORTS_INLINE_3_L, [0.0, 0.0, 0.0]),
+    part("aj_fan_5x5", PartKind::Fan, SizeClass::Large, PORTS_INLINE_2_L, [0.0, 0.0, 0.0]),
+    part("aj_fan_7x7", PartKind::Fan, SizeClass::Huge, PORTS_INLINE_2_H, [0.0, 0.0, 0.0]),
+    part("aj_fan_9x9", PartKind::Fan, SizeClass::Wide, PORTS_INLINE_3_W, [0.0, 0.0, 0.0]),
+    part("aj_fan_11x11", PartKind::Fan, SizeClass::Jumbo, PORTS_INLINE_3_J, [0.0, 0.0, 0.0]),
+    part("aj_fan_13x13", PartKind::Fan, SizeClass::Mega, PORTS_INLINE_3_M13, [0.0, 0.0, 0.0]),
+    part("aj_fan_block_1x1", PartKind::Fan, SizeClass::Small, PORTS_INLINE_1_S, [0.0, 0.0, 0.0]),
+    part("aj_fan_block_3x3", PartKind::Fan, SizeClass::Medium, PORTS_INLINE_2_M, [0.0, 0.0, 0.0]),
+    part("aj_fan_block_5x5", PartKind::Fan, SizeClass::Large, PORTS_INLINE_2_L, [0.0, 0.0, 0.0]),
+    part("aj_fan_block_7x7", PartKind::Fan, SizeClass::Huge, PORTS_INLINE_2_H, [0.0, 0.0, 0.0]),
+    part("aj_fan_block_9x9", PartKind::Fan, SizeClass::Wide, PORTS_INLINE_3_W, [0.0, 0.0, 0.0]),
+    part("aj_fan_block_11x11", PartKind::Fan, SizeClass::Jumbo, PORTS_INLINE_3_J, [0.0, 0.0, 0.0]),
+    part("aj_fan_block_13x13", PartKind::Fan, SizeClass::Mega, PORTS_INLINE_3_M13, [0.0, 0.0, 0.0]),
     // Compressors
     part("aj_compressor_1x1", PartKind::Compressor, SizeClass::Small, PORTS_INLINE_1_S, [0.0, 0.0, 0.0]),
     part("aj_compressor_3x3", PartKind::Compressor, SizeClass::Medium, PORTS_INLINE_2_M, [0.0, 0.0, 0.0]),
@@ -325,7 +430,7 @@ pub const PARTS: &[PartSpec] = &[
     // Combustors
     part("aj_combustor_1x1", PartKind::Combustor, SizeClass::Small, PORTS_INLINE_1_S, [0.0, 0.0, 0.0]),
     part("aj_combustor_3x3", PartKind::Combustor, SizeClass::Medium, PORTS_INLINE_2_M, [0.0, 0.0, 0.0]),
-    part("aj_combustor_5x5", PartKind::Combustor, SizeClass::Large, PORTS_INLINE_3_L, [0.0, 0.0, 0.0]),
+    part("aj_combustor_5x5", PartKind::Combustor, SizeClass::Large, PORTS_INLINE_2_L, [0.0, 0.0, 0.0]),
     // Turbines
     part("aj_turbine_1x1", PartKind::Turbine, SizeClass::Small, PORTS_INLINE_1_S, [0.0, 0.0, 0.0]),
     part("aj_turbine_3x3", PartKind::Turbine, SizeClass::Medium, PORTS_INLINE_2_M, [0.0, 0.0, 0.0]),
@@ -338,14 +443,14 @@ pub const PARTS: &[PartSpec] = &[
     part("aj_afterburner_1x1", PartKind::Afterburner, SizeClass::Small, PORTS_AB_S, [0.0, 0.375, 0.0]),
     part("aj_afterburner_3x3", PartKind::Afterburner, SizeClass::Medium, PORTS_AB_M, [0.0, 0.875, 0.0]),
     part("aj_afterburner_5x5", PartKind::Afterburner, SizeClass::Large, PORTS_AB_L, [0.0, 1.125, 0.0]),
-    // Variable Exhaust Nozzles (style selectable via Select menu: F100/F110/F404/TF30/EJ200/J79/Reverser)
+    // Variable Exhaust Nozzles (style selectable via Select menu)
     part("aj_nozzle_var_1x1", PartKind::NozzleVar, SizeClass::Small, PORTS_NOZZLE_S, [0.0, 0.375, 0.0]),
     part("aj_nozzle_var_3x3", PartKind::NozzleVar, SizeClass::Medium, PORTS_NOZZLE_M, [0.0, 0.625, 0.0]),
-    part("aj_nozzle_var_5x5", PartKind::NozzleVar, SizeClass::Large, PORTS_NOZZLE_L, [0.0, 0.875, 0.0]),
-    // Thrust-Vectoring Nozzles (style selectable via Select menu: AL-31/F119/F135)
+    part("aj_nozzle_var_5x5", PartKind::NozzleVar, SizeClass::Large, PORTS_NOZZLE_L, [0.0, 0.625, 0.0]),
+    // Thrust-Vectoring Nozzles (style selectable via Select menu)
     part("aj_nozzle_tvc_1x1", PartKind::NozzleTvc, SizeClass::Small, PORTS_NOZZLE_S, [0.0, 0.375, 0.0]),
     part("aj_nozzle_tvc_3x3", PartKind::NozzleTvc, SizeClass::Medium, PORTS_NOZZLE_M, [0.0, 0.625, 0.0]),
-    part("aj_nozzle_tvc_5x5", PartKind::NozzleTvc, SizeClass::Large, PORTS_NOZZLE_L, [0.0, 0.875, 0.0]),
+    part("aj_nozzle_tvc_5x5", PartKind::NozzleTvc, SizeClass::Large, PORTS_NOZZLE_L, [0.0, 0.625, 0.0]),
     // Straight ducts
     part("aj_duct_1x1", PartKind::Duct, SizeClass::Small, PORTS_DUCT_S, [0.0, 0.0, 0.0]),
     part("aj_duct_3x3", PartKind::Duct, SizeClass::Medium, PORTS_DUCT_M, [0.0, 0.0, 0.0]),
@@ -358,7 +463,7 @@ pub const PARTS: &[PartSpec] = &[
     part("aj_splitter_1x1", PartKind::Splitter, SizeClass::Small, PORTS_SPLIT_S, [0.0, 0.0, 0.0]),
     part("aj_splitter_3x3", PartKind::Splitter, SizeClass::Medium, PORTS_SPLIT_M, [0.0, 0.0, 0.0]),
     part("aj_splitter_5x5", PartKind::Splitter, SizeClass::Large, PORTS_SPLIT_L, [0.0, 0.0, 0.0]),
-    // Size adapters
+    // Size adapters (widebody fans bolt directly to smaller cores without adapters)
     part("aj_adapter_3to1", PartKind::Adapter, SizeClass::Medium, PORTS_ADAPTER_3TO1, [0.0, 0.0, 0.0]),
     part("aj_adapter_5to3", PartKind::Adapter, SizeClass::Large, PORTS_ADAPTER_5TO3, [0.0, 0.0, 0.0]),
     // Flexible duct couplings (cross-subgrid Rope links)
@@ -395,16 +500,20 @@ mod tests {
 
     #[test]
     fn lookup_exact_and_prefixed() {
-        assert_eq!(PARTS.len(), 41);
+        assert_eq!(PARTS.len(), 63);
         assert_eq!(lookup("aj_flex_duct_3x3").unwrap().kind, PartKind::FlexDuct);
         assert_eq!(lookup("aj_intake_3x3").unwrap().kind, PartKind::Intake);
         assert_eq!(lookup("aj_intake_3x3").unwrap().ports[0].offset, [0, 1, 0]);
-        assert_eq!(lookup("aj_intake_5x5").unwrap().ports[0].offset, [0, 2, 0]);
+        assert_eq!(lookup("aj_intake_5x5").unwrap().ports[0].offset, [0, 1, 0]);
+        assert_eq!(lookup("aj_intake_11x11").unwrap().size, SizeClass::Jumbo);
+        assert_eq!(lookup("aj_intake_13x13").unwrap().ports[0].offset, [0, 2, 0]);
+        assert_eq!(lookup("aj_fan_13x13").unwrap().size, SizeClass::Mega);
+        assert!(lookup("aj_adapter_7to5").is_none());
         assert_eq!(lookup("aj_afterburner_3x3").unwrap().ports[1].offset, [0, 3, 0]);
         assert_eq!(lookup("aj_afterburner_5x5").unwrap().ports[1].offset, [0, 4, 0]);
         assert_eq!(lookup("aj_nozzle_var_1x1").unwrap().exit_offset[1], 0.375);
         assert_eq!(lookup("aj_nozzle_var_3x3").unwrap().exit_offset[1], 0.625);
-        assert_eq!(lookup("aj_nozzle_var_5x5").unwrap().exit_offset[1], 0.875);
+        assert_eq!(lookup("aj_nozzle_var_5x5").unwrap().exit_offset[1], 0.625);
         assert_eq!(lookup("aero_jets/aj_nozzle_tvc_5x5.bin").unwrap().kind, PartKind::NozzleTvc);
         assert_eq!(lookup("aero_jets.aj_intake_1x1").unwrap().kind, PartKind::Intake);
         assert_eq!(lookup("1234567890:aj_combustor_3x3").unwrap().kind, PartKind::Combustor);

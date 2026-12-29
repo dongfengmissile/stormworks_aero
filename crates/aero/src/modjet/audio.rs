@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::marks::{JetIntakeType, JetNozzleMode};
 use crate::math::V3;
-use crate::modjet::catalog::SizeClass;
 use crate::modjet::sim::ideal_nozzle_area;
 use crate::modjet::snap::EngineAudioSnap;
 
@@ -75,7 +74,6 @@ bank! {
     Crackle, "crackle", Exit, [52.,180.,1400.], 0.95929, 0.016, 0.060;
     Screech, "screech", Exit, [16.,60.,410.], 0.37934, 0.016, 0.060;
     Ab, "ab", Exit, [60.,200.,1500.], 0.93746, 0.004, 0.110;
-    Reverse, "reverse", Exit, [24.,90.,710.], 0.66854, 0.004, 0.075;
     Igniter, "igniter", Mid, [10.,32.,140.], 1.29, 0.009, 0.012;
     Light, "light", Mid, [20.,70.,420.], 0.70478, 0.004, 0.0;
     AbLight, "ab_light", Exit, [60.,200.,1500.], 0.93863, 0.004, 0.0;
@@ -146,14 +144,6 @@ fn unit(x: f32) -> f32 {
     finite(x, 0.0).clamp(0.0, 1.0)
 }
 
-fn shaft(size: SizeClass) -> f32 {
-    match size {
-        SizeClass::Small => 1.35,
-        SizeClass::Medium => 1.0,
-        SizeClass::Large => 0.72,
-    }
-}
-
 fn detune(key: u64, family: Layer, depth: f32) -> f32 {
     let mut x = key ^ (family as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -186,7 +176,6 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
     let aft_ab = 0.87 + 0.13 * smoothstep(-0.75, 0.45, e);
     let shock = 0.40 + 0.60 * (-((e - 0.55) / 0.58).powi(2)).exp();
     let bass = 0.80 + 0.20 * aft_ab;
-    let reverse = 0.60 + 0.40 * smoothstep(-0.5, 0.65, f);
     let (pc, pj, size_gain) = if s.size_scale < 0.8 {
         (1.35, 1.19, 0.79)
     } else if s.size_scale > 1.25 {
@@ -236,15 +225,13 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
     let jet = s.lit && s.nozzle_count > 0;
     let t = if jet { finite(s.thrust_frac, 0.0).clamp(0.0, 1.2) } else { 0.0 };
     let a = if jet && s.has_ab { unit(s.ab_frac) } else { 0.0 };
-    let r =
-        if jet && (s.has_reverser || s.nozzle_mode == JetNozzleMode::Reverser) { unit(s.reverser) } else { 0.0 };
-    let bpr = if s.has_fan { finite(s.bpr, 0.0).clamp(0.0, 12.0) } else { 0.0 };
+    let bpr = if s.has_fan { finite(s.bpr, 0.0).clamp(0.0, 18.0) } else { 0.0 };
     let b = bpr / (bpr + 1.5);
     let high = smoothstep(1.5, 6.0, bpr);
     let d = unit(s.duct_loss / 0.25);
     let boost = unit((s.ab_boost - 1.3) / 0.7);
-    let hp = unit((s.hp_comp_stages as f32 - 1.0) / 3.0);
-    let lp = unit(s.lp_comp_stages as f32 / 3.0);
+    let hp = unit((s.hp_comp_stages as f32 - 2.0) / 10.0);
+    let lp = unit(s.lp_comp_stages as f32 / 6.0);
     let p = unit(s.hp_high_pr as f32 / s.hp_comp_stages.max(1) as f32);
     let q = unit(s.lp_high_pr as f32 / s.lp_comp_stages.max(1) as f32);
     let temp = smoothstep(150.0, 1000.0, finite(s.egt_c, 20.0));
@@ -261,11 +248,13 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
     } else {
         0.0
     };
-    let wet = a.sqrt() * (1.0 - r);
+    let wet = a.sqrt();
     // Reheat partly masks machinery aft, but the spool remains audible all around.
     let mask = 1.0 - 0.35 * wet * aft;
     let (rush, howl, inlet_pitch) = match s.intake_type {
         JetIntakeType::Pitot => (1.12, 0.70, 0.91),
+        JetIntakeType::Airliner => (1.03, 0.60, 0.85),
+        JetIntakeType::Industrial => (1.20, 0.48, 0.79),
         JetIntakeType::ShockCone => (0.91, 1.24, 1.13),
         JetIntakeType::VariableRamp => (1.0, 1.14, 1.04),
         JetIntakeType::Dsi => (0.94, 0.86, 0.97),
@@ -273,7 +262,7 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
     let flow = finite(s.airflow_norm, 0.0).clamp(0.0, 1.5);
     let ram = 1.0 + 0.52 * unit(s.distortion) + 0.16 * unit(s.mach / 2.0);
     let inlet = front * mask * (1.0 - 0.24 * d);
-    let pi = shaft(s.intake_size);
+    let pi = s.intake_size.shaft_scale() as f32;
     if s.igniter {
         set(Igniter, 0.78 * (1.0 - smoothstep(0.25, 0.48, v)), 0.78 + 0.22 * pc);
     }
@@ -287,7 +276,7 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
         pi * (0.32 + 0.78 * v) * inlet_pitch * (1.0 - 0.12 * d),
     );
     if s.has_fan {
-        let pitch = shaft(s.fan_size) * (0.12 + 0.94 * u) * (1.0 - 0.19 * b);
+        let pitch = s.fan_size.shaft_scale() as f32 * (0.12 + 0.94 * u) * (1.0 - 0.19 * b);
         set(Fan, (0.42 + 0.48 * b) * spin.sqrt() * inlet, pitch);
         set(Buzz, (0.16 + 0.42 * high) * smoothstep(0.69, 0.94, u) * inlet, pitch);
     }
@@ -337,22 +326,20 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
     let mode = match s.nozzle_mode {
         JetNozzleMode::VariableCd => 1.0,
         JetNozzleMode::Convergent => 0.70,
-        JetNozzleMode::Reverser => 0.65,
         JetNozzleMode::Turboshaft => 0.08,
     };
     let ports = (s.nozzle_count.max(1) as f32).sqrt();
     let dry_shock = smoothstep(0.66, 0.98, j) * (1.0 - 0.86 * high) * (1.0 + 0.20 * choke) * mode;
-    let prime = if jet && s.has_ab { unit(s.ab_prime) * (1.0 - wet) * (1.0 - r) } else { 0.0 };
+    let prime = if jet && s.has_ab { unit(s.ab_prime) * (1.0 - wet) } else { 0.0 };
     set(
         Bass,
-        ((0.43 - 0.14 * b) * j * (1.0 - 0.25 * r) + 0.59 * wet + 0.14 * prime).min(1.0) * bass,
+        ((0.43 - 0.14 * b) * j + 0.59 * wet + 0.14 * prime).min(1.0) * bass,
         pj * (0.78 + 0.22 * j - 0.06 * a),
     );
     set(
         Roar,
         0.70 * j
             * (1.0 - 0.22 * b)
-            * (1.0 - 0.55 * r)
             * (1.0 - 0.35 * wet)
             * aft
             * (1.0 + 0.05 * (1.0 - 1.0 / ports)),
@@ -360,7 +347,7 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
     );
     set(
         Crackle,
-        (0.26 * dry_shock * (1.0 - wet) * (1.0 - r) + 0.92 * wet) * (0.85 + 0.15 * boost) * shock,
+        (0.26 * dry_shock * (1.0 - wet) + 0.92 * wet) * (0.85 + 0.15 * boost) * shock,
         pj * (0.92 + 0.11 * j + 0.12 * a),
     );
     set(
@@ -369,7 +356,6 @@ pub fn compute_mix(s: &EngineAudioSnap, eye: Option<V3>, master: f32) -> Option<
         pj * (0.82 + 0.45 * (1.0 - open) + 0.16 * v),
     );
     set(Ab, ((1.0 + 0.25 * boost) * wet + 0.16 * prime) * aft_ab, pj * (0.88 + 0.12 * a + 0.06 * boost));
-    set(Reverse, 0.95 * r.sqrt() * t.sqrt() * reverse, pj * (0.89 + 0.23 * j + 0.12 * r));
 
     set(Light, 0.86 * core, pj);
     if s.has_ab && s.nozzle_count > 0 {
@@ -464,7 +450,7 @@ impl Planner {
         // Estimate native distance attenuation for ranking, not for bus gain.
         let proximity = spec.range[0] / mix.distance.max(spec.range[0]);
         let priority = match layer {
-            Ab | Roar | Reverse | Igniter => 1.45,
+            Ab | Roar | Igniter => 1.45,
             Bass | Fan | Core | Crackle => 1.15,
             _ => 1.0,
         };
@@ -685,6 +671,7 @@ pub(crate) use runtime::{install, reset, tick, watchdog};
 mod tests {
     use super::*;
     use crate::math::v3;
+    use crate::modjet::catalog::SizeClass;
 
     const ALL: [bool; LAYERS.len()] = [true; LAYERS.len()];
     const AFT: V3 = v3(8.0, 0.0, -9.0);
@@ -845,7 +832,6 @@ mod tests {
             size_scale: 1.55,
             intake_size: SizeClass::Large,
             fan_size: SizeClass::Large,
-            has_reverser: true,
             ..f
         };
         let micro = EngineAudioSnap { size_scale: 0.55, intake_size: SizeClass::Small, ..turbo };
@@ -886,7 +872,7 @@ mod tests {
         let windmill = EngineAudioSnap { lit: false, ab_frac: 1.0, ..fighter() };
         assert_eq!(at(&windmill, FRONT, Combustor).volume, 0.0);
         for s in [pto, windmill] {
-            for layer in [Bass, Roar, Crackle, Screech, Ab, Reverse] {
+            for layer in [Bass, Roar, Crackle, Screech, Ab] {
                 assert_eq!(at(&s, AFT, layer).volume, 0.0);
             }
         }
@@ -919,7 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn nozzle_feedback_reverse_and_deflected_radiation() {
+    fn nozzle_feedback_and_deflected_radiation() {
         let f = fighter();
         assert_eq!(at(&f, AFT, Screech).volume, 0.0);
         let choke = EngineAudioSnap { nozzle_open: 0.2, ..f };
@@ -927,10 +913,6 @@ mod tests {
         assert!(at(&choke, AFT, Roar).pitch > at(&f, AFT, Roar).pitch);
         let multi = EngineAudioSnap { nozzle_count: 4, ..choke };
         assert_eq!(at(&multi, AFT, Screech).volume, 0.5 * at(&choke, AFT, Screech).volume);
-        let rev = EngineAudioSnap { reverser: 1.0, has_reverser: true, ..f };
-        assert!(at(&rev, FRONT, Reverse).volume > at(&rev, AFT, Reverse).volume);
-        assert!(at(&rev, AFT, Roar).volume < at(&f, AFT, Roar).volume);
-        assert_eq!(at(&rev, AFT, Crackle).volume, 0.0);
         let tvc = EngineAudioSnap { is_tvc: true, exhaust_dir: v3(0.0, 1.0, 0.0), ..f };
         assert!(at(&f, FRONT, Fan).volume > at(&f, AFT, Fan).volume);
         assert!(at(&f, AFT, Roar).volume > at(&f, -FRONT, Roar).volume);

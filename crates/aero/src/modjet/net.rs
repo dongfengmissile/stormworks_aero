@@ -125,12 +125,18 @@ fn spool(x: f32) -> u16 {
 }
 
 fn put_extension(out: &mut Vec<u8>, a: &EngineAudioSnap) {
-    let size = |s: SizeClass| s as u8 >> 1;
+    let size = |s: SizeClass| (s as u8 >> 1) & 3;
+    // Keep existing wire IDs independent of the order of the menu choices.
+    let mode = match a.nozzle_mode {
+        JetNozzleMode::VariableCd => 0,
+        JetNozzleMode::Convergent => 1,
+        JetNozzleMode::Turboshaft => 3,
+    };
     out.push(
         size(a.intake_size)
             | size(a.fan_size) << 2
-            | (a.intake_type.index() as u8) << 4
-            | (a.nozzle_mode.index() as u8) << 6,
+            | (a.intake_type.index() as u8 & 3) << 4
+            | mode << 6,
     );
     for (lo, hi) in
         [(a.hp_comp_stages, a.lp_comp_stages), (a.hp_high_pr, a.lp_high_pr), (a.hp_turb_stages, a.lp_turb_stages)]
@@ -158,19 +164,32 @@ fn put_extension(out: &mut Vec<u8>, a: &EngineAudioSnap) {
     out.push((quant_u8(a.distortion, 0.6) >> 1) | (a.has_fan as u8) << 7);
 }
 
-fn read_extension(r: &mut Reader<'_>, a: &mut EngineAudioSnap, flags: u8, n1: u8, n2: u8) -> Option<()> {
+fn read_extension(r: &mut Reader<'_>, a: &mut EngineAudioSnap, flags: u8, size_hi: u8, n1: u8, n2: u8) -> Option<()> {
     a.lit = flags & 4 != 0;
     a.starter_active = flags & 8 != 0;
     a.has_pto = flags & 16 != 0;
     a.has_ab = flags & 32 != 0;
-    a.has_reverser = flags & 64 != 0;
     a.is_tvc = flags & 128 != 0;
     let config = r.u8()? as usize;
-    let sizes = [SizeClass::Small, SizeClass::Medium, SizeClass::Large];
-    a.intake_size = *sizes.get(config & 3)?;
-    a.fan_size = *sizes.get((config >> 2) & 3)?;
-    a.intake_type = *JetIntakeType::ALL.get((config >> 4) & 3)?;
-    a.nozzle_mode = *JetNozzleMode::ALL.get(config >> 6)?;
+    let hi = size_hi as usize;
+    let sizes = [
+        SizeClass::Small,
+        SizeClass::Medium,
+        SizeClass::Large,
+        SizeClass::Huge,
+        SizeClass::Wide,
+        SizeClass::Jumbo,
+        SizeClass::Mega,
+    ];
+    a.intake_size = *sizes.get((config & 3) | ((hi & 1) << 2))?;
+    a.fan_size = *sizes.get(((config >> 2) & 3) | ((hi & 2) << 1))?;
+    let intake = ((config >> 4) & 3) | ((flags as usize & 64) >> 4);
+    a.intake_type = *JetIntakeType::ALL.get(intake)?;
+    a.nozzle_mode = match config >> 6 {
+        0 => JetNozzleMode::VariableCd,
+        3 => JetNozzleMode::Turboshaft,
+        _ => JetNozzleMode::Convergent,
+    };
     let [comp, pr, turb] = r.take::<3>()?.map(u32::from);
     (a.hp_comp_stages, a.lp_comp_stages) = (comp & 15, comp >> 4);
     (a.hp_high_pr, a.lp_high_pr) = (pr & 15, pr >> 4);
@@ -236,7 +255,7 @@ fn encode(visuals: &[NozzleVisual], audio: &[EngineAudioSnap], magic: [u8; 4], s
         out.push(quant_u8(v.dry_frac, 2.0));
         out.push(quant_u8(v.ab_frac, 1.5));
         out.push(quant_u8(v.surge_flash, 1.5));
-        out.push(quant_u8(v.reverser, 1.0));
+        out.push(0); // Reserved in the fixed-size nozzle record.
         out.push(quant_u8(v.nozzle_open, 1.0));
         // Legacy v2 frames have zero in the upper six bits. Leave default flames byte-identical.
         let scale = if v2 && v.plume_scale.is_finite() && v.plume_scale != 1.0 {
@@ -274,20 +293,25 @@ fn encode(visuals: &[NozzleVisual], audio: &[EngineAudioSnap], magic: [u8; 4], s
         put_f32(&mut out, dz);
         put_dir(&mut out, a.forward_dir);
         out.push(quant_u8(a.size_scale, 4.0));
-        out.push(quant_u8(a.bpr, 12.75));
+        out.push(quant_u8(a.bpr, 18.0));
         for speed in [a.n1, a.n2] {
             out.push(if v2 { (spool(speed) >> 4) as u8 } else { quant_u8(speed, 1.5) });
         }
         out.push(quant_u8(a.thrust_frac, 2.0));
         out.push(quant_u8(a.ab_frac, 1.5));
-        out.push(quant_u8(a.reverser, 1.0));
+        let size_hi = if v2 {
+            ((a.intake_size as u8 >> 3) & 1) | (((a.fan_size as u8 >> 3) & 1) << 1)
+        } else {
+            0
+        };
+        out.push(size_hi);
         let mut flags = u8::from(a.running) | (u8::from(a.igniter) << 1);
         if v2 {
             flags |= (a.lit as u8) << 2
                 | (a.starter_active as u8) << 3
                 | (a.has_pto as u8) << 4
                 | (a.has_ab as u8) << 5
-                | (a.has_reverser as u8) << 6
+                | (a.intake_type.index() as u8 & 4) << 4 // Third intake bit, outside the two-bit config field.
                 | (a.is_tvc as u8) << 7;
         }
         out.push(flags);
@@ -334,7 +358,7 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
         let dry_frac = dequant_u8(r.u8()?, 2.0);
         let ab_frac = dequant_u8(r.u8()?, 1.5);
         let surge_flash = dequant_u8(r.u8()?, 1.5);
-        let reverser = dequant_u8(r.u8()?, 1.0);
+        r.u8()?; // Reserved.
         let nozzle_open = dequant_u8(r.u8()?, 1.0);
         let flame = r.u8()?;
         let plume_style = flame & 3;
@@ -364,7 +388,6 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
             ab_frac,
             egt_c,
             surge_flash,
-            reverser,
             nozzle_open,
             plume_style,
             plume_scale,
@@ -387,13 +410,13 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
         let exhaust_pos = v3(intake_pos.x + dx, intake_pos.y + dy, intake_pos.z + dz);
         let forward_dir = r.dir()?;
         let size_scale = dequant_u8(r.u8()?, 4.0);
-        let bpr = dequant_u8(r.u8()?, 12.75);
+        let bpr = dequant_u8(r.u8()?, 18.0);
         let [n1_hi, n2_hi] = r.take::<2>()?;
         let n1 = dequant_u8(n1_hi, 1.5);
         let n2 = dequant_u8(n2_hi, 1.5);
         let thrust_frac = dequant_u8(r.u8()?, 2.0);
         let ab_frac = dequant_u8(r.u8()?, 1.5);
-        let reverser = dequant_u8(r.u8()?, 1.0);
+        let size_hi = r.u8()?;
         let flags = r.u8()?;
         let running = (flags & 1) != 0;
         let igniter = (flags & 2) != 0;
@@ -410,25 +433,31 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
             n2,
             thrust_frac,
             ab_frac,
-            reverser,
             surge_event,
             running,
             igniter,
             ..Default::default()
         };
         if v2 {
-            read_extension(&mut r, &mut a, flags, n1_hi, n2_hi)?;
+            read_extension(&mut r, &mut a, flags, size_hi, n1_hi, n2_hi)?;
         } else {
             a.exhaust_dir = -forward_dir;
             a.has_fan = bpr > 0.0;
             a.has_ab = ab_frac > 0.0;
-            a.has_reverser = reverser > 0.0;
             a.lit = running && (thrust_frac > 0.0 || ab_frac > 0.0);
             a.airflow_norm = n1.max(0.6 * n2);
             a.fuel_valve = thrust_frac;
             a.nozzle_open = super::sim::ideal_nozzle_area(n2 as f64, ab_frac as f64) as f32;
             a.fan_size = if size_scale < 0.8 {
                 SizeClass::Small
+            } else if size_scale > 3.05 {
+                SizeClass::Mega
+            } else if size_scale > 2.65 {
+                SizeClass::Jumbo
+            } else if size_scale > 2.25 {
+                SizeClass::Wide
+            } else if size_scale > 1.8 {
+                SizeClass::Huge
             } else if size_scale > 1.25 {
                 SizeClass::Large
             } else {
@@ -608,7 +637,6 @@ mod tests {
             ab_frac: 0.88,
             egt_c: 1050.5,
             surge_flash: 0.45,
-            reverser: 0.1,
             nozzle_open: 0.85,
             plume_style: 1,
             plume_scale: 1.25,
@@ -628,7 +656,6 @@ mod tests {
             n2: 0.99,
             thrust_frac: 1.35,
             ab_frac: 0.88,
-            reverser: 0.1,
             surge_event: 7,
             running: true,
             igniter: true,
@@ -667,8 +694,9 @@ mod tests {
         let jet = EngineAudioSnap {
             intake_size: SizeClass::Small,
             fan_size: SizeClass::Large,
-            intake_type: JetIntakeType::Dsi,
-            nozzle_mode: JetNozzleMode::Reverser,
+            intake_type: JetIntakeType::Industrial,
+            nozzle_mode: JetNozzleMode::Turboshaft,
+            bpr: 18.0,
             hp_comp_stages: 16,
             lp_comp_stages: 3,
             hp_high_pr: 9,
@@ -679,7 +707,6 @@ mod tests {
             has_fan: true,
             has_ab: true,
             has_pto: true,
-            has_reverser: true,
             lit: true,
             starter_active: true,
             is_tvc: true,
@@ -706,10 +733,24 @@ mod tests {
         let a = audio[0];
         assert_eq!((a.intake_size, a.fan_size), (jet.intake_size, jet.fan_size));
         assert_eq!((a.intake_type, a.nozzle_mode), (jet.intake_type, jet.nozzle_mode));
+        assert_eq!(a.bpr, 18.0);
+        for sz in [SizeClass::Huge, SizeClass::Wide, SizeClass::Jumbo, SizeClass::Mega] {
+            let widebody = EngineAudioSnap { intake_size: sz, fan_size: sz, ..jet };
+            let (_, _, decoded) = decode(&encode_frame_v2(&[], &[widebody], 0)).unwrap();
+            assert_eq!((decoded[0].intake_size, decoded[0].fan_size), (sz, sz));
+        }
+        for &intake_type in JetIntakeType::ALL {
+            for nozzle_mode in [JetNozzleMode::VariableCd, JetNozzleMode::Convergent, JetNozzleMode::Turboshaft] {
+                let audio = EngineAudioSnap { intake_type, nozzle_mode, ..jet };
+                let bytes = encode_frame_v2(&[], &[audio], 0);
+                let (_, _, decoded) = decode(&bytes).unwrap();
+                assert_eq!((decoded[0].intake_type, decoded[0].nozzle_mode), (intake_type, nozzle_mode));
+            }
+        }
         assert_eq!((a.hp_comp_stages, a.lp_comp_stages, a.hp_high_pr, a.lp_high_pr), (15, 3, 9, 2));
         assert_eq!((a.hp_turb_stages, a.lp_turb_stages, a.nozzle_count), (6, 4, 2));
         assert_eq!((a.light_event, a.ab_light_event, a.surge_event), (65535, 345, 7));
-        assert!(a.has_ab && a.is_tvc && a.has_pto && a.has_reverser && a.has_fan && a.starter_active && a.lit);
+        assert!(a.has_ab && a.is_tvc && a.has_pto && a.has_fan && a.starter_active && a.lit);
         assert!((a.exhaust_dir - jet.exhaust_dir).len() < 0.0001);
         assert!((a.n1 - jet.n1).abs() < 0.0002 && (a.n2 - jet.n2).abs() < 0.0002);
         assert!((a.pto_speed - jet.pto_speed).abs() < 0.004 && (a.distortion - jet.distortion).abs() < 0.006);

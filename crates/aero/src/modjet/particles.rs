@@ -17,6 +17,10 @@ pub(super) fn queue_explosion(pos: V3, size: SizeClass) {
         SizeClass::Small => 0.25,
         SizeClass::Medium => 0.45,
         SizeClass::Large => 0.65,
+        SizeClass::Huge => 0.85,
+        SizeClass::Wide => 1.00,
+        SizeClass::Jumbo => 1.15,
+        SizeClass::Mega => 1.30,
     };
     EXPLOSIONS.lock().unwrap_or_else(|p| p.into_inner()).push(([pos.x, pos.y, pos.z], magnitude));
 }

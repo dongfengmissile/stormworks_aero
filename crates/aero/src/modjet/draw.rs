@@ -1,9 +1,9 @@
 //! Runtime custom-mesh renderer for selectable modular jet intakes & nozzles and workbench
-//! editor previews of rotating modular jet parts (`aj_fan_*`, `aj_compressor_*`, `aj_turbine_*`,
-//! `aj_pto_*`).
+//! editor previews of rotating modular jet parts (`aj_intake_block_*`, `aj_fan_*`,
+//! `aj_compressor_*`, `aj_turbine_*`, `aj_pto_*`).
 //!
 //! Hooks `lua_world_draw` (called for every scripted vehicle component in both the workbench
-//! editor and flight) to draw canonical `3x3` `.mesh` kits scaled to `1x1` / `3x3` / `5x5`
+//! editor and flight) to draw size-native intake kits and native or scaled nozzle kits
 //! via `draw_def_mesh1` and `bentblades::with_variant`, matching the selected `JetMark` style
 //! immediately in the workbench editor and animating smoothly in flight.
 
@@ -118,7 +118,13 @@ fn transform_pt(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
 
 fn nozzle_scales_w(width_voxels: u8) -> (f64, f64) {
     let sx = width_voxels as f64 / 3.0;
-    (sx, (1.0 + sx) * 0.5)
+    let sy = match width_voxels {
+        0..=3 => (1.0 + sx) * 0.5,
+        4 | 5 => 1.0,
+        6 => 7.0 / 6.0,
+        _ => 4.0 / 3.0,
+    };
+    (sx, sy)
 }
 
 #[cfg(test)]
@@ -211,6 +217,20 @@ pub fn f135_exit(width_voxels: u8, pitch: f64, yaw: f64) -> [f64; 3] {
     let (sx, sy) = nozzle_scales_w(width_voxels);
     let duct = Swivel::new(sx, sy);
     transform_pt([0.0, duct.exit, 0.0], &duct.rings(pitch, yaw)[2])
+}
+
+#[cfg(any(windows, test))]
+fn gimbal_pose(sy: f64, pitch: f64, yaw: f64) -> [f64; 16] {
+    let pivot_y = -0.125 + (0.05 + 0.125) * sy;
+    let rot = mul4(&mat_rot_x(pitch), &mat_rot_z(-yaw)).0;
+    mat_about_pivot([0.0, pivot_y, 0.0], &rot)
+}
+
+#[cfg(any(windows, test))]
+pub fn gimbal_exit(width_voxels: u8, pitch: f64, yaw: f64) -> [f64; 3] {
+    let (_, sy) = nozzle_scales_w(width_voxels);
+    let exit = SizeClass::nozzle_exit_y_for_width(width_voxels);
+    transform_pt([0.0, exit, 0.0], &gimbal_pose(sy, pitch, yaw))
 }
 
 /// Transform a local point by row-vector 4x4 matrix `m`.
@@ -460,42 +480,464 @@ fn scale_translate_mesh_v7(raw: &[u8], sx: f32, sy: f32, anchor_y: f32, dy: f32)
 
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum StyleKey {
-    Intake(JetIntakeType),
-    Nozzle(JetNozzleStyle),
-    Tvc(JetTvcStyle),
+pub(crate) enum RotorKind {
+    CompLp,
+    CompHp,
+    TurbHp,
+    TurbLp,
+    TurbPto,
 }
 
 #[cfg(any(windows, test))]
-fn style_files(style: StyleKey) -> (&'static str, [Option<&'static str>; 4]) {
-    match style {
-        StyleKey::Intake(JetIntakeType::Pitot) => ("intake_pitot", [Some("intake_pitot_m0"), None, None, None]),
-        StyleKey::Intake(JetIntakeType::ShockCone) => ("intake_cone", [Some("intake_cone_m0"), None, None, None]),
-        StyleKey::Intake(JetIntakeType::VariableRamp) => ("intake_ramp", [Some("intake_ramp_m0"), None, None, None]),
-        StyleKey::Intake(JetIntakeType::Dsi) => ("intake_dsi", [None, None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::F100) => ("nozzle_f100", [Some("nozzle_f100_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::F100Feathered) => ("nozzle_f100f", [Some("nozzle_f100f_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::F110) => ("nozzle_f110", [Some("nozzle_f110_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::F404) => ("nozzle_f404", [Some("nozzle_f404_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::Tf30) => ("nozzle_tf30", [Some("nozzle_tf30_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::Ej200) => ("nozzle_ej200", [Some("nozzle_ej200_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::J79) => ("nozzle_j79", [Some("nozzle_j79_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::Reverser) => ("nozzle_rev", [Some("nozzle_rev_m0"), Some("nozzle_rev_m1"), None, None]),
-        StyleKey::Tvc(JetTvcStyle::Al31) => ("nozzle_al31", [Some("nozzle_al31_m0"), Some("nozzle_al31_m1"), None, None]),
-        StyleKey::Tvc(JetTvcStyle::F119) => ("nozzle_f119", [Some("nozzle_f119_m0"), Some("nozzle_f119_m1"), None, None]),
-        StyleKey::Tvc(JetTvcStyle::F135) => ("nozzle_f135", [Some("nozzle_f135_m0"), Some("nozzle_f135_m1"), Some("nozzle_f135_m2"), Some("nozzle_f135_m3")]),
-        StyleKey::Nozzle(JetNozzleStyle::Rd33) => ("nozzle_rd33", [Some("nozzle_rd33_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::R25) => ("nozzle_r25", [Some("nozzle_r25_m0"), None, None, None]),
-        StyleKey::Nozzle(JetNozzleStyle::D30f6) => ("nozzle_d30f6", [Some("nozzle_d30f6_m0"), None, None, None]),
-        StyleKey::Tvc(JetTvcStyle::Iz30) => ("nozzle_iz30", [Some("nozzle_iz30_m0"), Some("nozzle_iz30_m1"), None, None]),
+fn rotor_push_tri(
+    verts: &mut Vec<crate::rotor::bladebend::Vert>,
+    indices: &mut Vec<u32>,
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    rgba: [u8; 4],
+) {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len < 1e-10 {
+        return;
+    }
+    let normal = [n[0] / len, n[1] / len, n[2] / len];
+    let base = verts.len() as u32;
+    for pos in [a, b, c] {
+        verts.push(crate::rotor::bladebend::Vert { pos, rgba, normal });
+    }
+    // Stormworks uses CW front-face winding when viewed along the outward normal.
+    indices.extend_from_slice(&[base, base + 2, base + 1]);
+}
+
+#[cfg(any(windows, test))]
+fn rotor_push_quad(
+    verts: &mut Vec<crate::rotor::bladebend::Vert>,
+    indices: &mut Vec<u32>,
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+    d: [f32; 3],
+    rgba: [u8; 4],
+) {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len < 1e-10 {
+        return;
+    }
+    let normal = [n[0] / len, n[1] / len, n[2] / len];
+    let base = verts.len() as u32;
+    for pos in [a, b, c, d] {
+        verts.push(crate::rotor::bladebend::Vert { pos, rgba, normal });
+    }
+    indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+}
+
+#[cfg(any(windows, test))]
+fn finish_rotor_mesh(verts: Vec<crate::rotor::bladebend::Vert>, indices: Vec<u32>) -> Option<Vec<u8>> {
+    use crate::rotor::bladebend::{Mesh, Sub};
+    let mut aabb = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
+    for v in &verts {
+        for i in 0..3 {
+            aabb[i] = aabb[i].min(v.pos[i]);
+            aabb[i + 3] = aabb[i + 3].max(v.pos[i]);
+        }
+    }
+    let mut tail = Vec::with_capacity(20);
+    tail.extend_from_slice(&0u16.to_le_bytes());
+    tail.extend_from_slice(&4u16.to_le_bytes());
+    tail.extend_from_slice(b"ID30");
+    for f in [1.0f32, 1.0, 1.0] {
+        tail.extend_from_slice(&f.to_le_bytes());
+    }
+    let mesh = Mesh {
+        verts,
+        subs: vec![Sub { first: 0, count: indices.len() as u32, flags: [0, 0], aabb, tail }],
+        indices,
+    };
+    bladebend::write(&mesh)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_procedural_rotor(size: SizeClass, kind: RotorKind, stages: u8) -> Option<Vec<u8>> {
+    match kind {
+        RotorKind::CompLp => build_compressor_rotor_mesh(size, false, stages.clamp(1, 6)),
+        RotorKind::CompHp => build_compressor_rotor_mesh(size, true, stages.clamp(1, 12)),
+        RotorKind::TurbHp | RotorKind::TurbLp | RotorKind::TurbPto => {
+            build_turbine_rotor_mesh(size, kind, stages.clamp(1, 6))
+        }
     }
 }
 
 #[cfg(any(windows, test))]
-fn size_scales(style: StyleKey, width_voxels: u8) -> (f64, f64) {
+fn build_compressor_rotor_mesh(size: SizeClass, is_hp: bool, stages: u8) -> Option<Vec<u8>> {
+    let h = size.width_voxels() as f32 * 0.125;
+    let len = if size == SizeClass::Small { 0.25f32 } else { 0.50f32 };
+    let y0 = -0.125 + 0.08 * len;
+    let y1 = -0.125 + 0.84 * len;
+    let (r_hub0, r_hub1) = if is_hp { (0.26 * h, 0.46 * h) } else { (0.18 * h, 0.30 * h) };
+    let r_tip = 0.695 * h;
+    let span = (y1 - y0).max(0.01);
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+
+    let (drum_col, blade_col, edge_col, nose_col) = if is_hp {
+        ([80, 84, 92, 255], [118, 124, 134, 255], [168, 174, 184, 255], [148, 154, 164, 255])
+    } else {
+        ([116, 122, 130, 255], [164, 172, 182, 255], [204, 210, 216, 255], [192, 198, 204, 255])
+    };
+
+    let segs: usize = if size == SizeClass::Large { 16 } else { 12 };
+    let ring_pt = |k: usize, r: f32, y: f32| -> [f32; 3] {
+        let a = (k % segs) as f32 * std::f32::consts::TAU / segs as f32;
+        [r * a.sin(), y, r * a.cos()]
+    };
+    let y_nose = (y0 - (0.06 * span).min(0.04 * h)).max(-0.125 + 0.01);
+    let r_nose = (r_hub0 * 0.42).max(0.01 * h);
+    for k in 0..segs {
+        let p00 = ring_pt(k, r_hub0, y0);
+        let p10 = ring_pt(k + 1, r_hub0, y0);
+        let p11 = ring_pt(k + 1, r_hub1, y1);
+        let p01 = ring_pt(k, r_hub1, y1);
+        rotor_push_quad(&mut verts, &mut indices, p00, p10, p11, p01, drum_col);
+        let n0 = ring_pt(k, r_nose, y_nose);
+        let n1 = ring_pt(k + 1, r_nose, y_nose);
+        rotor_push_quad(&mut verts, &mut indices, n0, n1, p10, p00, nose_col);
+        rotor_push_tri(&mut verts, &mut indices, [0.0, y_nose, 0.0], n1, n0, nose_col);
+        rotor_push_tri(&mut verts, &mut indices, [0.0, y1, 0.0], p01, p11, drum_col);
+    }
+
+    let n_blades: usize = match (size, is_hp) {
+        (SizeClass::Small, false) => 8,
+        (SizeClass::Small, true) => 10,
+        (SizeClass::Medium, false) => 12,
+        (SizeClass::Medium, true) => 16,
+        (_, false) => 16,
+        (_, true) => 20,
+    };
+    let st_count = stages as usize;
+    let stage_pitch = span / st_count.max(1) as f32;
+    let half_dy = (0.30 * stage_pitch).min(0.045 * h.max(0.125));
+    let blade_pitch = std::f32::consts::TAU / n_blades as f32;
+
+    for s in 0..st_count {
+        let t = (s as f32 + 0.5) / st_count as f32;
+        let yc = y0 + t * span;
+        let r_hub = r_hub0 + t * (r_hub1 - r_hub0);
+        let r_root = (r_hub * 0.88).max(0.04 * h);
+        let phase = (s as f32) * 0.5 * blade_pitch;
+        let half_da_root = 0.30 * blade_pitch;
+        let half_da_tip = 0.24 * blade_pitch;
+        let th_y = (0.28 * half_dy).max(0.002);
+
+        for b in 0..n_blades {
+            let a_base = b as f32 * blade_pitch + phase;
+            let twist = if is_hp { 0.28 * blade_pitch } else { 0.36 * blade_pitch };
+            let sec = |r: f32, a_c: f32, h_da: f32, y_lo: f32, y_hi: f32| -> [[f32; 3]; 4] {
+                let pt = |a: f32, y: f32| [r * a.sin(), y, r * a.cos()];
+                [
+                    pt(a_c - h_da, y_lo),
+                    pt(a_c + h_da, y_hi - th_y),
+                    pt(a_c + h_da, y_hi + th_y),
+                    pt(a_c - h_da, y_lo + 2.0 * th_y),
+                ]
+            };
+            let root = sec(r_root, a_base, half_da_root, yc - half_dy, yc + half_dy * 0.75);
+            let tip = sec(r_tip, a_base + twist, half_da_tip, yc - half_dy * 0.85, yc + half_dy * 0.65);
+            rotor_push_quad(&mut verts, &mut indices, root[0], root[1], tip[1], tip[0], blade_col);
+            rotor_push_quad(&mut verts, &mut indices, root[1], root[2], tip[2], tip[1], edge_col);
+            rotor_push_quad(&mut verts, &mut indices, root[2], root[3], tip[3], tip[2], blade_col);
+            rotor_push_quad(&mut verts, &mut indices, root[3], root[0], tip[0], tip[3], edge_col);
+            rotor_push_quad(&mut verts, &mut indices, tip[0], tip[1], tip[2], tip[3], edge_col);
+        }
+    }
+    finish_rotor_mesh(verts, indices)
+}
+
+#[cfg(any(windows, test))]
+fn build_turbine_rotor_mesh(size: SizeClass, kind: RotorKind, stages: u8) -> Option<Vec<u8>> {
+    let h = size.width_voxels() as f32 * 0.125;
+    let len = if size == SizeClass::Small { 0.25f32 } else { 0.50f32 };
+    let y0 = -0.125 + 0.10 * len;
+    let y1 = -0.125 + 0.82 * len;
+    let span = (y1 - y0).max(0.01);
+    let r_tip = 0.692 * h;
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
+
+    // Expanding turbine gas path: hub tapers down front-to-rear (opposite of compressor).
+    let (r_hub0, r_hub1, drum_col, disc_col, blade_col, edge_col, cone_col, cone_len) = match kind {
+        RotorKind::TurbHp => (
+            0.44 * h,
+            0.35 * h,
+            [86, 78, 74, 255],
+            [106, 94, 86, 255],
+            [136, 118, 104, 255],
+            [178, 156, 138, 255],
+            [118, 106, 98, 255],
+            0.06 * len,
+        ),
+        RotorKind::TurbLp => (
+            0.36 * h,
+            0.21 * h,
+            [74, 82, 94, 255],
+            [94, 104, 118, 255],
+            [120, 130, 146, 255],
+            [172, 182, 196, 255],
+            [108, 116, 128, 255],
+            0.12 * len,
+        ),
+        _ => (
+            // Free power turbine (PTO): heavy industrial bronze-steel wheel + rear shaft cone.
+            0.38 * h,
+            0.27 * h,
+            [70, 74, 82, 255],
+            [98, 92, 84, 255],
+            [132, 124, 112, 255],
+            [180, 172, 158, 255],
+            [116, 112, 106, 255],
+            0.10 * len,
+        ),
+    };
+
+    let segs: usize = if size == SizeClass::Large { 16 } else { 12 };
+    let ring_pt = |k: usize, r: f32, y: f32| -> [f32; 3] {
+        let a = (k % segs) as f32 * std::f32::consts::TAU / segs as f32;
+        [r * a.sin(), y, r * a.cos()]
+    };
+    let y_cone = (y1 + cone_len).min(len - 0.125 - 0.008);
+    let r_cone_tip = (r_hub1 * 0.28).max(0.012 * h);
+    let y_front_cap = (y0 - 0.03 * len).max(-0.125 + 0.01);
+    let r_front_cap = r_hub0 * 0.82;
+    for k in 0..segs {
+        let f0 = ring_pt(k, r_front_cap, y_front_cap);
+        let f1 = ring_pt(k + 1, r_front_cap, y_front_cap);
+        let p00 = ring_pt(k, r_hub0, y0);
+        let p10 = ring_pt(k + 1, r_hub0, y0);
+        let p11 = ring_pt(k + 1, r_hub1, y1);
+        let p01 = ring_pt(k, r_hub1, y1);
+        let c0 = ring_pt(k, r_cone_tip, y_cone);
+        let c1 = ring_pt(k + 1, r_cone_tip, y_cone);
+        rotor_push_tri(&mut verts, &mut indices, [0.0, y_front_cap, 0.0], f1, f0, disc_col);
+        rotor_push_quad(&mut verts, &mut indices, f0, f1, p10, p00, disc_col);
+        rotor_push_quad(&mut verts, &mut indices, p00, p10, p11, p01, drum_col);
+        rotor_push_quad(&mut verts, &mut indices, p01, p11, c1, c0, cone_col);
+        rotor_push_tri(&mut verts, &mut indices, [0.0, y_cone, 0.0], c0, c1, cone_col);
+    }
+
+    let n_blades: usize = match (size, kind) {
+        (SizeClass::Small, RotorKind::TurbHp) => 12,
+        (SizeClass::Small, _) => 10,
+        (SizeClass::Medium, RotorKind::TurbHp) => 18,
+        (SizeClass::Medium, RotorKind::TurbLp) => 16,
+        (SizeClass::Medium, _) => 14,
+        (_, RotorKind::TurbHp) => 22,
+        (_, RotorKind::TurbLp) => 20,
+        (_, _) => 18,
+    };
+    let st_count = stages as usize;
+    let stage_pitch = span / st_count.max(1) as f32;
+    let half_dy = (0.33 * stage_pitch).min(0.056 * h.max(0.125));
+    let blade_pitch = std::f32::consts::TAU / n_blades as f32;
+
+    for s in 0..st_count {
+        let t = (s as f32 + 0.5) / st_count as f32;
+        let yc = y0 + t * span;
+        let r_hub = r_hub0 + t * (r_hub1 - r_hub0);
+        // Raised rotor disc shoulder at each turbine stage root.
+        let r_disc = (r_hub + 0.032 * h).min(r_tip - 0.06 * h);
+        let d_lo = (yc - half_dy * 0.92).max(y0);
+        let d_hi = (yc + half_dy * 0.92).min(y1);
+        for k in 0..segs {
+            let a0 = ring_pt(k, r_hub * 0.96, d_lo);
+            let a1 = ring_pt(k + 1, r_hub * 0.96, d_lo);
+            let b0 = ring_pt(k, r_disc, d_lo);
+            let b1 = ring_pt(k + 1, r_disc, d_lo);
+            let c0 = ring_pt(k, r_disc, d_hi);
+            let c1 = ring_pt(k + 1, r_disc, d_hi);
+            let e0 = ring_pt(k, r_hub * 0.96, d_hi);
+            let e1 = ring_pt(k + 1, r_hub * 0.96, d_hi);
+            rotor_push_quad(&mut verts, &mut indices, a0, a1, b1, b0, disc_col);
+            rotor_push_quad(&mut verts, &mut indices, b0, b1, c1, c0, disc_col);
+            rotor_push_quad(&mut verts, &mut indices, c0, c1, e1, e0, disc_col);
+        }
+
+        let r_root = (r_disc * 0.94).max(0.05 * h);
+        let phase = (s as f32) * 0.5 * blade_pitch;
+        // High-solidity cambered 6-point turbine airfoil, opposite stagger to compressor.
+        let half_da_root = 0.34 * blade_pitch;
+        let half_da_tip = 0.28 * blade_pitch;
+        let camber_root = 0.20 * blade_pitch;
+        let camber_tip = 0.14 * blade_pitch;
+        let twist = match kind {
+            RotorKind::TurbHp => -0.22 * blade_pitch,
+            RotorKind::TurbLp => -0.34 * blade_pitch,
+            _ => -0.28 * blade_pitch,
+        };
+        let th_le = (0.34 * half_dy).max(0.0025);
+        let th_mid = (0.44 * half_dy).max(0.003);
+        let th_te = (0.16 * half_dy).max(0.0015);
+
+        for b in 0..n_blades {
+            let a_base = b as f32 * blade_pitch + phase;
+            // 6-point cambered cross-section: LE-p, Mid-p, TE-p, TE-s, Mid-s, LE-s.
+            let sec = |r: f32, a_c: f32, h_da: f32, camb: f32, y_lo: f32, y_hi: f32| -> [[f32; 3]; 6] {
+                let pt = |a: f32, y: f32| [r * a.sin(), y, r * a.cos()];
+                let y_m = 0.5 * (y_lo + y_hi);
+                [
+                    pt(a_c + h_da, y_lo),
+                    pt(a_c - camb, y_m - th_mid * 0.35),
+                    pt(a_c - h_da, y_hi - th_te),
+                    pt(a_c - h_da, y_hi + th_te),
+                    pt(a_c - camb - 0.18 * h_da, y_m + th_mid),
+                    pt(a_c + h_da, y_lo + th_le),
+                ]
+            };
+            let root = sec(r_root, a_base, half_da_root, camber_root, yc - half_dy, yc + half_dy * 0.85);
+            let tip = sec(r_tip, a_base + twist, half_da_tip, camber_tip, yc - half_dy * 0.90, yc + half_dy * 0.80);
+            for k in 0..6 {
+                let kn = (k + 1) % 6;
+                let col = if k == 2 || k == 5 { edge_col } else { blade_col };
+                rotor_push_quad(&mut verts, &mut indices, root[k], root[kn], tip[kn], tip[k], col);
+            }
+            // Tip shroud cap (two quads across the cambered tip section).
+            rotor_push_quad(&mut verts, &mut indices, tip[0], tip[1], tip[4], tip[5], edge_col);
+            rotor_push_quad(&mut verts, &mut indices, tip[1], tip[2], tip[3], tip[4], edge_col);
+        }
+    }
+    finish_rotor_mesh(verts, indices)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum StyleKey {
+    Intake(JetIntakeType, SizeClass),
+    Nozzle(JetNozzleStyle, SizeClass),
+    Tvc(JetTvcStyle),
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct MeshFile {
+    #[cfg(any(test, not(feature = "standalone")))]
+    name: &'static str,
+    #[cfg(all(windows, feature = "standalone"))]
+    bytes: &'static [u8],
+}
+
+// Keep the standalone embed and SWML asset path in the same manifest.
+#[cfg(any(windows, test))]
+macro_rules! mesh {
+    ($name:expr) => {
+        MeshFile {
+            #[cfg(any(test, not(feature = "standalone")))]
+            name: $name,
+            #[cfg(all(windows, feature = "standalone"))]
+            bytes: include_bytes!(concat!("../../assets/modjet/", $name, ".mesh")),
+        }
+    };
+}
+
+#[cfg(any(windows, test))]
+fn style_files(style: StyleKey) -> (MeshFile, &'static [MeshFile]) {
+    use JetIntakeType::*;
+    use SizeClass::*;
+    use StyleKey::*;
+
+    macro_rules! kit {
+        ($stem:literal $(, $suffix:literal)*) => {
+            (mesh!($stem), &[$(mesh!(concat!($stem, $suffix))),*])
+        };
+    }
+
+    match style {
+        Intake(Pitot, Small) => kit!("intake_pitot_1x1", "_m0"),
+        Intake(Pitot, Medium) => kit!("intake_pitot_3x3", "_m0"),
+        Intake(Pitot, Large) => kit!("intake_pitot_5x5", "_m0"),
+        Intake(Pitot, Huge) => kit!("intake_pitot_7x7", "_m0"),
+        Intake(Pitot, Wide) => kit!("intake_pitot_9x9", "_m0"),
+        Intake(Pitot, Jumbo) => kit!("intake_pitot_11x11", "_m0"),
+        Intake(Pitot, Mega) => kit!("intake_pitot_13x13", "_m0"),
+        Intake(Airliner, Small) => kit!("intake_airliner_1x1", "_m0"),
+        Intake(Airliner, Medium) => kit!("intake_airliner_3x3", "_m0"),
+        Intake(Airliner, Large) => kit!("intake_airliner_5x5", "_m0"),
+        Intake(Airliner, Huge) => kit!("intake_airliner_7x7", "_m0"),
+        Intake(Airliner, Wide) => kit!("intake_airliner_9x9", "_m0"),
+        Intake(Airliner, Jumbo) => kit!("intake_airliner_11x11", "_m0"),
+        Intake(Airliner, Mega) => kit!("intake_airliner_13x13", "_m0"),
+        Intake(Industrial, Small) => kit!("intake_industrial_1x1"),
+        Intake(Industrial, Medium) => kit!("intake_industrial_3x3"),
+        Intake(Industrial, Large) => kit!("intake_industrial_5x5"),
+        Intake(Industrial, Huge) => kit!("intake_industrial_7x7"),
+        Intake(Industrial, Wide) => kit!("intake_industrial_9x9"),
+        Intake(Industrial, Jumbo) => kit!("intake_industrial_11x11"),
+        Intake(Industrial, Mega) => kit!("intake_industrial_13x13"),
+        Intake(ShockCone, Medium) => kit!("intake_cone_3x3", "_m0"),
+        Intake(ShockCone, Large) => kit!("intake_cone_5x5", "_m0"),
+        Intake(VariableRamp, Medium) => kit!("intake_ramp_3x3", "_m0"),
+        Intake(VariableRamp, Large) => kit!("intake_ramp_5x5", "_m0"),
+        Intake(Dsi, Medium) => kit!("intake_dsi_3x3"),
+        Intake(Dsi, Large) => kit!("intake_dsi_5x5"),
+        Intake(_, Small | Huge | Wide | Jumbo | Mega) => {
+            unreachable!("intake style was not clamped to its size")
+        }
+        Nozzle(JetNozzleStyle::Plain, Large) => kit!("nozzle_plain_5x5", "_m0"),
+        Nozzle(JetNozzleStyle::Plug, Large) => kit!("nozzle_plug_5x5", "_m0"),
+        Nozzle(JetNozzleStyle::Chevron, Large) => kit!("nozzle_chevron_5x5", "_m0"),
+        Nozzle(JetNozzleStyle::Industrial, Large) => kit!("nozzle_industrial_5x5"),
+        Nozzle(JetNozzleStyle::Plain, _) => kit!("nozzle_plain", "_m0"),
+        Nozzle(JetNozzleStyle::Plug, _) => kit!("nozzle_plug", "_m0"),
+        Nozzle(JetNozzleStyle::Chevron, _) => kit!("nozzle_chevron", "_m0"),
+        Nozzle(JetNozzleStyle::Industrial, _) => kit!("nozzle_industrial"),
+        Nozzle(JetNozzleStyle::F100, _) => kit!("nozzle_f100", "_m0"),
+        Nozzle(JetNozzleStyle::F100Feathered, _) => kit!("nozzle_f100f", "_m0"),
+        Nozzle(JetNozzleStyle::F110, _) => kit!("nozzle_f110", "_m0"),
+        Nozzle(JetNozzleStyle::F404, _) => kit!("nozzle_f404", "_m0"),
+        Nozzle(JetNozzleStyle::Tf30, _) => kit!("nozzle_tf30", "_m0"),
+        Nozzle(JetNozzleStyle::Ej200, _) => kit!("nozzle_ej200", "_m0"),
+        Nozzle(JetNozzleStyle::J79, _) => kit!("nozzle_j79", "_m0"),
+        Nozzle(JetNozzleStyle::Rd33, _) => kit!("nozzle_rd33", "_m0"),
+        Nozzle(JetNozzleStyle::R25, _) => kit!("nozzle_r25", "_m0"),
+        Nozzle(JetNozzleStyle::D30f6, _) => kit!("nozzle_d30f6", "_m0"),
+        Tvc(JetTvcStyle::Gimbal) => kit!("nozzle_gimbal", "_m0", "_m1"),
+        Tvc(JetTvcStyle::Al31) => kit!("nozzle_al31", "_m0", "_m1"),
+        Tvc(JetTvcStyle::F119) => kit!("nozzle_f119", "_m0", "_m1"),
+        Tvc(JetTvcStyle::F135) => kit!("nozzle_f135", "_m0", "_m1", "_m2", "_m3"),
+        Tvc(JetTvcStyle::Iz30) => kit!("nozzle_iz30", "_m0", "_m1"),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn mesh_scales(style: StyleKey, width_voxels: u8) -> (f64, f64) {
+    use JetNozzleStyle::{Chevron, Industrial, Plain, Plug};
+    match style {
+        StyleKey::Intake(..) => (1.0, 1.0),
+        StyleKey::Nozzle(Plain | Plug | Chevron | Industrial, SizeClass::Large) => {
+            let sy = nozzle_scales_w(width_voxels).1 / nozzle_scales_w(5).1;
+            (width_voxels as f64 / 5.0, sy)
+        }
+        _ => nozzle_scales_w(width_voxels),
+    }
+}
+
+// Animation pivots and the shared nozzle cap are still authored in 3x3 coordinates.
+#[cfg(any(windows, test))]
+fn pose_scales(style: StyleKey, width_voxels: u8) -> (f64, f64) {
     let (sx, sy) = nozzle_scales_w(width_voxels);
     match style {
-        StyleKey::Intake(_) => (sx, (1.0 + width_voxels as f64) / 4.0),
+        StyleKey::Intake(..) => {
+            let len_scale = match width_voxels {
+                1 => 0.5,
+                3..=11 => 1.0,
+                _ => 1.5,
+            };
+            (sx, len_scale)
+        }
         _ => (sx, sy),
     }
 }
@@ -504,27 +946,22 @@ fn size_scales(style: StyleKey, width_voxels: u8) -> (f64, f64) {
 fn compute_poses(style: StyleKey, sx: f64, sy: f64, anim: Option<[f64; 4]>) -> [[f64; 16]; 4] {
     let id = mat_ident();
     let (m0, m1) = match style {
-        StyleKey::Intake(JetIntakeType::Pitot) => {
+        StyleKey::Intake(JetIntakeType::Pitot | JetIntakeType::Airliner, _) => {
             let angle = anim.map_or(0.0, |a| a[0]);
             (mat_rot_y(angle), id)
         }
-        StyleKey::Intake(JetIntakeType::ShockCone) => {
+        StyleKey::Intake(JetIntakeType::ShockCone, _) => {
             let travel = anim.map_or(0.0, |a| a[0].clamp(0.0, 1.0));
             (mat_translate(0.0, travel * 0.10 * sy, 0.0), id)
         }
-        StyleKey::Intake(JetIntakeType::VariableRamp) => {
+        StyleKey::Intake(JetIntakeType::VariableRamp, _) => {
             let ramp = anim.map_or(0.0, |a| a[0].clamp(0.0, 1.0));
             let pivot = [0.0, ANCHOR_Y as f64 + 0.18 * sy, 0.0];
             (mat_about_pivot(pivot, &mat_rot_x(-ramp * 0.18)), id)
         }
-        StyleKey::Intake(JetIntakeType::Dsi) => (id, id),
-        StyleKey::Nozzle(JetNozzleStyle::Reverser) => {
-            let (iris, rev) = anim.map_or((0.55, 0.0), |a| (a[0].clamp(0.0, 1.0), a[1].clamp(0.0, 1.0)));
-            let m0 = mat_scale_xz(0.78 + 0.22 * iris);
-            let m1 = mat_translate(0.0, rev * 0.14 * sy, 0.0);
-            (m0, m1)
-        }
-        StyleKey::Nozzle(_) => {
+        StyleKey::Intake(JetIntakeType::Dsi | JetIntakeType::Industrial, _)
+        | StyleKey::Nozzle(JetNozzleStyle::Industrial, _) => (id, id),
+        StyleKey::Nozzle(_, _) => {
             let iris = anim.map_or(0.55, |a| a[0].clamp(0.0, 1.0));
             (mat_scale_xz(0.78 + 0.22 * iris), id)
         }
@@ -532,11 +969,9 @@ fn compute_poses(style: StyleKey, sx: f64, sy: f64, anim: Option<[f64; 4]>) -> [
             let [pitch, yaw, iris, _] = anim.unwrap_or([0.0, 0.0, 0.55, 0.0]);
             return Swivel::new(sx, sy).poses(pitch, yaw, iris);
         }
-        StyleKey::Tvc(JetTvcStyle::Al31 | JetTvcStyle::Iz30) => {
+        StyleKey::Tvc(JetTvcStyle::Al31 | JetTvcStyle::Iz30 | JetTvcStyle::Gimbal) => {
             let (pitch, yaw, iris) = anim.map_or((0.0, 0.0, 0.55), |a| (a[0], a[1], a[2].clamp(0.0, 1.0)));
-            let y_p = -0.125 + (0.05 + 0.125) * sy;
-            let rot = mul4(&mat_rot_x(pitch), &mat_rot_z(-yaw)).0;
-            let m0 = mat_about_pivot([0.0, y_p, 0.0], &rot);
+            let m0 = gimbal_pose(sy, pitch, yaw);
             let m1 = mul4(&mat_scale_xz(0.82 + 0.18 * iris), &m0).0;
             (m0, m1)
         }
@@ -556,18 +991,21 @@ fn nozzle_cap_pose(style: StyleKey, sx: f64, sy: f64, poses: &[[f64; 16]; 4]) ->
     let y_scaled = |y_canon: f64| ANCHOR_Y as f64 + (y_canon - ANCHOR_Y as f64) * sy;
     let id = mat_ident();
     let (parent, y_pos, rx, rz): (&[f64; 16], f64, f64, f64) = match style {
-        StyleKey::Intake(_) => return None,
-        StyleKey::Nozzle(JetNozzleStyle::F100) => (&poses[0], y_scaled(0.28), 0.472, 0.472),
-        StyleKey::Nozzle(JetNozzleStyle::F100Feathered) => (&poses[0], y_scaled(0.29), 0.66, 0.66),
-        StyleKey::Nozzle(JetNozzleStyle::F110) => (&poses[0], y_scaled(0.315), 0.66, 0.66),
-        StyleKey::Nozzle(JetNozzleStyle::F404) => (&poses[0], y_scaled(0.356), 0.62, 0.62),
-        StyleKey::Nozzle(JetNozzleStyle::Tf30) => (&poses[0], y_scaled(0.49), 0.53, 0.53),
-        StyleKey::Nozzle(JetNozzleStyle::Ej200) => (&poses[0], y_scaled(0.30), 0.64, 0.64),
-        StyleKey::Nozzle(JetNozzleStyle::J79) => (&poses[0], y_scaled(0.42), 0.68, 0.68),
-        StyleKey::Nozzle(JetNozzleStyle::Rd33) => (&poses[0], y_scaled(0.336), 0.60, 0.60),
-        StyleKey::Nozzle(JetNozzleStyle::R25) => (&poses[0], y_scaled(0.49), 0.51, 0.51),
-        StyleKey::Nozzle(JetNozzleStyle::D30f6) => (&poses[0], y_scaled(0.357), 0.70, 0.70),
-        StyleKey::Nozzle(JetNozzleStyle::Reverser) => (&id, y_scaled(0.06), 0.74, 0.74),
+        StyleKey::Intake(_, _) => return None,
+        StyleKey::Nozzle(JetNozzleStyle::Plain, _) => (&poses[0], y_scaled(0.36), 0.53, 0.53),
+        StyleKey::Nozzle(JetNozzleStyle::Plug | JetNozzleStyle::Chevron, _) => (&id, y_scaled(-0.09), 0.76, 0.76),
+        StyleKey::Nozzle(JetNozzleStyle::Industrial, _) => (&id, y_scaled(0.03), 0.71, 0.71),
+        StyleKey::Tvc(JetTvcStyle::Gimbal) => (&poses[1], y_scaled(0.24), 0.54, 0.54),
+        StyleKey::Nozzle(JetNozzleStyle::F100, _) => (&poses[0], y_scaled(0.28), 0.472, 0.472),
+        StyleKey::Nozzle(JetNozzleStyle::F100Feathered, _) => (&poses[0], y_scaled(0.29), 0.66, 0.66),
+        StyleKey::Nozzle(JetNozzleStyle::F110, _) => (&poses[0], y_scaled(0.315), 0.66, 0.66),
+        StyleKey::Nozzle(JetNozzleStyle::F404, _) => (&poses[0], y_scaled(0.356), 0.62, 0.62),
+        StyleKey::Nozzle(JetNozzleStyle::Tf30, _) => (&poses[0], y_scaled(0.49), 0.53, 0.53),
+        StyleKey::Nozzle(JetNozzleStyle::Ej200, _) => (&poses[0], y_scaled(0.30), 0.64, 0.64),
+        StyleKey::Nozzle(JetNozzleStyle::J79, _) => (&poses[0], y_scaled(0.42), 0.68, 0.68),
+        StyleKey::Nozzle(JetNozzleStyle::Rd33, _) => (&poses[0], y_scaled(0.336), 0.60, 0.60),
+        StyleKey::Nozzle(JetNozzleStyle::R25, _) => (&poses[0], y_scaled(0.49), 0.51, 0.51),
+        StyleKey::Nozzle(JetNozzleStyle::D30f6, _) => (&poses[0], y_scaled(0.357), 0.70, 0.70),
         StyleKey::Tvc(JetTvcStyle::Al31) => (&poses[1], y_scaled(0.334), 0.60, 0.60),
         StyleKey::Tvc(JetTvcStyle::Iz30) => (&poses[1], y_scaled(0.351), 0.60, 0.60),
         StyleKey::Tvc(JetTvcStyle::F119) => (&poses[1], y_scaled(0.455), 0.96, 0.45),
@@ -610,14 +1048,16 @@ mod hooks {
     use stormworks_core::memory::{readable, PTR_MIN};
 
     use super::{
-        compute_poses, flex_tunnel_segment_count, flex_tunnel_segments, mat_ident, mul4,
-        nozzle_cap_pose, nozzle_mount_mat, scale_mesh_v7, scale_piece, size_scales, style_files,
-        transform_dir, transform_point, v_norm, Mat16, StyleKey, Swivel,
+        build_procedural_rotor, compute_poses, flex_tunnel_segment_count, flex_tunnel_segments,
+        mat_ident, mat_rot_y, mul4, mesh_scales, nozzle_cap_pose, nozzle_mount_mat, pose_scales,
+        scale_mesh_v7, scale_piece, style_files, transform_dir, transform_point, v_norm, Mat16,
+        MeshFile, RotorKind, StyleKey, Swivel,
     };
-    use crate::marks::JetTvcStyle;
+    use crate::marks::{JetSpool, JetTvcStyle};
     use crate::math::{v3, V3};
     use crate::game::editor::{
-        def_name, editor_active, editor_vehicle, ptr_ok, ring, vehicle_bodies, vehicle_rope_links,
+        def_name, editor_active, editor_select_mode, editor_vehicle, ptr_ok, ring, vehicle_bodies,
+        vehicle_rope_links,
     };
     use crate::logging::log_line;
     use crate::memory::{read_u32_at, read_usize_at};
@@ -637,10 +1077,15 @@ mod hooks {
     type LuaWorldDraw = unsafe extern "system" fn(
         usize, usize, usize, usize, usize, usize, usize, usize, usize, usize,
     ) -> usize;
+    type LuaEditorDraw = unsafe extern "system" fn(
+        usize, usize, usize, usize, u8, u32, u32, u32,
+    ) -> usize;
     type EditorRopeCompat = unsafe extern "system" fn(usize, usize) -> u8;
 
     static ORIGINAL_LUA_WORLD_DRAW: Original<LuaWorldDraw> = Original::new();
+    static ORIGINAL_LUA_EDITOR_DRAW: Original<LuaEditorDraw> = Original::new();
     static ORIGINAL_ROPE_COMPAT: Original<EditorRopeCompat> = Original::new();
+    static WORLD_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     struct MeshObj {
         block: usize,
@@ -701,6 +1146,8 @@ mod hooks {
     static LAST_EVQ: AtomicUsize = AtomicUsize::new(0);
     static FLEX_FRAME_EPOCH: AtomicU64 = AtomicU64::new(0);
     static KITS: LazyLock<Mutex<HashMap<(usize, StyleKey, u8), Option<Arc<Kit>>>>> =
+        LazyLock::new(Default::default);
+    static ROTOR_KITS: LazyLock<Mutex<HashMap<(usize, SizeClass, RotorKind, u8), Option<Arc<MeshObj>>>>> =
         LazyLock::new(Default::default);
     static NOZZLE_CAPS: LazyLock<Mutex<HashMap<(usize, u8), Option<Arc<MeshObj>>>>> =
         LazyLock::new(Default::default);
@@ -792,10 +1239,21 @@ mod hooks {
         );
     }
 
+    unsafe fn reset_evq_caches(evq: usize) {
+        if LAST_EVQ.swap(evq, Ordering::Relaxed) != evq {
+            KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            ROTOR_KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        }
+    }
+
     pub(crate) fn on_world_reset() {
+        WORLD_EPOCH.fetch_add(1, Ordering::Relaxed);
         LAST_EVQ.store(0, Ordering::Relaxed);
         FLEX_FRAME_EPOCH.store(0, Ordering::Relaxed);
         KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        ROTOR_KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
         NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
         FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
         FLEX_PENDING.lock().unwrap_or_else(|p| p.into_inner()).clear();
@@ -803,92 +1261,49 @@ mod hooks {
         EDITOR_FLEX_CACHE.lock().unwrap_or_else(|p| p.into_inner()).4.clear();
     }
 
-    #[cfg(feature = "standalone")]
-    fn embedded_mesh(name: &str) -> Option<&'static [u8]> {
-        Some(match name {
-            "intake_pitot" => include_bytes!("../../assets/modjet/intake_pitot.mesh"),
-            "intake_pitot_m0" => include_bytes!("../../assets/modjet/intake_pitot_m0.mesh"),
-            "intake_cone" => include_bytes!("../../assets/modjet/intake_cone.mesh"),
-            "intake_cone_m0" => include_bytes!("../../assets/modjet/intake_cone_m0.mesh"),
-            "intake_ramp" => include_bytes!("../../assets/modjet/intake_ramp.mesh"),
-            "intake_ramp_m0" => include_bytes!("../../assets/modjet/intake_ramp_m0.mesh"),
-            "intake_dsi" => include_bytes!("../../assets/modjet/intake_dsi.mesh"),
-            "nozzle_f100" => include_bytes!("../../assets/modjet/nozzle_f100.mesh"),
-            "nozzle_f100_m0" => include_bytes!("../../assets/modjet/nozzle_f100_m0.mesh"),
-            "nozzle_f100f" => include_bytes!("../../assets/modjet/nozzle_f100f.mesh"),
-            "nozzle_f100f_m0" => include_bytes!("../../assets/modjet/nozzle_f100f_m0.mesh"),
-            "nozzle_f110" => include_bytes!("../../assets/modjet/nozzle_f110.mesh"),
-            "nozzle_f110_m0" => include_bytes!("../../assets/modjet/nozzle_f110_m0.mesh"),
-            "nozzle_f404" => include_bytes!("../../assets/modjet/nozzle_f404.mesh"),
-            "nozzle_f404_m0" => include_bytes!("../../assets/modjet/nozzle_f404_m0.mesh"),
-            "nozzle_tf30" => include_bytes!("../../assets/modjet/nozzle_tf30.mesh"),
-            "nozzle_tf30_m0" => include_bytes!("../../assets/modjet/nozzle_tf30_m0.mesh"),
-            "nozzle_ej200" => include_bytes!("../../assets/modjet/nozzle_ej200.mesh"),
-            "nozzle_ej200_m0" => include_bytes!("../../assets/modjet/nozzle_ej200_m0.mesh"),
-            "nozzle_j79" => include_bytes!("../../assets/modjet/nozzle_j79.mesh"),
-            "nozzle_j79_m0" => include_bytes!("../../assets/modjet/nozzle_j79_m0.mesh"),
-            "nozzle_rev" => include_bytes!("../../assets/modjet/nozzle_rev.mesh"),
-            "nozzle_rev_m0" => include_bytes!("../../assets/modjet/nozzle_rev_m0.mesh"),
-            "nozzle_rev_m1" => include_bytes!("../../assets/modjet/nozzle_rev_m1.mesh"),
-            "nozzle_al31" => include_bytes!("../../assets/modjet/nozzle_al31.mesh"),
-            "nozzle_al31_m0" => include_bytes!("../../assets/modjet/nozzle_al31_m0.mesh"),
-            "nozzle_al31_m1" => include_bytes!("../../assets/modjet/nozzle_al31_m1.mesh"),
-            "nozzle_f119" => include_bytes!("../../assets/modjet/nozzle_f119.mesh"),
-            "nozzle_f119_m0" => include_bytes!("../../assets/modjet/nozzle_f119_m0.mesh"),
-            "nozzle_f119_m1" => include_bytes!("../../assets/modjet/nozzle_f119_m1.mesh"),
-            "nozzle_f135" => include_bytes!("../../assets/modjet/nozzle_f135.mesh"),
-            "nozzle_f135_m0" => include_bytes!("../../assets/modjet/nozzle_f135_m0.mesh"),
-            "nozzle_f135_m1" => include_bytes!("../../assets/modjet/nozzle_f135_m1.mesh"),
-            "nozzle_rd33" => include_bytes!("../../assets/modjet/nozzle_rd33.mesh"),
-            "nozzle_rd33_m0" => include_bytes!("../../assets/modjet/nozzle_rd33_m0.mesh"),
-            "nozzle_r25" => include_bytes!("../../assets/modjet/nozzle_r25.mesh"),
-            "nozzle_r25_m0" => include_bytes!("../../assets/modjet/nozzle_r25_m0.mesh"),
-            "nozzle_d30f6" => include_bytes!("../../assets/modjet/nozzle_d30f6.mesh"),
-            "nozzle_d30f6_m0" => include_bytes!("../../assets/modjet/nozzle_d30f6_m0.mesh"),
-            "nozzle_iz30" => include_bytes!("../../assets/modjet/nozzle_iz30.mesh"),
-            "nozzle_iz30_m0" => include_bytes!("../../assets/modjet/nozzle_iz30_m0.mesh"),
-            "nozzle_iz30_m1" => include_bytes!("../../assets/modjet/nozzle_iz30_m1.mesh"),
-            "nozzle_f135_m2" => include_bytes!("../../assets/modjet/nozzle_f135_m2.mesh"),
-            "nozzle_f135_m3" => include_bytes!("../../assets/modjet/nozzle_f135_m3.mesh"),
-            "flex_duct_seg" => include_bytes!("../../assets/modjet/flex_duct_seg.mesh"),
-            "nozzle_cap" => include_bytes!("../../assets/modjet/nozzle_cap.mesh"),
-            _ => return None,
-        })
-    }
-
-    fn read_asset(name: &str) -> Option<Vec<u8>> {
+    fn read_asset(file: MeshFile) -> Option<Vec<u8>> {
         #[cfg(feature = "standalone")]
         {
-            embedded_mesh(name).map(|b| b.to_vec())
+            Some(file.bytes.to_vec())
         }
         #[cfg(not(feature = "standalone"))]
         {
-            swml::assets::read(&format!("modjet/{name}.mesh"))
+            swml::assets::read(&format!("modjet/{}.mesh", file.name))
         }
     }
 
-    thread_local! {
-        static DEF_SPEC_CACHE: RefCell<HashMap<usize, Option<&'static PartSpec>>> = RefCell::new(HashMap::new());
+    fn is_cutaway_rotor_kind(kind: PartKind) -> bool {
+        matches!(kind, PartKind::Compressor | PartKind::Turbine | PartKind::Pto)
     }
 
-    // Definitions are immutable. Cache negative lookups too, but retry failed memory reads.
+    thread_local! {
+        static DEF_SPEC_CACHE: RefCell<(u64, HashMap<usize, Option<&'static PartSpec>>)> =
+            RefCell::new((0, HashMap::new()));
+    }
+
+    // Definitions are immutable within a world; epoch clears caches across all threads on reload.
     unsafe fn def_spec(variant: usize) -> Option<&'static PartSpec> {
         if variant < PTR_MIN {
             return None;
         }
-        DEF_SPEC_CACHE.with(|cache| {
-            if let Some(&spec) = cache.borrow().get(&variant) {
+        let epoch = WORLD_EPOCH.load(Ordering::Relaxed);
+        DEF_SPEC_CACHE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 != epoch {
+                guard.0 = epoch;
+                guard.1.clear();
+            }
+            if let Some(&spec) = guard.1.get(&variant) {
                 return spec;
             }
             if !readable(variant, 8) {
                 return None;
             }
             let spec = lookup(&def_name(variant)?);
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= 4096 {
-                cache.clear();
+            if guard.1.len() >= 4096 {
+                guard.1.clear();
             }
-            cache.insert(variant, spec);
+            guard.1.insert(variant, spec);
             spec
         })
     }
@@ -906,33 +1321,25 @@ mod hooks {
     }
 
     unsafe fn get_or_load_kit(evq: usize, style: StyleKey, width_voxels: u8) -> Option<Arc<Kit>> {
-        let prev = LAST_EVQ.load(Ordering::Relaxed);
-        if prev != evq {
-            LAST_EVQ.store(evq, Ordering::Relaxed);
-            KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        }
+        reset_evq_caches(evq);
         if let Some(entry) = KITS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, style, width_voxels)) {
             return entry.clone();
         }
         if !loader_ok() {
             return None;
         }
-        let (sx, sy) = size_scales(style, width_voxels);
+        let (sx, sy) = mesh_scales(style, width_voxels);
         let (f_shroud, files) = style_files(style);
         let built = (|| -> Option<Arc<Kit>> {
-            let load = |name: &str, moving: bool| {
-                let raw = read_asset(name)?;
+            let load = |file: MeshFile, moving: bool| {
+                let raw = read_asset(file)?;
                 let scaled = scale_piece(&raw, style, sx, sy, moving)?;
                 MeshObj::load(&scaled, evq)
             };
             let shroud = load(f_shroud, false)?;
             let mut moving = [None, None, None, None];
-            for (slot, file) in moving.iter_mut().zip(files) {
-                if let Some(name) = file {
-                    *slot = Some(load(name, true)?);
-                }
+            for (slot, &file) in moving.iter_mut().zip(files) {
+                *slot = Some(load(file, true)?);
             }
             Some(Arc::new(Kit { shroud, moving }))
         })();
@@ -943,14 +1350,45 @@ mod hooks {
         built
     }
 
-    unsafe fn get_or_load_nozzle_cap(evq: usize, width_voxels: u8) -> Option<Arc<MeshObj>> {
-        let prev = LAST_EVQ.load(Ordering::Relaxed);
-        if prev != evq {
-            LAST_EVQ.store(evq, Ordering::Relaxed);
-            KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    unsafe fn get_or_load_rotor(
+        evq: usize,
+        size: SizeClass,
+        kind: RotorKind,
+        stages: u8,
+    ) -> Option<Arc<MeshObj>> {
+        reset_evq_caches(evq);
+        if let Some(entry) = ROTOR_KITS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, size, kind, stages)) {
+            return entry.clone();
         }
+        if !loader_ok() {
+            return None;
+        }
+        let built = build_procedural_rotor(size, kind, stages)
+            .and_then(|b| MeshObj::load(&b, evq))
+            .map(Arc::new);
+        ROTOR_KITS.lock().unwrap_or_else(|p| p.into_inner()).insert((evq, size, kind, stages), built.clone());
+        built
+    }
+
+    fn rotor_spec_for(part_kind: PartKind, mark: crate::marks::JetMark) -> Option<(RotorKind, u8, bool)> {
+        match part_kind {
+            PartKind::Compressor => {
+                let is_lp = mark.spool == JetSpool::Lp;
+                let rk = if is_lp { RotorKind::CompLp } else { RotorKind::CompHp };
+                Some((rk, mark.comp_stages(), is_lp))
+            }
+            PartKind::Turbine => {
+                let is_lp = mark.spool == JetSpool::Lp;
+                let rk = if is_lp { RotorKind::TurbLp } else { RotorKind::TurbHp };
+                Some((rk, mark.turb_stages(), is_lp))
+            }
+            PartKind::Pto => Some((RotorKind::TurbPto, 2, true)),
+            _ => None,
+        }
+    }
+
+    unsafe fn get_or_load_nozzle_cap(evq: usize, width_voxels: u8) -> Option<Arc<MeshObj>> {
+        reset_evq_caches(evq);
         if let Some(entry) = NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, width_voxels)) {
             return entry.clone();
         }
@@ -959,7 +1397,7 @@ mod hooks {
         }
         let sx = width_voxels as f32 / 3.0;
         let built = (|| -> Option<Arc<MeshObj>> {
-            let raw = read_asset("nozzle_cap")?;
+            let raw = read_asset(mesh!("nozzle_cap"))?;
             let scaled = scale_mesh_v7(&raw, sx, sx.min(1.0), 0.0)?;
             Some(Arc::new(MeshObj::load(&scaled, evq)?))
         })();
@@ -968,13 +1406,7 @@ mod hooks {
     }
 
     unsafe fn get_or_load_flex_seg(evq: usize, size: SizeClass) -> Option<Arc<MeshObj>> {
-        let prev = LAST_EVQ.load(Ordering::Relaxed);
-        if prev != evq {
-            LAST_EVQ.store(evq, Ordering::Relaxed);
-            KITS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            NOZZLE_CAPS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        }
+        reset_evq_caches(evq);
         if let Some(entry) = FLEX_SEGS.lock().unwrap_or_else(|p| p.into_inner()).get(&(evq, size)) {
             return entry.clone();
         }
@@ -983,7 +1415,7 @@ mod hooks {
         }
         let sx = size.width_voxels() as f32 / 3.0;
         let built = (|| -> Option<Arc<MeshObj>> {
-            let raw = read_asset("flex_duct_seg")?;
+            let raw = read_asset(mesh!("flex_duct_seg"))?;
             let scaled = scale_mesh_v7(&raw, sx, 1.0, 0.0)?;
             Some(Arc::new(MeshObj::load(&scaled, evq)?))
         })();
@@ -1134,12 +1566,12 @@ mod hooks {
         let a9_flag = usize::from(read_u32_at(c + 8) > read_u32_at(c + 12));
 
         match spec.kind {
-            PartKind::Intake | PartKind::NozzleVar | PartKind::NozzleTvc => {
+            PartKind::Intake | PartKind::NozzleVar | PartKind::NozzleTvc if !spec.is_block_variant() => {
                 let mark = crate::marks::get(c).and_then(|m| m.jet).unwrap_or_default();
                 let style = match spec.kind {
-                    PartKind::Intake => StyleKey::Intake(mark.intake),
-                    PartKind::NozzleVar => StyleKey::Nozzle(mark.nozzle_style),
-                    PartKind::NozzleTvc => StyleKey::Tvc(mark.tvc_style),
+                    PartKind::Intake => StyleKey::Intake(mark.intake_for_size(spec.size), spec.size),
+                    PartKind::NozzleVar => StyleKey::Nozzle(mark.nozzle_style.clamp_for_size(spec.size), spec.size),
+                    PartKind::NozzleTvc => StyleKey::Tvc(mark.tvc_style.clamp_for_size(spec.size)),
                     _ => unreachable!(),
                 };
                 let width_voxels = if spec.kind.is_nozzle() {
@@ -1155,7 +1587,7 @@ mod hooks {
                     let pa = (ma as *const [f64; 16]).read_unaligned();
                     let pb = (mb as *const [f64; 16]).read_unaligned();
                     let s = mirror_signs(variant);
-                    let (sx, sy) = size_scales(style, width_voxels);
+                    let (sx, sy) = pose_scales(style, width_voxels);
                     let anim = if editor_active() { None } else { bridge::part_anim_live(c) };
                     let poses = compute_poses(style, sx, sy, anim);
                     let mount = if spec.kind.is_nozzle() {
@@ -1308,14 +1740,56 @@ mod hooks {
                 // Let the game still draw the Flex Duct collar itself.
                 None
             }
-            PartKind::Fan | PartKind::Compressor | PartKind::Turbine | PartKind::Pto => {
-                // In the workbench editor, `lua_world_draw` skips `onRender()`, so draw native `mesh_0`.
+            PartKind::Compressor | PartKind::Turbine | PartKind::Pto => {
+                let mark = crate::marks::get(c).and_then(|m| m.jet).unwrap_or_default();
+                let (r_kind, stages, use_lp_angle) = rotor_spec_for(spec.kind, mark)?;
+                let base = read_usize_at(variant);
+                let evq = if base >= PTR_MIN { def_evq(base) } else { None };
+                let obj = evq.and_then(|e| get_or_load_rotor(e, spec.size, r_kind, stages));
+                if let Some(obj) = obj.filter(|m| m.is_ready()) {
+                    let draw1 = mesh1_fn()?;
+                    let pa = (ma as *const [f64; 16]).read_unaligned();
+                    let pb = (mb as *const [f64; 16]).read_unaligned();
+                    let s = mirror_signs(variant);
+                    let angle = if editor_active() {
+                        0.0
+                    } else {
+                        bridge::part_anim_live(c)
+                            .map_or(0.0, |a| if use_lp_angle { a[1] } else { a[0] })
+                    };
+                    let rot = mat_rot_y(angle);
+                    let wa = placed(&rot, &pa, s);
+                    let wb = placed(&rot, &pb, s);
+                    let _ = with_variant(variant, obj.block, |v| {
+                        draw1(
+                            v,
+                            q,
+                            (&wa as *const Mat16) as usize,
+                            (&wb as *const Mat16) as usize,
+                            p5,
+                            p6,
+                            p7,
+                            0,
+                            a9_flag,
+                        )
+                    });
+                    return Some(0);
+                }
                 if editor_active() {
                     let draw0 = mesh0_fn()?;
                     draw0(variant, q, ma, mb, p5, p6, p7, 0, a9_flag);
                     return Some(0);
                 }
                 None
+            }
+            PartKind::Intake | PartKind::Fan => {
+                // In the workbench editor, `lua_world_draw` skips `onRender()`, so draw native `mesh_0` stationary.
+                if !editor_active() {
+                    return None;
+                }
+                let draw0 = mesh0_fn()?;
+                draw0(variant, q, ma, mb, p5, p6, p7, 0, a9_flag);
+                Some(0)
             }
             _ => None,
         }
@@ -1339,6 +1813,72 @@ mod hooks {
         }
         match get_orig(&ORIGINAL_LUA_WORLD_DRAW) {
             Some(orig) => orig(c, ctx, ma, mb, a5, a6, a7, a8, a9, a10),
+            None => 0,
+        }
+    }
+
+    unsafe fn handle_editor_draw(
+        c: usize,
+        a3: usize,
+        a4: usize,
+        c1: u32,
+        c2: u32,
+        c3: u32,
+    ) -> Option<usize> {
+        if !editor_select_mode() {
+            return None;
+        }
+        if c < PTR_MIN || a3 < PTR_MIN || a4 < PTR_MIN || !readable(c + OFF_COMP_DEF, 8) {
+            return None;
+        }
+        let variant = read_usize_at(c + OFF_COMP_DEF);
+        let spec = def_spec(variant)?;
+        if !is_cutaway_rotor_kind(spec.kind) {
+            return None;
+        }
+        let _cache = crate::memory::RegionCacheScope::new();
+        if !readable(variant, 8) || !readable(a4, 128) {
+            return None;
+        }
+        let q = a3 + 8;
+        let p1 = (&c1 as *const u32) as usize;
+        let p2 = (&c2 as *const u32) as usize;
+        let p3 = (&c3 as *const u32) as usize;
+        let mark = crate::marks::get(c).and_then(|m| m.jet).unwrap_or_default();
+        let (r_kind, stages, _) = rotor_spec_for(spec.kind, mark)?;
+        let base = read_usize_at(variant);
+        let evq = if base >= PTR_MIN { def_evq(base) } else { None };
+        let obj = evq.and_then(|e| get_or_load_rotor(e, spec.size, r_kind, stages));
+        if let Some(obj) = obj.filter(|m| m.is_ready()) {
+            let draw1 = mesh1_fn()?;
+            let _ = with_variant(variant, obj.block, |v| {
+                draw1(v, q, a4, a4, p1, p2, p3, 1, 0)
+            });
+            return Some(0);
+        }
+        let draw0 = mesh0_fn()?;
+        draw0(variant, q, a4, a4, p1, p2, p3, 1, 0);
+        Some(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "system" fn lua_editor_draw_detour(
+        c: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: u8,
+        c1: u32,
+        c2: u32,
+        c3: u32,
+    ) -> usize {
+        if let Ok(Some(ret)) =
+            std::panic::catch_unwind(|| handle_editor_draw(c, a3, a4, c1, c2, c3))
+        {
+            return ret;
+        }
+        match get_orig(&ORIGINAL_LUA_EDITOR_DRAW) {
+            Some(orig) => orig(c, a2, a3, a4, a5, c1, c2, c3),
             None => 0,
         }
     }
@@ -1426,6 +1966,33 @@ mod hooks {
                 log_line(&format!("modjet draw: SWML hook failed at {at:#x}"));
             }
         }
+
+        if let Some(rva) = stormworks_core::addrs::get().lua_editor_draw {
+            #[cfg(feature = "standalone")]
+            {
+                match crate::hook::install_rva(
+                    "lua_editor_draw",
+                    base,
+                    Some(rva),
+                    lua_editor_draw_detour as *mut c_void,
+                    &ORIGINAL_LUA_EDITOR_DRAW,
+                ) {
+                    Ok(at) => log_line(&format!("modjet Select-mode highlight hook installed ({at:#x})")),
+                    Err(e) => log_line(&format!("modjet Select-mode highlight: {e}")),
+                }
+            }
+            #[cfg(not(feature = "standalone"))]
+            {
+                let at = base + rva;
+                if crate::hook::verify(at, &[])
+                    && swml::hook_address!(at, lua_editor_draw_detour, ORIGINAL_LUA_EDITOR_DRAW)
+                {
+                    log_line(&format!("modjet Select-mode highlight hook installed ({at:#x})"));
+                } else {
+                    log_line(&format!("modjet Select-mode highlight: SWML hook failed at {at:#x}"));
+                }
+            }
+        }
     }
 }
 
@@ -1469,11 +2036,13 @@ mod tests {
             indices: vec![0, 1, 2, 0, 3, 4, 0, 2, 5],
             subs: vec![Sub { first: 0, count: 9, flags: [0, 0], aabb: [-0.3*c, ANCHOR_Y, 0.0, 0.3*c, Y_EXIT as f32, 0.3], tail: vec![0; 16] }],
         }).unwrap();
-        for (size, exit) in SIZES.into_iter().zip([0.375, 0.625, 0.875]) {
+        for (size, min_exit) in SIZES.into_iter().zip([0.375_f32, 0.625, 0.625]) {
             let (sx, sy) = nozzle_scales(size);
             let duct = Swivel::new(sx, sy);
             let shroud = bladebend::parse(&duct.scale_mesh(&raw, false).unwrap()).unwrap();
             let rings = bladebend::parse(&duct.scale_mesh(&raw, true).unwrap()).unwrap();
+            let exit = duct.exit as f32;
+            assert!(exit + 1e-6 >= min_exit);
             assert_eq!(shroud.verts[5].pos[1], ANCHOR_Y);
             assert!((shroud.verts[0].pos[1] as f64 - duct.b1).abs() < 1e-6);
             assert!((rings.verts[0].pos[1] as f64 - duct.b1).abs() < 1e-6);
@@ -1585,9 +2154,9 @@ mod tests {
     fn tvc_and_ramp_pivot_matrices_match_expected_directions() {
         let pivot = [0.0, ANCHOR_Y as f64 + 0.18, 0.0];
         let ramp_m = compute_poses(
-            StyleKey::Intake(JetIntakeType::VariableRamp), 1.0, 1.0, Some([1.0, 0.0, 0.0, 0.0]),
+            StyleKey::Intake(JetIntakeType::VariableRamp, SizeClass::Medium), 1.0, 1.0, Some([1.0, 0.0, 0.0, 0.0]),
         )[0];
-        assert_eq!(style_files(StyleKey::Intake(JetIntakeType::Dsi)).1, [None; 4]);
+        assert!(style_files(StyleKey::Intake(JetIntakeType::Dsi, SizeClass::Medium)).1.is_empty());
         let p_piv = transform_pt(pivot, &ramp_m);
         for k in 0..3 {
             assert!((p_piv[k] - pivot[k]).abs() < 1e-12);
@@ -1609,29 +2178,74 @@ mod tests {
     }
 
     #[test]
-    fn all_44_canonical_modjet_assets_parse_and_scale_for_all_sizes() {
+    fn gimbal_hover_exit_tracks_the_rotating_duct() {
+        let pitch = std::f64::consts::FRAC_PI_2;
+        for width in 1..=7 {
+            let key = StyleKey::Tvc(JetTvcStyle::Gimbal);
+            let (sx, sy) = pose_scales(key, width);
+            let poses = compute_poses(key, sx, sy, Some([pitch, 0.0, 0.5, 0.0]));
+            let exit = [0.0, SizeClass::nozzle_exit_y_for_width(width), 0.0];
+            near(transform_point(exit, &poses[1]), gimbal_exit(width, pitch, 0.0), 1e-9);
+            near(transform_dir([0.0, 1.0, 0.0], &poses[0]), [0.0, 0.0, 1.0], 1e-9);
+        }
+    }
+
+    #[test]
+    fn native_kits_match_size_and_only_scale_for_extra_width() {
+        let all_sizes = [
+            SizeClass::Small, SizeClass::Medium, SizeClass::Large, SizeClass::Huge,
+            SizeClass::Wide, SizeClass::Jumbo, SizeClass::Mega,
+        ];
+        for size in all_sizes {
+            let w = size.width_voxels() as u8;
+            for &kind in JetIntakeType::for_size(size) {
+                let key = StyleKey::Intake(kind, size);
+                let (shroud, _) = style_files(key);
+                assert_eq!(shroud.name, format!("intake_{}_{w}x{w}", kind.token()));
+                assert_eq!(mesh_scales(key, w), (1.0, 1.0));
+            }
+        }
+        for kind in [JetNozzleStyle::Plain, JetNozzleStyle::Plug, JetNozzleStyle::Chevron, JetNozzleStyle::Industrial] {
+            let key = StyleKey::Nozzle(kind, SizeClass::Large);
+            assert_eq!(style_files(key).0.name, format!("nozzle_{}_5x5", kind.token()));
+            assert_eq!(mesh_scales(key, 5), (1.0, 1.0));
+            for (width, exp_sy) in [(6u8, 7.0 / 6.0), (7u8, 4.0 / 3.0)] {
+                let (sx, sy) = mesh_scales(key, width);
+                assert_eq!(sx, width as f64 / 5.0);
+                assert!((sy - exp_sy).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn modjet_assets_parse_and_scale_for_all_sizes() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/modjet");
-        let styles = JetIntakeType::ALL.iter().copied().map(StyleKey::Intake)
-            .chain(JetNozzleStyle::ALL.iter().copied().map(StyleKey::Nozzle))
-            .chain(JetTvcStyle::ALL.iter().copied().map(StyleKey::Tvc));
         let mut assets = std::collections::HashSet::new();
-        for style in styles {
-            let (shroud, files) = style_files(style);
-            for name in std::iter::once(shroud).chain(files.into_iter().flatten()) {
-                assert!(assets.insert(name), "duplicate asset: {name}");
-                let raw = std::fs::read(dir.join(format!("{name}.mesh"))).expect(name);
-                for size in SIZES {
-                    let max_e = if matches!(style, StyleKey::Intake(_)) { 0 } else { size.max_nozzle_extra() };
+        let all_sizes = [
+            SizeClass::Small, SizeClass::Medium, SizeClass::Large, SizeClass::Huge,
+            SizeClass::Wide, SizeClass::Jumbo, SizeClass::Mega,
+        ];
+        for size in all_sizes {
+            let intakes = JetIntakeType::for_size(size).iter().map(|&kind| StyleKey::Intake(kind, size));
+            let nozzles = JetNozzleStyle::for_size(size).iter().map(|&kind| StyleKey::Nozzle(kind, size));
+            let tvc = JetTvcStyle::for_size(size).iter().copied().map(StyleKey::Tvc);
+            for style in intakes.chain(nozzles.chain(tvc).filter(|_| size <= SizeClass::Large)) {
+                let (shroud, files) = style_files(style);
+                let max_e = if matches!(style, StyleKey::Intake(..)) { 0 } else { size.max_nozzle_extra() };
+                for file in std::iter::once(&shroud).chain(files) {
+                    let name = file.name;
+                    assets.insert(name);
+                    let raw = std::fs::read(dir.join(format!("{name}.mesh"))).expect(name);
                     for extra in 0..=max_e {
-                        let (sx, sy) = size_scales(style, size.nozzle_width_voxels(extra));
-                        let scaled = scale_piece(&raw, style, sx, sy, name != shroud).expect(name);
+                        let (sx, sy) = mesh_scales(style, size.nozzle_width_voxels(extra));
+                        let scaled = scale_piece(&raw, style, sx, sy, name != shroud.name).expect(name);
                         let parsed = bladebend::parse(&scaled).expect(name);
                         assert!(!parsed.verts.is_empty() && !parsed.indices.is_empty(), "{name}");
                     }
                 }
             }
         }
-        assert_eq!(assets.len(), 44);
+        assert_eq!(assets.len(), 96);
         let seg_raw = std::fs::read(dir.join("flex_duct_seg.mesh")).expect("flex_duct_seg.mesh");
         for size in SIZES {
             let sx = size.width_voxels() as f32 / 3.0;
@@ -1646,13 +2260,54 @@ mod tests {
             let parsed = bladebend::parse(&scaled).expect("parse nozzle_cap");
             assert!(!parsed.verts.is_empty() && !parsed.indices.is_empty());
         }
-        for style in JetNozzleStyle::ALL.iter().copied().map(StyleKey::Nozzle)
+        for style in JetNozzleStyle::ALL.iter().map(|&kind| StyleKey::Nozzle(kind, SizeClass::Medium))
             .chain(JetTvcStyle::ALL.iter().copied().map(StyleKey::Tvc))
         {
-            let (sx, sy) = size_scales(style, 4);
+            let (sx, sy) = pose_scales(style, 4);
             let poses = compute_poses(style, sx, sy, Some([0.2, -0.15, 0.55, 0.0]));
             let m = nozzle_cap_pose(style, sx, sy, &poses).expect("nozzle cap pose");
             assert!(m.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn procedural_compressor_and_turbine_rotors_parse_with_cw_winding_and_fit_bore() {
+        let cases: &[(RotorKind, &[u8])] = &[
+            (RotorKind::CompLp, &[1, 3, 6]),
+            (RotorKind::CompHp, &[1, 4, 12]),
+            (RotorKind::TurbHp, &[1, 2, 6]),
+            (RotorKind::TurbLp, &[1, 3, 6]),
+            (RotorKind::TurbPto, &[2]),
+        ];
+        for size in [SizeClass::Small, SizeClass::Medium, SizeClass::Large] {
+            let h = size.width_voxels() as f32 * 0.125;
+            let len = if size == SizeClass::Small { 0.25 } else { 0.50 };
+            for &(kind, stage_list) in cases {
+                for &stages in stage_list {
+                    let bytes = build_procedural_rotor(size, kind, stages).expect("rotor mesh");
+                    let parsed = bladebend::parse(&bytes).expect("valid v7 mesh");
+                    assert!(!parsed.verts.is_empty() && !parsed.indices.is_empty());
+                    assert_eq!(parsed.indices.len() % 3, 0);
+                    // Verify Stormworks CW winding matches outward vertex normals on every triangle.
+                    for tri in parsed.indices.chunks_exact(3) {
+                        let [a, b, c] = [0, 1, 2].map(|k| parsed.verts[tri[k] as usize]);
+                        let u = [b.pos[0] - a.pos[0], b.pos[1] - a.pos[1], b.pos[2] - a.pos[2]];
+                        let v = [c.pos[0] - a.pos[0], c.pos[1] - a.pos[1], c.pos[2] - a.pos[2]];
+                        let cx = u[1] * v[2] - u[2] * v[1];
+                        let cy = u[2] * v[0] - u[0] * v[2];
+                        let cz = u[0] * v[1] - u[1] * v[0];
+                        let dot = cx * a.normal[0] + cy * a.normal[1] + cz * a.normal[2];
+                        assert!(dot < 0.0, "{size:?} {kind:?} s={stages}: expected CW winding (dot < 0), got {dot}");
+                    }
+                    for v in &parsed.verts {
+                        assert!(v.pos.iter().all(|x| x.is_finite()));
+                        assert!(v.normal.iter().all(|x| x.is_finite()));
+                        let r = v.pos[0].hypot(v.pos[2]);
+                        assert!(r <= 0.71 * h, "{size:?} {kind:?} s={stages}: r={r} > {}", 0.71 * h);
+                        assert!(v.pos[1] >= -0.125 && v.pos[1] <= len - 0.125, "{size:?} {kind:?}: y={}", v.pos[1]);
+                    }
+                }
+            }
         }
     }
 

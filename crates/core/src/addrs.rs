@@ -38,6 +38,7 @@ pub struct Resolved {
     pub rcs_tick: Option<usize>,
     pub wheel_tick: Option<usize>,
     pub connector_vtable: Option<usize>,
+    pub lua_editor_draw: Option<usize>,
 
     // Core / flight / render / physics functions
     pub editor_render_scene: Option<usize>,
@@ -400,6 +401,8 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
     let vt_wheel = pe.find_vtable(b".?AUc_scene_vehicle_component_wheel_advanced@@", 0);
     r.wheel_tick = record("wheel_tick", vt_wheel.and_then(|v| pe.vtable_slot(v, 105)));
     r.connector_vtable = record("connector_vtable", pe.find_vtable(b".?AUc_scene_vehicle_component_connector@@", 0));
+    let vt_lua = pe.find_vtable(b".?AUc_scene_vehicle_component_lua@@", 0);
+    r.lua_editor_draw = record("lua_editor_draw", vt_lua.and_then(|v| pe.vtable_slot(v, 87)));
     // The screen Lua initializer registers its tables with the same string and table helpers.
     let lua_screen_init = pe.find_vtable(b".?AUc_microprocessor_lua_script@@", 0).and_then(|v| pe.vtable_slot(v, 3));
 
@@ -863,6 +866,7 @@ mod tests {
             assert_eq!(r.chooser_cat_layout, Some(0x6718f0));
             assert_eq!(r.chooser_sort_layout, Some(0x671370));
             assert_eq!(r.lua_world_draw, Some(0x39e1e0));
+            assert_eq!(r.lua_editor_draw, Some(0x38f3b0));
             assert!(r.editor_rope_compat.is_some());
             return;
         }
@@ -921,6 +925,7 @@ mod tests {
         assert_eq!(r.lua_string_fill, Some(0xa50460));
         assert_eq!(r.lua_register_table, Some(0x244f80));
         assert_eq!(r.lua_world_draw, Some(0x33a300));
+        assert_eq!(r.lua_editor_draw, Some(0x32b4b0));
         assert_eq!(r.editor_rope_compat, Some(0x51f630));
     }
 }

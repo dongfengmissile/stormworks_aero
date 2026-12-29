@@ -5,6 +5,7 @@
 pub use stormworks_core::marks::GEN;
 use stormworks_core::marks as raw;
 
+use crate::modjet::catalog::SizeClass;
 use crate::physics::model::{Designations, Switches};
 use crate::physics::prop::Hub;
 use crate::vehicle::Comp;
@@ -206,11 +207,22 @@ pub const BLADE_WIDTH_RANGE: (f32, f32) = (0.25, 2.0);
 
 choice! {
     /// Modular jet intake aerodynamic & visual style (`aj_intake_*`).
-    JetIntakeType { Pitot = "pitot", "Pitot"; ShockCone = "cone", "Shock Cone"; VariableRamp = "ramp", "Variable Ramp"; Dsi = "dsi", "DSI"; }
+    JetIntakeType {
+        Pitot = "pitot", "Pitot";
+        ShockCone = "cone", "Shock Cone";
+        VariableRamp = "ramp", "Variable Ramp";
+        Dsi = "dsi", "DSI";
+        Airliner = "airliner", "Airliner Lip";
+        Industrial = "industrial", "Industrial Bellmouth";
+    }
 }
 choice! {
     /// Selectable exhaust nozzle visual/functional style (`aj_nozzle_var_*`).
     JetNozzleStyle {
+        Plain = "plain", "Plain Convergent";
+        Plug = "plug", "Concentric Core + Plug";
+        Chevron = "chevron", "Chevron Cowl";
+        Industrial = "industrial", "Industrial Exhaust";
         F100 = "f100", "P&W F100 (Bare)";
         F100Feathered = "f100f", "P&W F100 (Feathered)";
         F110 = "f110", "GE F110";
@@ -218,7 +230,6 @@ choice! {
         Tf30 = "tf30", "P&W TF30";
         Ej200 = "ej200", "Eurojet EJ200";
         J79 = "j79", "GE J79";
-        Reverser = "rev", "Turbofan Reverser";
         Rd33 = "rd33", "Klimov RD-33";
         R25 = "r25", "Tumansky R-25 / R-13";
         D30f6 = "d30f6", "Soloviev D-30F6";
@@ -231,18 +242,52 @@ choice! {
         F119 = "f119", "P&W F119 (2D)";
         F135 = "f135", "P&W F135 (Stealth)";
         Iz30 = "iz30", "AL-41F1S / Izdeliye 30 (3D)";
+        Gimbal = "gimbal", "Industrial Gimbal";
     }
 }
 
-impl JetNozzleStyle {
-    pub const fn has_reverser(self) -> bool {
-        matches!(self, JetNozzleStyle::Reverser)
-    }
+macro_rules! sized_styles {
+    ($style:ident, $($size:ident => [$($choice:ident),+]),+) => {
+        impl $style {
+            pub const fn for_size(size: SizeClass) -> &'static [Self] {
+                match size {
+                    $(SizeClass::$size => &[$(Self::$choice),+],)+
+                    _ => Self::ALL,
+                }
+            }
 
-    pub const fn default_mode(self) -> JetNozzleMode {
+            pub fn clamp_for_size(self, size: SizeClass) -> Self {
+                let styles = Self::for_size(size);
+                if styles.contains(&self) { self } else { styles[0] }
+            }
+        }
+    };
+}
+
+sized_styles!(JetIntakeType,
+    Small => [Pitot, Airliner, Industrial],
+    Huge => [Airliner, Industrial, Pitot],
+    Wide => [Airliner, Industrial, Pitot],
+    Jumbo => [Airliner, Industrial, Pitot],
+    Mega => [Airliner, Industrial, Pitot]
+);
+sized_styles!(JetNozzleStyle, Small => [Plain, Plug, Industrial]);
+sized_styles!(JetTvcStyle, Small => [Gimbal]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JetNozzleMode {
+    VariableCd,
+    Convergent,
+    Turboshaft,
+}
+
+impl JetNozzleStyle {
+    pub const fn mode(self) -> JetNozzleMode {
         match self {
-            JetNozzleStyle::Reverser => JetNozzleMode::Convergent,
-            _ => JetNozzleMode::VariableCd,
+            Self::Plain | Self::Plug | Self::Chevron => JetNozzleMode::Convergent,
+            Self::Industrial => JetNozzleMode::Turboshaft,
+            Self::F100 | Self::F100Feathered | Self::F110 | Self::F404 | Self::Tf30
+            | Self::Ej200 | Self::J79 | Self::Rd33 | Self::R25 | Self::D30f6 => JetNozzleMode::VariableCd,
         }
     }
 }
@@ -253,14 +298,14 @@ impl JetTvcStyle {
     }
 
     pub const fn allow_vtol(self) -> bool {
-        matches!(self, JetTvcStyle::F135)
+        matches!(self, Self::F135 | Self::Gimbal)
     }
 
     pub const fn default_vec_mode(self) -> JetVectorMode {
         match self {
             JetTvcStyle::Al31 | JetTvcStyle::Iz30 => JetVectorMode::Full3D,
             JetTvcStyle::F119 => JetVectorMode::Pitch2D,
-            JetTvcStyle::F135 => JetVectorMode::Vtol90,
+            JetTvcStyle::F135 | JetTvcStyle::Gimbal => JetVectorMode::Vtol90,
         }
     }
 }
@@ -268,21 +313,28 @@ choice! {
     /// Compressor / turbine drive shaft assignment.
     JetSpool { Hp = "hp", "Core Shaft"; Lp = "lp", "Fan Shaft"; }
 }
+impl JetSpool {
+    pub fn comp_label(self) -> &'static str {
+        match self {
+            JetSpool::Hp => "High Pressure",
+            JetSpool::Lp => "Low Pressure",
+        }
+    }
+}
 choice! {
     /// Afterburner exhaust flame colour palette.
     JetPlumeStyle { FighterBlue = "blue", "Fighter Blue"; BrightAmber = "amber", "Bright Amber"; LowVis = "lowvis", "Low-Vis"; WhiteBlue = "whiteblue", "Ice White-Blue"; }
-}
-choice! {
-    /// Variable exhaust nozzle operating mode.
-    JetNozzleMode { VariableCd = "varcd", "Supersonic"; Convergent = "conv", "Subsonic"; Reverser = "rev", "Thrust Reverser"; Turboshaft = "shaft", "Turboshaft Exhaust"; }
 }
 choice! {
     /// Thrust-vectoring nozzle gimbal mode.
     JetVectorMode { Pitch2D = "2d", "Pitch Only"; Full3D = "3d", "Pitch + Yaw"; Vtol90 = "vtol", "VTOL Hover (90 deg)"; }
 }
 
-pub const JET_BPR_RANGE: (f32, f32) = (0.3, 10.0);
-pub const JET_COMP_PR_RANGE: (f32, f32) = (1.5, 4.0);
+pub const JET_BPR_RANGE: (f32, f32) = (0.3, 3.0);
+pub const JET_HP_STAGES_RANGE: (u8, u8) = (1, 12);
+pub const JET_LP_STAGES_RANGE: (u8, u8) = (1, 6);
+pub const JET_TURB_STAGES_RANGE: (u8, u8) = (1, 6);
+pub const JET_STAGE_PR_RANGE: (f32, f32) = (1.15, 1.45);
 pub const JET_SPOOL_RATE_RANGE: (f32, f32) = (0.5, 2.0);
 pub const JET_PLUME_SCALE_RANGE: (f32, f32) = (0.5, 1.75);
 pub const JET_FUEL_TRIM_RANGE: (f32, f32) = (0.7, 1.3);
@@ -297,12 +349,18 @@ pub const JET_NOZZLE_CANT_RANGE: (f32, f32) = (-15.0, 15.0);
 /// Per-component Select-menu settings for modular jet parts (`aj_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JetMark {
-    /// Intake style (`aj_intake_*`).
-    pub intake: JetIntakeType,
-    /// Fan bypass ratio in tenths (`3..=100` -> `0.3..=10.0`).
+    /// None selects the first allowed style for this intake's size.
+    pub intake: Option<JetIntakeType>,
+    /// Internal fan bypass ratio in tenths (`3..=30` -> `0.3..=3.0`); ignored when fan > core.
     pub bpr_x10: u16,
+    /// Compressor type / turbine shaft assignment (`Hp` High Pressure / Core Shaft, `Lp` Low Pressure / Fan Shaft).
     pub spool: JetSpool,
-    pub comp_pr_x10: u16,
+    /// Axial stages on this compressor block (`1..=12` HP, `1..=6` LP, default `4`).
+    pub comp_stages: u8,
+    /// Axial stages on this turbine block (`1..=6`, default `2`).
+    pub turb_stages: u8,
+    /// Per-stage compressor pressure ratio in hundredths (`115..=145` -> `1.15..=1.45`).
+    pub stage_pr_x100: u16,
     /// Combustor fuel trim in hundredths (`70..=130` -> `0.70..=1.30`).
     pub fuel_trim_x100: u16,
     pub spool_rate_x100: u16,
@@ -318,8 +376,6 @@ pub struct JetMark {
     pub nozzle_style: JetNozzleStyle,
     /// Vectoring nozzle style (`aj_nozzle_tvc_*`).
     pub tvc_style: JetTvcStyle,
-    /// Nozzle mode override (`None` uses the chosen nozzle style's default).
-    pub nozzle_mode: Option<JetNozzleMode>,
     /// TVC vector mode override (`None` uses the chosen TVC style's default).
     pub vec_mode: Option<JetVectorMode>,
     /// Max thrust-vectoring deflection angle in degrees (`10..=25`).
@@ -342,10 +398,12 @@ pub struct JetMark {
 impl Default for JetMark {
     fn default() -> Self {
         Self {
-            intake: JetIntakeType::Pitot,
-            bpr_x10: 30,
+            intake: None,
+            bpr_x10: 10,
             spool: JetSpool::Hp,
-            comp_pr_x10: 22,
+            comp_stages: 4,
+            turb_stages: 2,
+            stage_pr_x100: 126,
             spool_rate_x100: 100,
             fuel_trim_x100: 100,
             gear_x100: 100,
@@ -353,9 +411,8 @@ impl Default for JetMark {
             reheat_x100: 160,
             plume: JetPlumeStyle::FighterBlue,
             plume_scale_x100: 100,
-            nozzle_style: JetNozzleStyle::F100,
+            nozzle_style: JetNozzleStyle::Plain,
             tvc_style: JetTvcStyle::Al31,
-            nozzle_mode: None,
             vec_mode: None,
             max_angle: 20,
             nozzle_size_extra: 0,
@@ -371,17 +428,46 @@ impl Default for JetMark {
 }
 
 impl JetMark {
+    pub fn intake_for_size(self, size: SizeClass) -> JetIntakeType {
+        self.intake.map_or(JetIntakeType::for_size(size)[0], |style| style.clamp_for_size(size))
+    }
+
     pub fn bpr(self) -> f32 {
         self.bpr_x10 as f32 / 10.0
     }
     pub fn set_bpr(&mut self, v: f32) {
         self.bpr_x10 = (v.clamp(JET_BPR_RANGE.0, JET_BPR_RANGE.1) * 10.0).round() as u16;
     }
-    pub fn comp_pr(self) -> f32 {
-        self.comp_pr_x10 as f32 / 10.0
+    pub fn comp_stages_range(self) -> (u8, u8) {
+        match self.spool {
+            JetSpool::Hp => JET_HP_STAGES_RANGE,
+            JetSpool::Lp => JET_LP_STAGES_RANGE,
+        }
     }
-    pub fn set_comp_pr(&mut self, v: f32) {
-        self.comp_pr_x10 = (v.clamp(JET_COMP_PR_RANGE.0, JET_COMP_PR_RANGE.1) * 10.0).round() as u16;
+    pub fn comp_stages(self) -> u8 {
+        let (lo, hi) = self.comp_stages_range();
+        self.comp_stages.clamp(lo, hi)
+    }
+    pub fn set_comp_stages(&mut self, v: f32) {
+        let (lo, hi) = self.comp_stages_range();
+        self.comp_stages = (v.round() as i32).clamp(lo as i32, hi as i32) as u8;
+    }
+    pub fn set_comp_spool(&mut self, spool: JetSpool) {
+        self.spool = spool;
+        self.comp_stages = self.comp_stages();
+    }
+    pub fn turb_stages(self) -> u8 {
+        self.turb_stages.clamp(JET_TURB_STAGES_RANGE.0, JET_TURB_STAGES_RANGE.1)
+    }
+    pub fn set_turb_stages(&mut self, v: f32) {
+        let (lo, hi) = JET_TURB_STAGES_RANGE;
+        self.turb_stages = (v.round() as i32).clamp(lo as i32, hi as i32) as u8;
+    }
+    pub fn stage_pr(self) -> f32 {
+        self.stage_pr_x100 as f32 / 100.0
+    }
+    pub fn set_stage_pr(&mut self, v: f32) {
+        self.stage_pr_x100 = (v.clamp(JET_STAGE_PR_RANGE.0, JET_STAGE_PR_RANGE.1) * 100.0).round() as u16;
     }
     pub fn spool_rate(self) -> f32 {
         self.spool_rate_x100 as f32 / 100.0
@@ -478,8 +564,8 @@ impl JetMark {
 
     fn tokens(&self, t: &mut Vec<String>) {
         let d = JetMark::default();
-        if self.intake != d.intake {
-            t.push(format!("ji:{}", self.intake.token()));
+        if let Some(intake) = self.intake {
+            t.push(format!("ji:{}", intake.token()));
         }
         if self.bpr_x10 != d.bpr_x10 {
             t.push(format!("jb:{:.1}", self.bpr()));
@@ -487,8 +573,14 @@ impl JetMark {
         if self.spool != d.spool {
             t.push(format!("jsp:{}", self.spool.token()));
         }
-        if self.comp_pr_x10 != d.comp_pr_x10 {
-            t.push(format!("jcr:{:.1}", self.comp_pr()));
+        if self.comp_stages != d.comp_stages {
+            t.push(format!("jcs:{}", self.comp_stages()));
+        }
+        if self.turb_stages != d.turb_stages {
+            t.push(format!("jtb:{}", self.turb_stages()));
+        }
+        if self.stage_pr_x100 != d.stage_pr_x100 {
+            t.push(format!("jsl:{:.2}", self.stage_pr()));
         }
         if self.spool_rate_x100 != d.spool_rate_x100 {
             t.push(format!("jsr:{:.1}", self.spool_rate()));
@@ -516,9 +608,6 @@ impl JetMark {
         }
         if self.tvc_style != d.tvc_style {
             t.push(format!("jts:{}", self.tvc_style.token()));
-        }
-        if let Some(nm) = self.nozzle_mode {
-            t.push(format!("jnm:{}", nm.token()));
         }
         if let Some(vm) = self.vec_mode {
             t.push(format!("jvm:{}", vm.token()));
@@ -555,14 +644,38 @@ impl JetMark {
     fn parse_token(&mut self, k: &str, v: Option<&str>) -> bool {
         let f = |s: &str| s.parse::<f32>().ok().filter(|x| x.is_finite());
         match (k, v) {
-            // Silently drop retired FADEC and auto-area tokens from older saves.
-            ("jc" | "jac", Some(_)) => {}
-            ("ji", Some(v)) if JetIntakeType::parse(v).is_some() => self.intake = JetIntakeType::parse(v).unwrap_or_default(),
+            // Drop retired FADEC, auto-area and nozzle override tokens from older saves.
+            ("jc" | "jac", Some(_)) | ("jnm", _) => {}
+            ("ji", Some(v)) if JetIntakeType::parse(v).is_some() => self.intake = JetIntakeType::parse(v),
             ("jb", Some(v)) if f(v).is_some() => self.set_bpr(f(v).unwrap()),
             ("jsp", Some(v)) if JetSpool::parse(v).is_some() => self.spool = JetSpool::parse(v).unwrap_or_default(),
-            ("jpr", Some("std")) => self.comp_pr_x10 = 22,
-            ("jpr", Some("hipr")) => self.comp_pr_x10 = 28,
-            ("jcr", Some(v)) if f(v).is_some() => self.set_comp_pr(f(v).unwrap()),
+            ("jcs", Some(v)) if f(v).is_some() => {
+                self.comp_stages = (f(v).unwrap().round() as i32)
+                    .clamp(JET_HP_STAGES_RANGE.0 as i32, JET_HP_STAGES_RANGE.1 as i32) as u8;
+            }
+            ("jtb", Some(v)) if f(v).is_some() => self.set_turb_stages(f(v).unwrap()),
+            // Legacy split-stage compressor tokens upgrade cleanly to single-type stages.
+            ("jhs", Some(v)) if f(v).is_some() => {
+                let n = f(v).unwrap().round() as i32;
+                if n > 0 {
+                    self.spool = JetSpool::Hp;
+                    self.comp_stages = n.clamp(JET_HP_STAGES_RANGE.0 as i32, JET_HP_STAGES_RANGE.1 as i32) as u8;
+                }
+            }
+            ("jls", Some(v)) if f(v).is_some() => {
+                let n = f(v).unwrap().round() as i32;
+                if n > 0 {
+                    self.spool = JetSpool::Lp;
+                    self.comp_stages = n.clamp(JET_LP_STAGES_RANGE.0 as i32, JET_LP_STAGES_RANGE.1 as i32) as u8;
+                }
+            }
+            ("jsl", Some(v)) if f(v).is_some() => self.set_stage_pr(f(v).unwrap()),
+            // Legacy per-block pressure tokens upgrade to equivalent per-stage loading.
+            ("jpr", Some("std")) => self.stage_pr_x100 = 126,
+            ("jpr", Some("hipr")) => self.stage_pr_x100 = 136,
+            ("jcr", Some(v)) if f(v).is_some() => {
+                self.set_stage_pr(1.26 + (f(v).unwrap() - 2.2) * (0.10 / 0.60));
+            }
             ("jsr", Some(v)) if f(v).is_some() => self.set_spool_rate(f(v).unwrap()),
             ("jps", Some(v)) if f(v).is_some() => self.set_plume_scale(f(v).unwrap()),
             ("jft", Some(v)) if f(v).is_some() => self.set_fuel_trim(f(v).unwrap()),
@@ -572,7 +685,6 @@ impl JetMark {
             ("jpl", Some(v)) if JetPlumeStyle::parse(v).is_some() => self.plume = JetPlumeStyle::parse(v).unwrap_or_default(),
             ("jns", Some(v)) if JetNozzleStyle::parse(v).is_some() => self.nozzle_style = JetNozzleStyle::parse(v).unwrap_or_default(),
             ("jts", Some(v)) if JetTvcStyle::parse(v).is_some() => self.tvc_style = JetTvcStyle::parse(v).unwrap_or_default(),
-            ("jnm", Some(v)) if JetNozzleMode::parse(v).is_some() => self.nozzle_mode = JetNozzleMode::parse(v),
             ("jvm", Some(v)) if JetVectorMode::parse(v).is_some() => self.vec_mode = JetVectorMode::parse(v),
             ("jma", Some(v)) if f(v).is_some() => self.set_max_angle(f(v).unwrap()),
             ("jnx", Some(v)) if v.parse::<u8>().is_ok() => self.set_nozzle_size_extra(v.parse().unwrap()),
@@ -889,28 +1001,61 @@ mod tests {
     #[test]
     fn jet_sliders_upgrade_legacy_pressure_and_preserve_limits() {
         assert_eq!(Mark::decode("jpr:std").jet, None);
-        assert_eq!(Mark::decode("jpr:hipr").encode(), "jcr:2.8");
-        let j = Mark::decode("jcr:9 jsr:0 jps:4 jpl:whiteblue").jet.unwrap();
-        assert_eq!((j.comp_pr(), j.spool_rate(), j.plume_scale()), (4.0, 0.5, 1.75));
+        assert_eq!(Mark::decode("jpr:hipr").encode(), "jsl:1.36");
+        assert_eq!(Mark::decode("jcr:2.8").encode(), "jsl:1.36");
+        let j = Mark::decode("jcs:20 jtb:9 jsl:2.5 jsr:0 jps:4 jpl:whiteblue").jet.unwrap();
+        assert_eq!((j.comp_stages(), j.turb_stages(), j.stage_pr(), j.spool_rate(), j.plume_scale()), (12, 6, 1.45, 0.5, 1.75));
         assert_eq!(j.plume.index(), 3);
+        let lp_legacy = Mark::decode("jsp:lp").jet.unwrap();
+        assert_eq!((lp_legacy.spool, lp_legacy.comp_stages()), (JetSpool::Lp, 4));
+        let lp_clamped = Mark::decode("jsp:lp jcs:12").jet.unwrap();
+        assert_eq!(lp_clamped.comp_stages(), 6);
+    }
+
+    #[test]
+    fn small_jet_styles_use_the_first_allowed_style_as_fallback() {
+        let small = SizeClass::Small;
+        assert_eq!(JetIntakeType::Dsi.clamp_for_size(small), JetIntakeType::Pitot);
+        assert_eq!(JetNozzleStyle::Chevron.clamp_for_size(small), JetNozzleStyle::Plain);
+        assert_eq!(JetNozzleStyle::Industrial.clamp_for_size(small), JetNozzleStyle::Industrial);
+        let tvc = JetMark::default().tvc_style.clamp_for_size(small);
+        assert_eq!(tvc, JetTvcStyle::Gimbal);
+        assert!(tvc.allow_vtol());
+        assert_eq!(tvc.default_vec_mode(), JetVectorMode::Vtol90);
+    }
+
+    #[test]
+    fn huge_intake_defaults_to_airliner_and_keeps_explicit_pitot() {
+        use JetIntakeType::*;
+        let huge = SizeClass::Huge;
+        assert_eq!(JetIntakeType::for_size(huge), &[Airliner, Industrial, Pitot]);
+        assert_eq!(JetMark::default().intake_for_size(huge), Airliner);
+        assert_eq!(JetMark::default().intake_for_size(SizeClass::Large), Pitot);
+        for style in [ShockCone, VariableRamp, Dsi] {
+            assert_eq!(style.clamp_for_size(huge), Airliner);
+        }
+        let pitot = Mark::decode("ji:pitot");
+        assert_eq!(pitot.jet.unwrap().intake_for_size(huge), Pitot);
+        assert_eq!(pitot.encode(), "ji:pitot");
     }
 
     #[test]
     fn jet_mark_round_trips_and_clamps() {
         let mut j = JetMark {
-            intake: JetIntakeType::VariableRamp,
+            intake: Some(JetIntakeType::VariableRamp),
             spool: JetSpool::Lp,
-            comp_pr_x10: 28,
+            comp_stages: 5,
+            turb_stages: 4,
+            stage_pr_x100: 134,
             spool_rate_x100: 140,
             plume: JetPlumeStyle::WhiteBlue,
             plume_scale_x100: 125,
             nozzle_style: JetNozzleStyle::Ej200,
             tvc_style: JetTvcStyle::F135,
-            nozzle_mode: Some(JetNozzleMode::Convergent),
             vec_mode: Some(JetVectorMode::Vtol90),
             ..Default::default()
         };
-        j.set_bpr(8.5);
+        j.set_bpr(2.5);
         j.set_fuel_trim(1.15);
         j.set_gear_ratio(2.5);
         j.set_gov_rps(45.0);
@@ -919,11 +1064,12 @@ mod tests {
         let m = Mark { jet: Some(j), ..Default::default() };
         let enc = m.encode();
         assert_eq!(Mark::decode(&enc), m);
-        // Clamping out-of-range values, silently ignoring retired jc/jac tokens, preserving unknown tokens.
-        let clamped = Mark::decode("ji:ramp jns:rev jts:f119 jb:99 jft:0.1 jg:12 jgr:999 jrb:5 jma:90 jc:fadec jac:auto jnm:future");
+        assert_eq!(Mark::decode("jns:ej200 jnm:conv jnm:future").encode(), "jns:ej200");
+        // Clamp out-of-range values, ignore retired tokens and preserve unknown tokens.
+        let clamped = Mark::decode("ji:ramp jns:plug jts:f119 jb:99 jft:0.1 jg:12 jgr:999 jrb:5 jma:90 jc:fadec jac:auto jzz:future");
         let cj = clamped.jet.unwrap();
-        assert_eq!(cj.intake, JetIntakeType::VariableRamp);
-        assert_eq!(cj.nozzle_style, JetNozzleStyle::Reverser);
+        assert_eq!(cj.intake, Some(JetIntakeType::VariableRamp));
+        assert_eq!(cj.nozzle_style, JetNozzleStyle::Plug);
         assert_eq!(cj.tvc_style, JetTvcStyle::F119);
         assert_eq!(cj.bpr(), JET_BPR_RANGE.1);
         assert_eq!(cj.fuel_trim(), JET_FUEL_TRIM_RANGE.0);
@@ -931,7 +1077,7 @@ mod tests {
         assert_eq!(cj.gov_rps, 60);
         assert_eq!(cj.reheat_boost(), JET_REHEAT_RANGE.1);
         assert_eq!(cj.max_angle, 25);
-        assert_eq!(clamped.other, vec!["jnm:future".to_string()]);
+        assert_eq!(clamped.other, vec!["jzz:future".to_string()]);
         // Survives to_designations / from_designations round-trip.
         let comps = [comp([4, 5, 6])];
         let des = to_designations(&comps, &[m.clone()]).unwrap();

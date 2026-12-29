@@ -558,11 +558,23 @@ impl Overlay {
                     }
                 };
                 kv(ui, "Nozzle", &nozzle_summary);
-                kv(ui, "Compressors", &format!("{} Core / {} Fan", s.hp_comp_stages, s.lp_comp_stages));
-                kv(ui, "Turbines", &format!("{} Core / {} Fan", s.hp_turb_stages, s.lp_turb_stages));
+                kv(ui, "Compressors", &format!("{} HP / {} LP stages", s.hp_comp_stages, s.lp_comp_stages));
+                let (hp_cap, hp_need) = s.hp_turb_load();
+                let (lp_cap, lp_need) = s.lp_turb_load();
+                let turb_str = if lp_need > 0.0 || s.lp_turb_stages > 0 {
+                    format!("{:.1}/{:.1} Core, {:.1}/{:.1} Fan", hp_cap, hp_need, lp_cap, lp_need)
+                } else {
+                    format!("{:.1}/{:.1} Core stages", hp_cap, hp_need)
+                };
+                kv(ui, "Turbines", &turb_str);
                 kv(ui, "Pressure Ratio", &format!("{:.1}", st.opr));
                 if s.has_fan {
-                    kv(ui, "Bypass Ratio", &format!("{:.1}", st.bpr));
+                    let bpr_str = if s.fan_size > s.core_size {
+                        format!("{:.1} (auto)", st.bpr)
+                    } else {
+                        format!("{:.1}", st.bpr)
+                    };
+                    kv(ui, "Bypass Ratio", &bpr_str);
                 }
                 kv(ui, "Fuel Scale", &format!("{:.2}x", s.fuel_trim));
                 if s.has_ab {

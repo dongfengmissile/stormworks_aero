@@ -102,7 +102,6 @@ pub struct NozzleInfo {
     pub is_tvc: bool,
     pub tvc_style: Option<JetTvcStyle>,
     pub is_2d_tvc: bool,
-    pub has_reverser: bool,
     pub allow_vtol: bool,
     pub mode: JetNozzleMode,
     pub vec_mode: JetVectorMode,
@@ -280,9 +279,21 @@ pub fn analyze_nodes_with_links(
     }
 
     // Build undirected adjacency across matching opposing ports.
+    // A turbofan's outlet may bolt directly onto a smaller core without an adapter duct.
+    let sizes_compatible = |a: WorldPort, a_kind: PartKind, b: WorldPort, b_kind: PartKind| -> bool {
+        a.size == b.size
+            || (a_kind == PartKind::Fan && a.role == PortRole::Outlet && b.size < a.size)
+            || (b_kind == PartKind::Fan && b.role == PortRole::Outlet && a.size < b.size)
+    };
+    let flows_to = |a: WorldPort, b: WorldPort| -> bool {
+        matches!(a.role, PortRole::Outlet | PortRole::BiDir)
+            && matches!(b.role, PortRole::Inlet | PortRole::BiDir)
+    };
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut flow_adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     for &i in &active {
         let body = nodes[i].body;
+        let kind_i = specs[i].unwrap().kind;
         for wp in &node_ports[i] {
             let neighbor_cell = [
                 wp.cell[0] + wp.normal[0],
@@ -292,13 +303,17 @@ pub fn analyze_nodes_with_links(
             let want_normal = [-wp.normal[0], -wp.normal[1], -wp.normal[2]];
             if let Some(cands) = port_map.get(&(body, neighbor_cell)) {
                 for other in cands {
+                    let kind_o = specs[other.node].unwrap().kind;
                     if other.node != i
                         && other.normal == want_normal
-                        && other.size == wp.size
+                        && sizes_compatible(*wp, kind_i, *other, kind_o)
                         && wp.role.compatible(other.role)
                     {
                         if !adj[i].contains(&other.node) {
                             adj[i].push(other.node);
+                        }
+                        if flows_to(*wp, *other) && !flow_adj[i].contains(&other.node) {
+                            flow_adj[i].push(other.node);
                         }
                     }
                 }
@@ -372,6 +387,12 @@ pub fn analyze_nodes_with_links(
         if !adj[b].contains(&a) {
             adj[b].push(a);
         }
+        if !flow_adj[a].contains(&b) {
+            flow_adj[a].push(b);
+        }
+        if !flow_adj[b].contains(&a) {
+            flow_adj[b].push(a);
+        }
         let (lo, hi) = if (na.body, na.pos, na.index) <= (nb.body, nb.pos, nb.index) {
             (a, b)
         } else {
@@ -419,7 +440,7 @@ pub fn analyze_nodes_with_links(
             .iter()
             .flat_map(|&i| node_diags[i].iter().cloned())
             .collect();
-        assemblies.push(build_assembly(nodes, &specs, &comp, links, extra_diags));
+        assemblies.push(build_assembly(nodes, &specs, &comp, &flow_adj, links, extra_diags));
     }
     assemblies.sort_by_key(|a| (a.body, a.engine_key));
     assemblies
@@ -429,6 +450,7 @@ fn build_assembly(
     nodes: &[NodeInput],
     specs: &[Option<&'static PartSpec>],
     members: &[usize],
+    flow_adj: &[Vec<usize>],
     flex_links: Vec<FlexLinkInfo>,
     extra_diags: Vec<Diagnostic>,
 ) -> EngineAssembly {
@@ -467,6 +489,35 @@ fn build_assembly(
 
     let mut hp_turb = 0u32;
     let mut lp_turb = 0u32;
+    let mut turbs: Vec<(SizeClass, JetSpool, u32)> = Vec::new();
+    let mut max_lp_comp_dist: Option<u32> = None;
+    let mut min_hp_comp_dist: Option<u32> = None;
+    let mut max_hp_turb_dist: Option<u32> = None;
+    let mut min_lp_turb_dist: Option<u32> = None;
+
+    // Directed flow-order BFS from intakes (falling back to fans/compressors) for spool order checks.
+    let mut flow_dist: HashMap<usize, u32> = HashMap::new();
+    let mut fq: VecDeque<usize> = VecDeque::new();
+    for seed_kind in [PartKind::Intake, PartKind::Fan, PartKind::Compressor] {
+        for &i in members {
+            if specs[i].unwrap().kind == seed_kind {
+                flow_dist.insert(i, 0);
+                fq.push_back(i);
+            }
+        }
+        if !fq.is_empty() {
+            break;
+        }
+    }
+    while let Some(u) = fq.pop_front() {
+        let d = flow_dist[&u];
+        for &v in &flow_adj[u] {
+            if !flow_dist.contains_key(&v) {
+                flow_dist.insert(v, d + 1);
+                fq.push_back(v);
+            }
+        }
+    }
 
     let mut pto_count = 0u32;
     let mut pto_gear_sum = 0.0f64;
@@ -498,7 +549,11 @@ fn build_assembly(
             PartKind::Intake => {
                 if intake_count == 0 || s.size > intake_size {
                     intake_size = s.size;
-                    intake_type = m.intake;
+                    intake_type = if s.is_block_variant() {
+                        JetIntakeType::Airliner
+                    } else {
+                        m.intake_for_size(s.size)
+                    };
                     intake_label = intake_type.label();
                     intake_pos = n.pos;
                     forward_grid_dir = grid_unit(&n.rot, [0, -1, 0]);
@@ -516,17 +571,29 @@ fn build_assembly(
                 if comb_count == 0 && s.size > core_size {
                     core_size = s.size;
                 }
-                let pr = f64::from(m.comp_pr_x10) / 10.0;
+                let cnt = u32::from(m.comp_stages());
+                let pr = f64::from(m.stage_pr_x100) / 100.0;
+                let dist = flow_dist.get(&i).copied();
                 match m.spool {
                     JetSpool::Hp => {
-                        hp_comp += 1;
-                        hp_pr_sum += pr;
-                        hp_hi_pr += u32::from(pr >= 2.5);
+                        hp_comp += cnt;
+                        hp_pr_sum += pr * f64::from(cnt);
+                        if pr >= 1.33 {
+                            hp_hi_pr += cnt;
+                        }
+                        if let Some(d) = dist {
+                            min_hp_comp_dist = Some(min_hp_comp_dist.map_or(d, |cur| cur.min(d)));
+                        }
                     }
                     JetSpool::Lp => {
-                        lp_comp += 1;
-                        lp_pr_sum += pr;
-                        lp_hi_pr += u32::from(pr >= 2.5);
+                        lp_comp += cnt;
+                        lp_pr_sum += pr * f64::from(cnt);
+                        if pr >= 1.33 {
+                            lp_hi_pr += cnt;
+                        }
+                        if let Some(d) = dist {
+                            max_lp_comp_dist = Some(max_lp_comp_dist.map_or(d, |cur| cur.max(d)));
+                        }
                     }
                 }
             }
@@ -542,10 +609,25 @@ fn build_assembly(
                 fuel_trim_sum += m.fuel_trim() as f64;
                 spool_rate_sum += f64::from(m.spool_rate_x100) / 100.0;
             }
-            PartKind::Turbine => match m.spool {
-                JetSpool::Hp => hp_turb += 1,
-                JetSpool::Lp => lp_turb += 1,
-            },
+            PartKind::Turbine => {
+                let st = u32::from(m.turb_stages());
+                let dist = flow_dist.get(&i).copied();
+                turbs.push((s.size, m.spool, st));
+                match m.spool {
+                    JetSpool::Hp => {
+                        hp_turb += st;
+                        if let Some(d) = dist {
+                            max_hp_turb_dist = Some(max_hp_turb_dist.map_or(d, |cur| cur.max(d)));
+                        }
+                    }
+                    JetSpool::Lp => {
+                        lp_turb += st;
+                        if let Some(d) = dist {
+                            min_lp_turb_dist = Some(min_lp_turb_dist.map_or(d, |cur| cur.min(d)));
+                        }
+                    }
+                }
+            }
             PartKind::Pto => {
                 pto_count += 1;
                 pto_gear_sum += m.gear_ratio() as f64;
@@ -560,12 +642,7 @@ fn build_assembly(
                 ab_boost_sum += m.reheat_boost() as f64;
             }
             PartKind::NozzleVar => {
-                let style = m.nozzle_style;
-                let has_reverser = style.has_reverser();
-                let mut mode = m.nozzle_mode.unwrap_or_else(|| style.default_mode());
-                if !has_reverser && mode == JetNozzleMode::Reverser {
-                    mode = style.default_mode();
-                }
+                let style = m.nozzle_style.clamp_for_size(s.size);
                 let off = m.nozzle_offset_m();
                 let width_voxels = s.size.nozzle_width_voxels(m.nozzle_size_extra);
                 nozzles.push(NozzleInfo {
@@ -578,9 +655,8 @@ fn build_assembly(
                     is_tvc: false,
                     tvc_style: None,
                     is_2d_tvc: false,
-                    has_reverser,
                     allow_vtol: false,
-                    mode,
+                    mode: style.mode(),
                     vec_mode: JetVectorMode::Pitch2D,
                     max_angle_deg: 0.0,
                     exit_offset_y: SizeClass::nozzle_exit_y_for_width(width_voxels),
@@ -596,7 +672,7 @@ fn build_assembly(
                 });
             }
             PartKind::NozzleTvc => {
-                let style = m.tvc_style;
+                let style = m.tvc_style.clamp_for_size(s.size);
                 let vec_mode = if style.is_2d() {
                     JetVectorMode::Pitch2D
                 } else {
@@ -619,7 +695,6 @@ fn build_assembly(
                     is_tvc: true,
                     tvc_style: Some(style),
                     is_2d_tvc: style.is_2d(),
-                    has_reverser: false,
                     allow_vtol: style.allow_vtol(),
                     mode: JetNozzleMode::VariableCd,
                     vec_mode,
@@ -653,6 +728,21 @@ fn build_assembly(
         }
     }
 
+    // Per-size turbine work capacity normalized to core gas flow.
+    let mut hp_turb_cap = 0.0f64;
+    let mut lp_turb_cap = 0.0f64;
+    for (t_size, spool, st) in turbs {
+        let unit = (t_size.thrust_scale() / core_size.thrust_scale()).clamp(0.02, 1.25);
+        match spool {
+            JetSpool::Hp => hp_turb_cap += st as f64 * unit,
+            JetSpool::Lp => lp_turb_cap += st as f64 * unit,
+        }
+    }
+    let comp_order_inverted =
+        matches!((max_lp_comp_dist, min_hp_comp_dist), (Some(lp_d), Some(hp_d)) if lp_d > hp_d);
+    let turb_order_inverted =
+        matches!((max_hp_turb_dist, min_lp_turb_dist), (Some(hp_d), Some(lp_d)) if hp_d > lp_d);
+
     // Topology validation and clear diagnostic messages.
     let mut diagnostics = extra_diags;
     let total_comp = hp_comp + lp_comp;
@@ -680,16 +770,22 @@ fn build_assembly(
         if nozzles.is_empty() && pto_count == 0 {
             diagnostics.push(Diagnostic { fatal: true, message: "No exhaust nozzle or PTO".into() });
         }
-        if hp_comp > 4 {
+        if hp_comp > 16 {
             diagnostics.push(Diagnostic {
                 fatal: false,
-                message: "Over 4 Core Shaft compressor stages (diminishing returns)".into(),
+                message: "Over 16 High Pressure compressor stages (diminishing returns)".into(),
             });
         }
-        if total_turb > 0 && total_turb < (total_comp + 1) / 2 {
+        if comp_order_inverted {
             diagnostics.push(Diagnostic {
                 fatal: false,
-                message: "Turbine stages undersized for compressor load".into(),
+                message: "Low Pressure compressor must be in front of High Pressure compressor (severe surge & efficiency loss)".into(),
+            });
+        }
+        if turb_order_inverted {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: "Core Shaft turbine should be in front of Fan Shaft turbine (heavy efficiency loss)".into(),
             });
         }
         if hp_comp > 0 && hp_turb == 0 && lp_turb > 0 {
@@ -701,7 +797,7 @@ fn build_assembly(
         if (fan_count > 0 || lp_comp > 0) && lp_turb == 0 && hp_turb > 0 {
             diagnostics.push(Diagnostic {
                 fatal: false,
-                message: "Add a Fan Shaft turbine for full fan efficiency".into(),
+                message: "Add a Fan Shaft turbine to drive the fan/LP spool".into(),
             });
         }
         if ab_count > 0 && nozzles.is_empty() {
@@ -730,12 +826,16 @@ fn build_assembly(
         bpr: if fan_count > 0 { bpr_sum / fan_count as f64 } else { 0.0 },
         hp_comp_stages: hp_comp,
         lp_comp_stages: lp_comp,
-        hp_avg_stage_pr: if hp_comp > 0 { hp_pr_sum / hp_comp as f64 } else { 2.2 },
-        lp_avg_stage_pr: if lp_comp > 0 { lp_pr_sum / lp_comp as f64 } else { 2.2 },
+        hp_avg_stage_pr: if hp_comp > 0 { hp_pr_sum / hp_comp as f64 } else { 1.26 },
+        lp_avg_stage_pr: if lp_comp > 0 { lp_pr_sum / lp_comp as f64 } else { 1.26 },
         hp_high_pr: hp_hi_pr,
         lp_high_pr: lp_hi_pr,
         hp_turb_stages: hp_turb,
         lp_turb_stages: lp_turb,
+        hp_turb_cap,
+        lp_turb_cap,
+        comp_order_inverted,
+        turb_order_inverted,
         fuel_trim: if comb_count > 0 { fuel_trim_sum / comb_count as f64 } else { 1.0 },
         spool_rate: if comb_count > 0 { spool_rate_sum / comb_count as f64 } else { 1.0 },
         has_pto: pto_count > 0,
@@ -747,13 +847,33 @@ fn build_assembly(
         plume_scale,
         nozzle_count: nozzles.len() as u32,
         nozzle_mode: primary_nozzle.map_or(JetNozzleMode::VariableCd, |n| n.mode),
-        has_reverser: nozzles.iter().any(|n| n.has_reverser),
         is_tvc: primary_nozzle.is_some_and(|n| n.is_tvc),
         vec_mode: primary_nozzle.map_or(JetVectorMode::Pitch2D, |n| n.vec_mode),
         max_angle_deg: primary_nozzle.map_or(20.0, |n| n.max_angle_deg),
         duct_loss,
         valid,
     };
+
+    if members.len() > 1 && total_turb > 0 {
+        let (hp_c, hp_n) = spec.hp_turb_load();
+        if hp_n > 0.0 && hp_turb > 0 && hp_c < hp_n * 0.92 {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: format!(
+                    "Core Shaft turbine undersized ({hp_c:.1} / {hp_n:.1} stages needed; low N2 & high EGT)"
+                ),
+            });
+        }
+        let (lp_c, lp_n) = spec.lp_turb_load();
+        if lp_n > 0.0 && lp_turb > 0 && lp_c < lp_n * 0.92 {
+            diagnostics.push(Diagnostic {
+                fatal: false,
+                message: format!(
+                    "Fan Shaft turbine undersized ({lp_c:.1} / {lp_n:.1} stages needed; low N1 & high EGT)"
+                ),
+            });
+        }
+    }
 
     let static_spec = spec.predict_static();
     let node_indices: Vec<usize> = members.iter().map(|&i| nodes[i].index).collect();
@@ -792,8 +912,8 @@ mod tests {
     #[test]
     fn straight_3x3_afterburning_turbojet_with_ramp_and_f119_assembles() {
         use crate::marks::JetTvcStyle;
-        let ramp = JetMark { intake: JetIntakeType::VariableRamp, ..Default::default() };
-        let comp = JetMark { comp_pr_x10: 25, ..Default::default() };
+        let ramp = JetMark { intake: Some(JetIntakeType::VariableRamp), ..Default::default() };
+        let comp = JetMark { comp_stages: 4, stage_pr_x100: 136, ..Default::default() };
         let comb = JetMark { spool_rate_x100: 140, ..Default::default() };
         let ab = JetMark { plume: crate::marks::JetPlumeStyle::WhiteBlue, plume_scale_x100: 125, ..Default::default() };
         let f119 = JetMark { tvc_style: JetTvcStyle::F119, ..Default::default() };
@@ -813,9 +933,9 @@ mod tests {
         assert!(a.spec.valid, "diagnostics: {:?}", a.diagnostics);
         assert_eq!(a.spec.intake_type, JetIntakeType::VariableRamp);
         assert_eq!(a.intake_label, "Variable Ramp");
-        assert_eq!(a.spec.hp_comp_stages, 2);
-        assert_eq!(a.spec.hp_avg_stage_pr, 2.35);
-        assert_eq!(a.spec.hp_high_pr, 1);
+        assert_eq!(a.spec.hp_comp_stages, 8);
+        assert!((a.spec.hp_avg_stage_pr - 1.31).abs() < 1e-9);
+        assert_eq!(a.spec.hp_high_pr, 4);
         assert_eq!(a.spec.spool_rate, 1.4);
         assert_eq!((a.spec.plume_style, a.spec.plume_scale), (3, 1.25));
         assert!(a.spec.has_ab);
@@ -827,10 +947,36 @@ mod tests {
     }
 
     #[test]
-    fn nozzle_styles_pick_their_own_physical_defaults() {
+    fn small_parts_resolve_unsupported_styles_before_simulation() {
+        let mark = JetMark {
+            intake: Some(JetIntakeType::ShockCone),
+            nozzle_style: crate::marks::JetNozzleStyle::F100,
+            tvc_style: JetTvcStyle::F119,
+            ..Default::default()
+        };
+        let build = |nozzle: &str| {
+            let nodes = [
+                node(0, "aj_intake_1x1", [0, 0, 0], IDENTITY, mark),
+                node(1, "aj_compressor_1x1", [0, 1, 0], IDENTITY, mark),
+                node(2, "aj_combustor_1x1", [0, 2, 0], IDENTITY, mark),
+                node(3, "aj_turbine_1x1", [0, 3, 0], IDENTITY, mark),
+                node(4, nozzle, [0, 4, 0], IDENTITY, mark),
+            ];
+            analyze_nodes(&nodes).pop().unwrap()
+        };
+        let jet = build("aj_nozzle_var_1x1");
+        assert_eq!(jet.spec.intake_type, JetIntakeType::Pitot);
+        assert_eq!(jet.spec.nozzle_mode, JetNozzleMode::Convergent);
+        let tvc = build("aj_nozzle_tvc_1x1");
+        assert_eq!(tvc.nozzles[0].tvc_style, Some(JetTvcStyle::Gimbal));
+        assert_eq!(tvc.spec.vec_mode, JetVectorMode::Vtol90);
+    }
+
+    #[test]
+    fn nozzle_styles_determine_operating_modes() {
         use crate::marks::{JetNozzleStyle, JetTvcStyle};
         let build = |nozzle: &str, nm: JetMark| {
-            let dsi = JetMark { intake: JetIntakeType::Dsi, ..Default::default() };
+            let dsi = JetMark { intake: Some(JetIntakeType::Dsi), ..Default::default() };
             let nodes = vec![
                 node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, dsi),
                 node(1, "aj_compressor_3x3", [0, 2, 0], IDENTITY, JetMark::default()),
@@ -842,37 +988,36 @@ mod tests {
         };
         let al31 = build("aj_nozzle_tvc_3x3", JetMark { tvc_style: JetTvcStyle::Al31, ..Default::default() });
         assert_eq!(al31.spec.intake_type, JetIntakeType::Dsi);
+        assert_eq!(al31.spec.nozzle_mode, JetNozzleMode::VariableCd);
         assert_eq!(al31.spec.vec_mode, JetVectorMode::Full3D);
 
         let f135 = build("aj_nozzle_tvc_3x3", JetMark { tvc_style: JetTvcStyle::F135, ..Default::default() });
+        assert_eq!(f135.spec.nozzle_mode, JetNozzleMode::VariableCd);
         assert_eq!(f135.spec.vec_mode, JetVectorMode::Vtol90);
 
-        let rev = build("aj_nozzle_var_3x3", JetMark { nozzle_style: JetNozzleStyle::Reverser, ..Default::default() });
-        assert!(rev.spec.has_reverser);
-        assert_eq!(rev.spec.nozzle_mode, JetNozzleMode::Convergent);
+        let plain = build("aj_nozzle_var_3x3", JetMark::default());
+        assert_eq!(plain.spec.nozzle_mode, JetNozzleMode::Convergent);
+        let shaft = build("aj_nozzle_var_3x3", JetMark { nozzle_style: JetNozzleStyle::Industrial, ..Default::default() });
+        assert_eq!(shaft.spec.nozzle_mode, JetNozzleMode::Turboshaft);
 
         let f100 = build("aj_nozzle_var_3x3", JetMark { nozzle_style: JetNozzleStyle::F100, ..Default::default() });
-        assert!(!f100.spec.has_reverser);
         assert_eq!(f100.spec.nozzle_mode, JetNozzleMode::VariableCd);
         assert!(!f100.spec.is_tvc);
     }
 
     #[test]
-    fn high_bypass_5x5_to_3x3_turbofan_via_adapter_assembles() {
-        let mut fan_m = JetMark::default();
-        fan_m.set_bpr(8.0);
-        let lp_turb_m = JetMark { spool: JetSpool::Lp, ..Default::default() };
-        // 5x5 intake=3 (0..2), 5x5 fan=3 (3..5), adapter_5to3=2 (6..7), 3x3 parts=2 each.
+    fn high_bypass_5x5_to_3x3_turbofan_connects_directly_without_adapter() {
+        let lp_turb_m = JetMark { spool: JetSpool::Lp, turb_stages: 3, ..Default::default() };
+        // 5x5 intake=2 (0..1), 5x5 fan=2 (2..3), directly bolted to 3x3 core (2 vox each).
         let nodes = vec![
             node(0, "aj_intake_5x5", [0, 0, 0], IDENTITY, JetMark::default()),
-            node(1, "aj_fan_5x5", [0, 3, 0], IDENTITY, fan_m),
-            node(2, "aj_adapter_5to3", [0, 6, 0], IDENTITY, JetMark::default()),
-            node(3, "aj_compressor_3x3", [0, 8, 0], IDENTITY, JetMark::default()),
-            node(4, "aj_compressor_3x3", [0, 10, 0], IDENTITY, JetMark::default()),
-            node(5, "aj_combustor_3x3", [0, 12, 0], IDENTITY, JetMark::default()),
-            node(6, "aj_turbine_3x3", [0, 14, 0], IDENTITY, JetMark::default()),
-            node(7, "aj_turbine_3x3", [0, 16, 0], IDENTITY, lp_turb_m),
-            node(8, "aj_nozzle_var_3x3", [0, 18, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_fan_5x5", [0, 2, 0], IDENTITY, JetMark::default()),
+            node(2, "aj_compressor_3x3", [0, 4, 0], IDENTITY, JetMark::default()),
+            node(3, "aj_compressor_3x3", [0, 6, 0], IDENTITY, JetMark::default()),
+            node(4, "aj_combustor_3x3", [0, 8, 0], IDENTITY, JetMark::default()),
+            node(5, "aj_turbine_3x3", [0, 10, 0], IDENTITY, JetMark::default()),
+            node(6, "aj_turbine_3x3", [0, 12, 0], IDENTITY, lp_turb_m),
+            node(7, "aj_nozzle_var_3x3", [0, 14, 0], IDENTITY, JetMark::default()),
         ];
         let asms = analyze_nodes(&nodes);
         assert_eq!(asms.len(), 1);
@@ -881,15 +1026,123 @@ mod tests {
         assert!(a.spec.has_fan);
         assert_eq!(a.spec.fan_size, SizeClass::Large);
         assert_eq!(a.spec.core_size, SizeClass::Medium);
-        assert!(a.static_spec.bpr >= 8.0);
+        let d = SizeClass::Large.bore_diameter_m() / SizeClass::Medium.bore_diameter_m();
+        let expected_bpr = 1.23 * d * d - 1.0;
+        assert!((a.spec.effective_bpr() - expected_bpr).abs() < 1e-6);
         assert!(a.diagnostics.is_empty(), "expected clean dual-spool turbofan: {:?}", a.diagnostics);
+    }
+
+    fn check_widebody_turbofan(front: SizeClass, core: SizeClass, block: bool) {
+        let fl = front.label();
+        let (intake_id, fan_id, intake) = if block {
+            // A saved style must not override the block intake's fixed recovery.
+            let mark = JetMark { intake: Some(JetIntakeType::Pitot), ..Default::default() };
+            (format!("aj_intake_block_{fl}"), format!("aj_fan_block_{fl}"), mark)
+        } else {
+            (format!("aj_intake_{fl}"), format!("aj_fan_{fl}"), JetMark::default())
+        };
+        let hp_turb = JetMark { spool: JetSpool::Hp, turb_stages: 3, ..Default::default() };
+        let lp_turb = JetMark { spool: JetSpool::Lp, turb_stages: 6, ..Default::default() };
+        let comp_lp = JetMark { spool: JetSpool::Lp, comp_stages: 3, stage_pr_x100: 132, ..Default::default() };
+        let comp_hp = JetMark { spool: JetSpool::Hp, comp_stages: 10, stage_pr_x100: 132, ..Default::default() };
+        let fan_y = lookup(&intake_id).unwrap().ports[0].offset[1] + 1;
+        let comp_y = fan_y + lookup(&fan_id).unwrap().ports[1].offset[1] + 1;
+        let suffix = core.label();
+        // Fan bolts directly to the smaller core with LP compressor in front of HP compressor.
+        let nodes = [
+            node(0, &intake_id, [0, 0, 0], IDENTITY, intake),
+            node(1, &fan_id, [0, fan_y, 0], IDENTITY, JetMark::default()),
+            node(2, &format!("aj_compressor_{suffix}"), [0, comp_y, 0], IDENTITY, comp_lp),
+            node(3, &format!("aj_compressor_{suffix}"), [0, comp_y + 2, 0], IDENTITY, comp_hp),
+            node(4, &format!("aj_combustor_{suffix}"), [0, comp_y + 4, 0], IDENTITY, JetMark::default()),
+            node(5, &format!("aj_turbine_{suffix}"), [0, comp_y + 6, 0], IDENTITY, hp_turb),
+            node(6, &format!("aj_turbine_{suffix}"), [0, comp_y + 8, 0], IDENTITY, lp_turb),
+            node(7, &format!("aj_nozzle_var_{suffix}"), [0, comp_y + 10, 0], IDENTITY, JetMark::default()),
+        ];
+        let asms = analyze_nodes(&nodes);
+        assert_eq!(asms.len(), 1, "{fl}->{suffix}");
+        let a = &asms[0];
+        assert!(a.spec.valid && a.diagnostics.is_empty(), "{fl}->{suffix}: {:?}", a.diagnostics);
+        assert_eq!(a.spec.intake_type, JetIntakeType::Airliner);
+        assert_eq!(a.spec.intake_size, front);
+        assert!(a.spec.has_fan);
+        assert_eq!(a.spec.fan_size, front);
+        assert_eq!(a.spec.core_size, core);
+        assert_eq!((a.spec.hp_comp_stages, a.spec.lp_comp_stages), (10, 3));
+        let d = front.bore_diameter_m() / core.bore_diameter_m();
+        let expected_bpr = (1.23 * d * d - 1.0).clamp(0.3, 18.0);
+        assert!((a.spec.effective_bpr() - expected_bpr).abs() < 1e-6);
+    }
+
+    #[test]
+    fn widebody_7x7_to_5x5_turbofan_assembles() {
+        check_widebody_turbofan(SizeClass::Huge, SizeClass::Large, false);
+    }
+
+    #[test]
+    fn block_7x7_to_5x5_turbofan_assembles_with_airliner_recovery() {
+        check_widebody_turbofan(SizeClass::Huge, SizeClass::Large, true);
+    }
+
+    #[test]
+    fn widebody_7x7_to_3x3_turbofan_assembles() {
+        check_widebody_turbofan(SizeClass::Huge, SizeClass::Medium, false);
+    }
+
+    #[test]
+    fn widebody_9x9_11x11_13x13_turbofans_assemble() {
+        check_widebody_turbofan(SizeClass::Wide, SizeClass::Large, false);
+        check_widebody_turbofan(SizeClass::Wide, SizeClass::Medium, true);
+        check_widebody_turbofan(SizeClass::Jumbo, SizeClass::Large, false);
+        check_widebody_turbofan(SizeClass::Jumbo, SizeClass::Large, true);
+        check_widebody_turbofan(SizeClass::Mega, SizeClass::Large, false);
+        check_widebody_turbofan(SizeClass::Mega, SizeClass::Large, true);
+    }
+
+    #[test]
+    fn inverted_spool_order_and_undersized_turbines_report_warnings() {
+        let lp_comp = JetMark { spool: JetSpool::Lp, comp_stages: 3, ..Default::default() };
+        let hp_comp = JetMark { spool: JetSpool::Hp, comp_stages: 6, ..Default::default() };
+        let hp_turb = JetMark { spool: JetSpool::Hp, turb_stages: 2, ..Default::default() };
+        let lp_turb = JetMark { spool: JetSpool::Lp, turb_stages: 2, ..Default::default() };
+        // HP compressor in front of LP compressor + LP turbine in front of HP turbine.
+        let inverted = vec![
+            node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_compressor_3x3", [0, 2, 0], IDENTITY, hp_comp),
+            node(2, "aj_compressor_3x3", [0, 4, 0], IDENTITY, lp_comp),
+            node(3, "aj_combustor_3x3", [0, 6, 0], IDENTITY, JetMark::default()),
+            node(4, "aj_turbine_3x3", [0, 8, 0], IDENTITY, lp_turb),
+            node(5, "aj_turbine_3x3", [0, 10, 0], IDENTITY, hp_turb),
+            node(6, "aj_nozzle_var_3x3", [0, 12, 0], IDENTITY, JetMark::default()),
+        ];
+        let a = analyze_nodes(&inverted).pop().unwrap();
+        assert!(a.spec.valid, "inverted spool order should warn rather than block ignition");
+        assert!(a.spec.comp_order_inverted);
+        assert!(a.spec.turb_order_inverted);
+        assert!(a.diagnostics.iter().any(|d| !d.fatal && d.message.contains("Low Pressure compressor")));
+        assert!(a.diagnostics.iter().any(|d| !d.fatal && d.message.contains("Core Shaft turbine")));
+
+        // 13x13 fan bolted to a 1x1 core with a 1x1 LP turbine must flag severely undersized LP turbine.
+        let giant_on_tiny = vec![
+            node(0, "aj_intake_13x13", [0, 0, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_fan_13x13", [0, 3, 0], IDENTITY, JetMark::default()),
+            node(2, "aj_compressor_1x1", [0, 6, 0], IDENTITY, JetMark::default()),
+            node(3, "aj_combustor_1x1", [0, 7, 0], IDENTITY, JetMark::default()),
+            node(4, "aj_turbine_1x1", [0, 8, 0], IDENTITY, hp_turb),
+            node(5, "aj_turbine_1x1", [0, 9, 0], IDENTITY, JetMark { spool: JetSpool::Lp, turb_stages: 6, ..Default::default() }),
+            node(6, "aj_nozzle_var_1x1", [0, 10, 0], IDENTITY, JetMark::default()),
+        ];
+        let b = analyze_nodes(&giant_on_tiny).pop().unwrap();
+        assert!(b.spec.valid);
+        assert!(b.diagnostics.iter().any(|d| !d.fatal && d.message.contains("Fan Shaft turbine undersized")));
+        assert!(b.static_spec.max_egt_c > 1020.0, "overloaded tiny core should overheat EGT: {}", b.static_spec.max_egt_c);
     }
 
     #[test]
     fn size_mismatch_does_not_connect_without_adapter() {
         let nodes = vec![
             node(0, "aj_intake_5x5", [0, 0, 0], IDENTITY, JetMark::default()),
-            node(1, "aj_compressor_3x3", [0, 3, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_compressor_3x3", [0, 2, 0], IDENTITY, JetMark::default()),
         ];
         let asms = analyze_nodes(&nodes);
         assert_eq!(asms.len(), 2, "5x5 and 3x3 should not connect without an adapter");
@@ -899,7 +1152,7 @@ mod tests {
     #[test]
     fn bend_and_splitter_connect_correctly() {
         let rot_y_to_z = [1, 0, 0, 0, 0, 1, 0, -1, 0];
-        let cone = JetMark { intake: JetIntakeType::ShockCone, ..Default::default() };
+        let cone = JetMark { intake: Some(JetIntakeType::ShockCone), ..Default::default() };
         // 3x3 intake (0..1) -> bend centered at (0,3,0) has inlet (0,2,0) & outlet (0,3,1) -> +Z parts len=2.
         let nodes = vec![
             node(0, "aj_intake_3x3", [0, 0, 0], IDENTITY, cone),
