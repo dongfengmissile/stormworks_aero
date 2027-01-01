@@ -310,7 +310,7 @@ mod tests {
     }
 
     fn snap(id: u32, dust: Vec<DustPuff>) -> crate::fx::Snapshot {
-        crate::fx::Snapshot { id, now: 0.0, dt: 1.0 / 60.0, trails: Vec::new(), clouds: Vec::new(), cones: Vec::new(), dust, pace: None }
+        crate::fx::Snapshot { id, now: 0.0, dt: 1.0 / 60.0, trails: Vec::new(), clouds: Vec::new(), lerx: Vec::new(), cones: Vec::new(), dust, pace: None }
     }
 
     fn puff(pos: V3) -> DustPuff {

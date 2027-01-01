@@ -184,7 +184,7 @@ pub(super) unsafe fn wash_impact(physics_scene: usize, c_scene: usize, hub: V3, 
 
 /// Ground-effect factor φ per panel (vertical surfaces get none); empty when the vehicle is well clear.
 pub(super) unsafe fn ground_factors(physics_scene: usize, c_scene: usize, m: &Model, lbs: &[LiveBody], main: usize, bodies: &[usize]) -> (Vec<f64>, Option<f64>) {
-    let span = m.b_ref;
+    let span = m.panels.iter().map(|p| p.system_span).fold(0.0, f64::max);
     if span <= 0.0 || RAYCAST.get().is_none() {
         return (Vec::new(), None);
     }
@@ -206,7 +206,7 @@ pub(super) unsafe fn ground_factors(physics_scene: usize, c_scene: usize, m: &Mo
             if level > 0.7 {
                 lowest = Some(lowest.map_or(h, |l: f64| l.min(h)));
             }
-            1.0 - (1.0 - crate::physics::model::ground_effect(h, span)) * level
+            1.0 - (1.0 - crate::physics::model::ground_effect(h, p.system_span)) * level
         })
         .collect();
     #[cfg(feature = "logging")]

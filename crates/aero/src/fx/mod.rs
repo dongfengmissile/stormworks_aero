@@ -12,6 +12,7 @@
 pub mod dust;
 pub mod glsl;
 pub mod jet_plume;
+pub mod lerx;
 pub mod mach;
 pub mod wing;
 #[cfg(windows)]
@@ -502,6 +503,8 @@ pub struct Snapshot {
     pub trails: Vec<(Vec<TrailPoint>, Option<Head>)>,
     /// Wing panels condensing over their suction side (`fx::wing`), bodies as the game's.
     pub clouds: Vec<crate::fx::wing::Cloud>,
+    /// Strakes' leading-edge vortices (`fx::lerx`), bodies as the game's.
+    pub lerx: Vec<crate::fx::lerx::Vortex>,
     /// Vapour cones round the fuselage (`fx::mach`), bodies as the game's.
     pub cones: Vec<crate::fx::mach::MachCone>,
     /// Rotor wash dust and spray (`fx::dust`), world frame.
@@ -518,6 +521,9 @@ impl Snapshot {
     pub fn back_up(&mut self, steps: f64) {
         self.now -= steps * self.dt;
         for c in &mut self.clouds {
+            c.flow -= steps * self.dt * c.speed;
+        }
+        for c in &mut self.lerx {
             c.flow -= steps * self.dt * c.speed;
         }
         for c in &mut self.cones {
@@ -663,7 +669,7 @@ mod tests {
         for i in 0..30 {
             tr.step(1.0 / 60.0, &[TipVortex { at: crate::math::v3(2.5 * i as f64, 0.0, 0.0), ..v }], 1);
         }
-        let snap = Snapshot { id: 1, now: tr.now, dt: 1.0 / 60.0, trails: vec![(tr.tips[0].iter().copied().collect(), None)], clouds: Vec::new(), cones: Vec::new(), dust: Vec::new(), pace: None };
+        let snap = Snapshot { id: 1, now: tr.now, dt: 1.0 / 60.0, trails: vec![(tr.tips[0].iter().copied().collect(), None)], clouds: Vec::new(), lerx: Vec::new(), cones: Vec::new(), dust: Vec::new(), pace: None };
         // Seen from above: the ribbon lies flat in x-z, across z.
         let eye = crate::math::v3(30.0, 100.0, 0.0);
         let mesh = ribbon_mesh(&[snap], eye, 1.0, &|_| None);

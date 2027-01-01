@@ -26,6 +26,144 @@ fn a_joint_turned_round_keeps_the_relative_pose() {
     }
 }
 
+/// Unknown definitions use a unit voxel, so this fixture also runs without an installation.
+fn test_airframe(mut des: Designations) -> Model {
+    let (mut lib, _) = crate::defs::test_library();
+    let wing = (-12..12).flat_map(|x| (0..8).map(move |z| [x, 0, z]));
+    let tail = (-4..4).flat_map(|x| (-12..-9).map(move |z| [x, 0, z]));
+    let fin = (2..7).flat_map(|y| (-12..-9).map(move |z| [0, y, z]));
+    let comps: Vec<_> = wing.chain(tail).chain(fin).map(|pos| Comp {
+        def: "test_unit_voxel".into(), pos, rot: crate::vehicle::IDENTITY, body: 0, mirror: 0, prop: None, size: None, wheel_size: None, power: None,
+    }).collect();
+    des.wings.extend(comps.iter().map(|c| c.pos));
+    Model::build(comps, &mut lib, &des)
+}
+
+#[test]
+fn wing_wake_reduces_tail_incidence_and_pitch_stiffness() {
+    let mut m = test_airframe(Designations::default());
+    m.com.x = 1.4;
+    let tail: Vec<_> = m.panels.iter().enumerate().filter(|(_, p)| p.centroid.x < 0.0 && p.n.z.abs() > 0.9).map(|(i, _)| i).collect();
+    assert_eq!(tail.len(), 2);
+    let response = |m: &Model| {
+        let c = Cond { mach: 0.2, alpha: 0.05, ..Default::default() };
+        let flow = WingFlow { mach: c.mach, rho: 1.225, re_per_m: 4.6e6 };
+        let v = v3(c.alpha.cos(), 0.0, c.alpha.sin()) * 68.0;
+        let f = panel_forces(&m.panels, &flow, &|_, _| v, &m.fresh_stall(), &mut m.fresh_stall());
+        assert!((f[tail[0]].cl.abs() - f[tail[1]].cl.abs()).abs() < 1e-8);
+        let cm = |alpha| m.eval(&Cond { alpha, ..c }, &mut m.fresh_stall()).cm;
+        (f[tail[0]].cl.abs(), (cm(c.alpha) - cm(-c.alpha)) / (2.0 * c.alpha))
+    };
+    let (wake_cl, wake_cm) = response(&m);
+    for p in &mut m.panels {
+        p.wake.clear();
+    }
+    let (free_cl, free_cm) = response(&m);
+    let gradient = 1.0 - wake_cl / free_cl;
+    assert!((0.2..0.65).contains(&gradient), "downwash gradient {gradient}");
+    assert!(free_cm < wake_cm && wake_cm < 0.0, "Cmα {free_cm} → {wake_cm}");
+}
+
+#[test]
+fn spinning_in_still_air_has_opposing_roll_torque() {
+    let m = test_airframe(Designations::default());
+    let mut lb = LiveBody {
+        origin: aero_to_grid(m.com), rot: [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)],
+        trans: V3::ZERO, com: V3::ZERO, vel: V3::ZERO, omega: V3::ZERO, wind: V3::ZERO,
+    };
+    lb.omega = lb.axial_to_world(v3(2.0, 0.0, 0.0));
+    let loads = m.live_forces(&[lb], 0, &mut m.fresh_stall(), &[], &[], &[]);
+    let torque = loads.iter().fold(V3::ZERO, |t, f| t + f.at.cross(f.force) + f.torque);
+    assert!(torque.dot(lb.omega) < -1.0, "spin torque {torque:?}");
+}
+
+#[test]
+fn longitudinal_trim_balances_lift_and_pitch_or_flags_fallback() {
+    let mut m = test_airframe(Designations { default_foil: 2, ..Default::default() });
+    m.com.x = 1.2;
+    let mach = 0.22;
+    let at = atmosphere(0.0);
+    m.mass = 0.3 * 0.5 * at.rho * (mach * at.a).powi(2) * m.s_ref / G;
+    let fallback = m.stability(mach, 0.0, 0.0);
+    assert!(!fallback.trim_note.is_empty() && fallback.pitch == 0.0);
+    for p in m.panels.iter_mut().filter(|p| p.centroid.x < 0.0 && p.n.z.abs() > 0.9) {
+        p.role = Role::Pitch;
+        p.ctrl_sign = p.camber_sign;
+    }
+    let s = m.stability(mach, 0.0, 0.0);
+    assert!(s.trim_note.is_empty() && s.pitch.abs() > 1e-3, "trim {s:?}");
+    let c = m.eval(&Cond { mach, alpha: s.alpha, pitch: s.pitch, ..Default::default() }, &mut m.fresh_stall());
+    assert!((c.cl - s.cl_req).abs() < 1e-6 && c.cm.abs() < 1e-6);
+}
+
+#[test]
+fn lateral_inertia_uses_the_stored_tensor_sign() {
+    let s = Stability { u0: 100.0, lb: 1.0, inertia: [2.0, 1.0, 3.0, 0.0, 0.0, 0.5], ..Default::default() };
+    let (_, samples) = s.simulate(true, [0.1, 0.0, 0.0, 0.0], 0.002, 0.001);
+    let [_, roll, yaw, _] = samples[1];
+    assert!(roll > 0.0 && (yaw / roll + 0.5 / 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn cambered_live_forces_match_analysis_at_every_attitude() {
+    let m = test_airframe(Designations { default_foil: 1, ..Default::default() });
+    let c = Cond { alpha: 0.06, beta: 0.04, rates: [0.07, -0.02, 0.03], mach: 0.3, alt: 2000.0, ..Default::default() };
+    let at = atmosphere(c.alt);
+    let speed = c.mach * at.a;
+    let (sa, ca) = c.alpha.sin_cos();
+    let (sb, cb) = c.beta.sin_cos();
+    let (xw, yw, zw) = (v3(ca * cb, sb, sa * cb), v3(-ca * sb, cb, -sa * sb), v3(-sa, 0.0, ca));
+    let expected = m.eval(&c, &mut m.fresh_stall());
+    assert!(expected.cl > 0.2 && expected.cd > 0.0 && expected.cm.abs() > 1e-4);
+    let qs = 0.5 * at.rho * speed.powi(2) * m.s_ref;
+    let force = (yw * expected.cy - xw * expected.cd - zw * expected.cl) * qs;
+    let moment = v3(expected.croll * m.b_ref, expected.cm * m.mac_ref, expected.cn * m.b_ref) * qs;
+    let [x, y, z] = [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)];
+    for (pitch, roll) in [(0.0_f64, 0.0_f64), (45.0, 0.0), (0.0, 45.0), (0.0, 180.0), (-37.0, 69.0)] {
+        for heading in 0..360 {
+            let rot = [x, y, z].map(|v| {
+                let v = game_axis_angle(v, z, roll.to_radians());
+                let v = game_axis_angle(v, x, pitch.to_radians());
+                game_axis_angle(v, y, (heading as f64).to_radians())
+            });
+            let com = v3(10.0, c.alt, -20.0);
+            let mut lb = LiveBody { origin: aero_to_grid(m.com), rot, trans: com, com, vel: V3::ZERO, omega: V3::ZERO, wind: V3::ZERO };
+            lb.vel = lb.dir_to_world(xw * speed);
+            lb.omega = lb.axial_to_world(v3(c.rates[0], c.rates[1], c.rates[2]));
+            let (mut f, mut t) = (V3::ZERO, V3::ZERO);
+            for load in m.live_forces(&[lb], 0, &mut m.fresh_stall(), &[], &[], &[]) {
+                f += load.force;
+                t += load.torque + (load.at - com).cross(load.force);
+            }
+            assert!((lb.dir_to_aero(f) - force).len() < 1e-8 * qs, "force at {pitch}/{roll}/{heading}");
+            assert!((lb.axial_to_aero(t) - moment).len() < 1e-8 * qs, "moment at {pitch}/{roll}/{heading}");
+        }
+    }
+}
+
+#[test]
+fn fin_sections_are_not_wing_sections() {
+    let mark = crate::marks::Mark::decode("w f:fin_dogfight fd:fin_diamond3 ff:naca4415");
+    assert_eq!((mark.default_foil, mark.default_fin), (None, None));
+    let fin = mark.foil.unwrap();
+    let mut des = Designations { default_foil: 2, default_fin: Some(1), ..Default::default() };
+    assert_eq!(des.default_section(FoilKind::Fin), FIN_DEFAULT);
+    des.foils.insert([0, 0, 0], fin);
+    let m = test_airframe(des);
+    assert!(!m.panels.is_empty() && m.panels.iter().all(|p| p.foil == 2));
+    let m = test_airframe(Designations { default_foil: fin, ..Default::default() });
+    assert!(m.panels.iter().all(|p| p.foil == 0));
+}
+
+#[test]
+fn main_area_excludes_tail_and_fin_and_vacuum_has_no_loads() {
+    let m = test_airframe(Designations::default());
+    assert_eq!(m.main_wing_area, 24.0 * 8.0 * VOXEL_M.powi(2));
+    assert_eq!(m.lifting_area, m.main_wing_area + (8.0 + 5.0) * 3.0 * VOXEL_M.powi(2));
+    let c = m.eval(&Cond { mach: 0.7, alt: 40_001.0, alpha: 0.1, ..Default::default() }, &mut m.fresh_stall());
+    assert_eq!([c.cl, c.cd, c.cy, c.cm, c.cn, c.croll, c.wing_cl, c.wing_cd, c.body_cl, c.body_cd], [0.0; 10]);
+}
+
 #[test]
 fn grid_fins_lift_across_their_face() {
     // A modded grid fin rocket (lattice faces across the flow): four live planar-equivalent

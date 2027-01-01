@@ -267,6 +267,7 @@ mod tests {
     #[test]
     fn rated_core_rps() {
         assert_eq!(SizeClass::Small.max_core_rps(), 220.0);
+        assert_eq!(SizeClass::Compact.max_core_rps(), 185.0);
         assert_eq!(SizeClass::Medium.max_core_rps(), 150.0);
         assert_eq!(SizeClass::Large.max_core_rps(), 100.0);
         assert_eq!(SizeClass::Huge.max_core_rps(), 75.0);

@@ -2,7 +2,8 @@
 //!
 //! Works identically on workbench snapshots (`crate::vehicle::Comp`) and live spawned
 //! vehicle bodies by matching opposing port faces (`cell_a + normal_a == cell_b`,
-//! `normal_a == -normal_b`, equal port size class, compatible port roles).
+//! `normal_a == -normal_b`, equal port size class, compatible port roles). Cells are compared
+//! in half-voxels because the axis of an even cross-section runs between voxels.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -97,13 +98,15 @@ pub struct NozzleInfo {
     pub body: u32,
     pub label: &'static str,
     pub size: SizeClass,
-    /// Effective nozzle width in voxels (`1..=2`, `3..=4`, `5..=7`).
+    /// Effective nozzle width in voxels (`1..=2`, `2..=3`, `3..=4`, `5..=7`).
     pub width_voxels: u8,
     pub is_tvc: bool,
     pub tvc_style: Option<JetTvcStyle>,
     pub is_2d_tvc: bool,
     pub allow_vtol: bool,
     pub mode: JetNozzleMode,
+    /// Whether the nozzle's aperture follows the Nozzle Area input.
+    pub variable_area: bool,
     pub vec_mode: JetVectorMode,
     pub max_angle_deg: f64,
     /// Exhaust exit offset along part-local `+Y`, metres.
@@ -138,8 +141,8 @@ pub struct EngineAssembly {
     pub node_indices: Vec<usize>,
     /// Live component pointers of all parts in this assembly.
     pub comp_ptrs: Vec<usize>,
-    /// Component pointer -> static catalog spec for fast bridge dispatch.
-    pub part_specs: Vec<(usize, &'static PartSpec)>,
+    /// Component pointer -> static catalog spec and definition mirror bitmask for fast bridge dispatch.
+    pub part_specs: Vec<(usize, &'static PartSpec, i32)>,
     /// Body index and body-local voxel origin of each part, including linked sub-bodies.
     pub part_voxels: Vec<(u32, [i32; 3])>,
     pub nozzles: Vec<NozzleInfo>,
@@ -149,9 +152,10 @@ pub struct EngineAssembly {
     pub flex_links: Vec<FlexLinkInfo>,
     /// Representative intake model name for workbench display.
     pub intake_label: &'static str,
-    /// Representative intake position & forward axis (`-Y` local) in grid voxel coords.
-    pub intake_pos: [i32; 3],
-    pub exhaust_pos: [i32; 3],
+    /// Representative intake & exhaust cross-section centers in grid voxel coords, and the
+    /// intake's forward axis (`-Y` local).
+    pub intake_pos: V3,
+    pub exhaust_pos: V3,
     pub forward_grid_dir: V3,
     pub spec: EngineSpec,
     pub static_spec: StaticSpec,
@@ -167,9 +171,16 @@ pub fn rot_dir(r: &[i32; 9], d: [i32; 3]) -> [i32; 3] {
     ]
 }
 
-fn cell_of(pos: [i32; 3], rot: &[i32; 9], o: [i32; 3]) -> [i32; 3] {
-    let d = rot_dir(rot, o);
-    [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]]
+/// Grid cell of the definition-local half-voxel offset `o2`, in half-voxels.
+fn cell2_of(pos: [i32; 3], rot: &[i32; 9], o2: [i32; 3]) -> [i32; 3] {
+    let d = rot_dir(rot, o2);
+    [2 * pos[0] + d[0], 2 * pos[1] + d[1], 2 * pos[2] + d[2]]
+}
+
+/// Center of a part's cross-section in its origin layer, in grid voxel coords.
+fn grid_center(n: &NodeInput, size: SizeClass) -> V3 {
+    let c2 = cell2_of(n.pos, &n.rot, size.center_offset_m().map(|m| (m * 8.0) as i32));
+    v3(c2[0] as f64, c2[1] as f64, c2[2] as f64) * 0.5
 }
 
 fn grid_unit(r: &[i32; 9], d: [i32; 3]) -> V3 {
@@ -229,7 +240,8 @@ pub fn analyze_vehicle_des(comps: &[Comp], des: &Designations) -> Vec<EngineAsse
 #[derive(Clone, Copy)]
 struct WorldPort {
     node: usize,
-    cell: [i32; 3],
+    /// Port center in grid half-voxels.
+    cell2: [i32; 3],
     normal: [i32; 3],
     size: SizeClass,
     role: PortRole,
@@ -255,7 +267,7 @@ pub fn analyze_nodes_with_links(
         return Vec::new();
     }
 
-    // Index all ports by (body, cell) so opposing face lookups are O(1).
+    // Index all ports by (body, half-voxel cell) so opposing face lookups are O(1).
     let mut port_map: HashMap<(u32, [i32; 3]), Vec<WorldPort>> = HashMap::new();
     let mut node_ports: Vec<Vec<WorldPort>> = vec![Vec::new(); nodes.len()];
     let mut flex_at_pos: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
@@ -268,21 +280,20 @@ pub fn analyze_nodes_with_links(
         for p in spec.ports {
             let wp = WorldPort {
                 node: i,
-                cell: cell_of(n.pos, &n.rot, p.offset),
+                cell2: cell2_of(n.pos, &n.rot, p.offset2),
                 normal: rot_dir(&n.rot, p.normal),
                 size: p.size,
                 role: p.role,
             };
-            port_map.entry((n.body, wp.cell)).or_default().push(wp);
+            port_map.entry((n.body, wp.cell2)).or_default().push(wp);
             node_ports[i].push(wp);
         }
     }
 
     // Build undirected adjacency across matching opposing ports.
     // A turbofan's outlet may bolt directly onto a smaller core without an adapter duct.
-    let sizes_compatible = |a: WorldPort, a_kind: PartKind, b: WorldPort, b_kind: PartKind| -> bool {
-        a.size == b.size
-            || (a_kind == PartKind::Fan && a.role == PortRole::Outlet && b.size < a.size)
+    let fan_on_core = |a: WorldPort, a_kind: PartKind, b: WorldPort, b_kind: PartKind| -> bool {
+        (a_kind == PartKind::Fan && a.role == PortRole::Outlet && b.size < a.size)
             || (b_kind == PartKind::Fan && b.role == PortRole::Outlet && a.size < b.size)
     };
     let flows_to = |a: WorldPort, b: WorldPort| -> bool {
@@ -295,18 +306,25 @@ pub fn analyze_nodes_with_links(
         let body = nodes[i].body;
         let kind_i = specs[i].unwrap().kind;
         for wp in &node_ports[i] {
-            let neighbor_cell = [
-                wp.cell[0] + wp.normal[0],
-                wp.cell[1] + wp.normal[1],
-                wp.cell[2] + wp.normal[2],
-            ];
-            let want_normal = [-wp.normal[0], -wp.normal[1], -wp.normal[2]];
-            if let Some(cands) = port_map.get(&(body, neighbor_cell)) {
+            let want_normal = wp.normal.map(|v| -v);
+            let axis = wp.normal.iter().position(|&v| v != 0).unwrap_or(1);
+            let (u, w) = ((axis + 1) % 3, (axis + 2) % 3);
+            // Odd and even cross-sections cannot share an axis: a fan bolted to a core of the other
+            // parity sits half a voxel off it along both transverse axes.
+            for (du, dw) in [(0, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let mut cell2: [i32; 3] = std::array::from_fn(|k| wp.cell2[k] + 2 * wp.normal[k]);
+                cell2[u] += du;
+                cell2[w] += dw;
+                let Some(cands) = port_map.get(&(body, cell2)) else { continue };
                 for other in cands {
                     let kind_o = specs[other.node].unwrap().kind;
+                    let coaxial = (du, dw) == (0, 0);
+                    let sizes_ok = (coaxial && wp.size == other.size)
+                        || (coaxial == (wp.size.is_even() == other.size.is_even())
+                            && fan_on_core(*wp, kind_i, *other, kind_o));
                     if other.node != i
                         && other.normal == want_normal
-                        && sizes_compatible(*wp, kind_i, *other, kind_o)
+                        && sizes_ok
                         && wp.role.compatible(other.role)
                     {
                         if !adj[i].contains(&other.node) {
@@ -366,8 +384,8 @@ pub fn analyze_nodes_with_links(
         flex_used[a] = true;
         flex_used[b] = true;
         let (na, nb) = (&nodes[a], &nodes[b]);
-        let ca = v3(na.pos[0] as f64, na.pos[1] as f64, na.pos[2] as f64) * 0.25;
-        let cb = v3(nb.pos[0] as f64, nb.pos[1] as f64, nb.pos[2] as f64) * 0.25;
+        let ca = grid_center(na, sa.size) * 0.25;
+        let cb = grid_center(nb, sb.size) * 0.25;
         let (pos_a, dir_a, pos_b, dir_b) =
             flex_collar_endpoints(ca, grid_unit(&na.rot, [0, 1, 0]), cb, grid_unit(&nb.rot, [0, 1, 0]));
         let delta = pos_b - pos_a;
@@ -468,7 +486,7 @@ fn build_assembly(
     let mut intake_size = SizeClass::Small;
     let mut intake_type = JetIntakeType::Pitot;
     let mut intake_label: &'static str = "None";
-    let mut intake_pos = nodes[members[0]].pos;
+    let mut intake_pos = grid_center(&nodes[members[0]], specs[members[0]].unwrap().size);
     let mut forward_grid_dir = v3(0.0, -1.0, 0.0);
 
     let mut fan_count = 0u32;
@@ -542,7 +560,7 @@ fn build_assembly(
         let s = specs[i].unwrap();
         let m = n.mark;
         comp_ptrs.push(n.comp_ptr);
-        part_specs.push((n.comp_ptr, s));
+        part_specs.push((n.comp_ptr, s, n.mirror));
         part_voxels.push((n.body, n.pos));
 
         match s.kind {
@@ -555,7 +573,7 @@ fn build_assembly(
                         m.intake_for_size(s.size)
                     };
                     intake_label = intake_type.label();
-                    intake_pos = n.pos;
+                    intake_pos = grid_center(n, s.size);
                     forward_grid_dir = grid_unit(&n.rot, [0, -1, 0]);
                 }
                 intake_count += 1;
@@ -657,6 +675,7 @@ fn build_assembly(
                     is_2d_tvc: false,
                     allow_vtol: false,
                     mode: style.mode(),
+                    variable_area: style.has_variable_area(),
                     vec_mode: JetVectorMode::Pitch2D,
                     max_angle_deg: 0.0,
                     exit_offset_y: SizeClass::nozzle_exit_y_for_width(width_voxels),
@@ -697,6 +716,7 @@ fn build_assembly(
                     is_2d_tvc: style.is_2d(),
                     allow_vtol: style.allow_vtol(),
                     mode: JetNozzleMode::VariableCd,
+                    variable_area: style.has_variable_area(),
                     vec_mode,
                     max_angle_deg: m.max_angle_deg() as f64,
                     exit_offset_y: SizeClass::nozzle_exit_y_for_width(width_voxels),
@@ -720,8 +740,9 @@ fn build_assembly(
 
     let exhaust_pos = nozzles
         .first()
-        .map(|z| z.pos)
-        .unwrap_or_else(|| nodes[*members.last().unwrap()].pos);
+        .and_then(|z| members.iter().copied().find(|&i| nodes[i].index == z.node_index))
+        .or_else(|| members.last().copied())
+        .map_or(intake_pos, |i| grid_center(&nodes[i], specs[i].unwrap().size));
     if intake_count == 0 {
         if let Some(nz) = nozzles.first() {
             forward_grid_dir = -nz.exhaust_grid_dir;
@@ -847,6 +868,7 @@ fn build_assembly(
         plume_scale,
         nozzle_count: nozzles.len() as u32,
         nozzle_mode: primary_nozzle.map_or(JetNozzleMode::VariableCd, |n| n.mode),
+        nozzle_variable_area: nozzles.iter().any(|nz| nz.variable_area),
         is_tvc: primary_nozzle.is_some_and(|n| n.is_tvc),
         vec_mode: primary_nozzle.map_or(JetVectorMode::Pitch2D, |n| n.vec_mode),
         max_angle_deg: primary_nozzle.map_or(20.0, |n| n.max_angle_deg),
@@ -989,20 +1011,26 @@ mod tests {
         let al31 = build("aj_nozzle_tvc_3x3", JetMark { tvc_style: JetTvcStyle::Al31, ..Default::default() });
         assert_eq!(al31.spec.intake_type, JetIntakeType::Dsi);
         assert_eq!(al31.spec.nozzle_mode, JetNozzleMode::VariableCd);
+        assert!(al31.spec.nozzle_variable_area && al31.nozzles[0].variable_area);
         assert_eq!(al31.spec.vec_mode, JetVectorMode::Full3D);
 
         let f135 = build("aj_nozzle_tvc_3x3", JetMark { tvc_style: JetTvcStyle::F135, ..Default::default() });
         assert_eq!(f135.spec.nozzle_mode, JetNozzleMode::VariableCd);
         assert_eq!(f135.spec.vec_mode, JetVectorMode::Vtol90);
 
+        let gimbal = build("aj_nozzle_tvc_3x3", JetMark { tvc_style: JetTvcStyle::Gimbal, ..Default::default() });
+        assert_eq!(gimbal.spec.nozzle_mode, JetNozzleMode::VariableCd);
+        assert!(!gimbal.spec.nozzle_variable_area && !gimbal.nozzles[0].variable_area);
+
         let plain = build("aj_nozzle_var_3x3", JetMark::default());
         assert_eq!(plain.spec.nozzle_mode, JetNozzleMode::Convergent);
+        assert!(!plain.spec.nozzle_variable_area);
         let shaft = build("aj_nozzle_var_3x3", JetMark { nozzle_style: JetNozzleStyle::Industrial, ..Default::default() });
         assert_eq!(shaft.spec.nozzle_mode, JetNozzleMode::Turboshaft);
 
         let f100 = build("aj_nozzle_var_3x3", JetMark { nozzle_style: JetNozzleStyle::F100, ..Default::default() });
         assert_eq!(f100.spec.nozzle_mode, JetNozzleMode::VariableCd);
-        assert!(!f100.spec.is_tvc);
+        assert!(!f100.spec.is_tvc && f100.spec.nozzle_variable_area);
     }
 
     #[test]
@@ -1045,8 +1073,8 @@ mod tests {
         let lp_turb = JetMark { spool: JetSpool::Lp, turb_stages: 6, ..Default::default() };
         let comp_lp = JetMark { spool: JetSpool::Lp, comp_stages: 3, stage_pr_x100: 132, ..Default::default() };
         let comp_hp = JetMark { spool: JetSpool::Hp, comp_stages: 10, stage_pr_x100: 132, ..Default::default() };
-        let fan_y = lookup(&intake_id).unwrap().ports[0].offset[1] + 1;
-        let comp_y = fan_y + lookup(&fan_id).unwrap().ports[1].offset[1] + 1;
+        let fan_y = lookup(&intake_id).unwrap().ports[0].offset2[1] / 2 + 1;
+        let comp_y = fan_y + lookup(&fan_id).unwrap().ports[1].offset2[1] / 2 + 1;
         let suffix = core.label();
         // Fan bolts directly to the smaller core with LP compressor in front of HP compressor.
         let nodes = [
@@ -1166,6 +1194,167 @@ mod tests {
         assert_eq!(asms.len(), 1);
         assert!(asms[0].spec.valid, "bent duct engine should assemble: {:?}", asms[0].diagnostics);
         assert_eq!(asms[0].spec.intake_type, JetIntakeType::ShockCone);
+    }
+
+    /// Quarter turns about Y (row-vector rotations).
+    const ROLLS: [[i32; 9]; 4] = [
+        IDENTITY,
+        [0, 0, -1, 0, 1, 0, 1, 0, 0],
+        [-1, 0, 0, 0, 1, 0, 0, 0, -1],
+        [0, 0, 1, 0, 1, 0, -1, 0, 0],
+    ];
+
+    /// A 2x2 part at height `y` whose axis passes the half-voxel point `(x2, z2)`.
+    fn compact_node(index: usize, def: &str, [x2, z2]: [i32; 2], y: i32, roll: usize, mirror: i32) -> NodeInput {
+        let rot = crate::vehicle::flipped(ROLLS[roll % 4], mirror);
+        let c = rot_dir(&rot, [1, 0, 1]);
+        let pos = [(x2 - c[0]) / 2, y, (z2 - c[2]) / 2];
+        let mut n = node(index, def, pos, rot, JetMark::default());
+        n.mirror = mirror;
+        n
+    }
+
+    /// Intake, compressor, combustor, turbine and nozzle on the axis `at`, turned by `orient(part)`.
+    fn compact_engine(at: [i32; 2], first: usize, orient: impl Fn(usize) -> (usize, i32)) -> Vec<NodeInput> {
+        [("aj_intake_2x2", 0), ("aj_compressor_2x2", 2), ("aj_combustor_2x2", 3), ("aj_turbine_2x2", 4), ("aj_nozzle_var_2x2", 5)]
+            .into_iter()
+            .enumerate()
+            .map(|(k, (def, y))| {
+                let (roll, mirror) = orient(k);
+                compact_node(first + k, def, at, y, roll, mirror)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compact_engine_connects_in_every_roll_and_mirror() {
+        for roll in 0..4 {
+            for mirror in [0, 1, 4, 5] {
+                // Neighbours differ in orientation, so every joint sees a mixed pair.
+                let nodes = compact_engine([1, 1], 0, |k| if k % 2 == 0 { (0, 0) } else { (roll, mirror) });
+                let asms = analyze_nodes(&nodes);
+                assert_eq!(asms.len(), 1, "roll={roll} mirror={mirror}");
+                let a = &asms[0];
+                assert!(a.spec.valid, "roll={roll} mirror={mirror}: {:?}", a.diagnostics);
+                assert_eq!((a.spec.core_size, a.spec.intake_size), (SizeClass::Compact, SizeClass::Compact));
+                assert_eq!(a.nozzles[0].exit_offset_y, 0.375);
+                assert_eq!((a.intake_pos, a.exhaust_pos), (v3(0.5, 0.0, 0.5), v3(0.5, 5.0, 0.5)));
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_compact_engines_stay_separate() {
+        for at in [[5, 1], [-3, 1], [1, 5], [5, 5], [3, 5]] {
+            for roll in 0..4 {
+                let mut nodes = compact_engine([1, 1], 0, |k| (k, 0));
+                nodes.extend(compact_engine(at, 5, |k| (roll + k, 1)));
+                let asms = analyze_nodes(&nodes);
+                assert_eq!(asms.len(), 2, "at={at:?} roll={roll}");
+                assert!(asms.iter().all(|a| a.spec.valid && a.node_indices.len() == 5));
+            }
+        }
+        // Coaxial by origin voxel, but the turned part's axis is one voxel over.
+        let shifted = [
+            node(0, "aj_compressor_2x2", [0, 0, 0], IDENTITY, JetMark::default()),
+            node(1, "aj_combustor_2x2", [0, 1, 0], ROLLS[1], JetMark::default()),
+        ];
+        assert_eq!(analyze_nodes(&shifted).len(), 2);
+    }
+
+    #[test]
+    fn compact_bend_splitter_and_adapters_connect() {
+        let plain = |i, def, pos, rot| node(i, def, pos, rot, JetMark::default());
+        let y_to_z = [1, 0, 0, 0, 0, 1, 0, -1, 0];
+        let y_to_x = [0, 1, 0, 1, 0, 0, 0, 0, -1];
+        let y_to_neg_x = [0, 1, 0, -1, 0, 0, 0, 0, 1];
+        let joined = |a: NodeInput, b: NodeInput| analyze_nodes(&[a, b]).len() == 1;
+        // The bend turns +Y flow to +Z across a 2x2x2 cube; its outlet part covers y = 0..1.
+        let bend = plain(0, "aj_bend_2x2", [0, 1, 0], IDENTITY);
+        assert!(joined(bend.clone(), plain(1, "aj_duct_2x2", [0, 0, 0], IDENTITY)));
+        assert!(joined(bend.clone(), plain(1, "aj_duct_2x2", [0, 2, 2], y_to_z)));
+        assert!(!joined(bend, plain(1, "aj_duct_2x2", [0, 1, 2], y_to_z)));
+        let split = plain(0, "aj_splitter_2x2", [0, 1, 0], IDENTITY);
+        assert!(joined(split.clone(), plain(1, "aj_duct_2x2", [0, 0, 0], IDENTITY)));
+        assert!(joined(split.clone(), plain(1, "aj_duct_2x2", [2, 1, 1], y_to_x)));
+        assert!(joined(split, plain(1, "aj_duct_2x2", [-1, 1, 0], y_to_neg_x)));
+
+        let down = plain(0, "aj_adapter_2to1", [0, 0, 0], IDENTITY);
+        assert!(joined(down.clone(), plain(1, "aj_duct_2x2", [0, -1, 0], IDENTITY)));
+        assert!(joined(down.clone(), plain(1, "aj_duct_1x1", [0, 2, 0], IDENTITY)));
+        assert!(!joined(down, plain(1, "aj_duct_1x1", [1, 2, 0], IDENTITY)));
+        let down = plain(0, "aj_adapter_3to2", [0, 0, 0], IDENTITY);
+        assert!(joined(down.clone(), plain(1, "aj_duct_3x3", [0, -1, 0], IDENTITY)));
+        assert!(joined(down, compact_node(1, "aj_duct_2x2", [1, 1], 2, 3, 1)));
+        // Without a fan, neither odd nor even neighbours connect directly.
+        for other in ["aj_duct_1x1", "aj_duct_3x3"] {
+            assert!(!joined(plain(0, "aj_duct_2x2", [0, 0, 0], IDENTITY), plain(1, other, [0, 1, 0], IDENTITY)));
+        }
+    }
+
+    #[test]
+    fn fans_bolt_to_smaller_cores_of_the_other_parity() {
+        let plain = |i, def: &str, pos| node(i, def, pos, IDENTITY, JetMark::default());
+        // A 2x2 fan drives a 1x1 core behind any of its four voxels, and none beside them.
+        for x in -1..=2 {
+            for z in -1..=2 {
+                for roll in 0..4 {
+                    let nodes = [
+                        compact_node(0, "aj_fan_2x2", [1, 1], 0, roll, roll as i32 & 1),
+                        plain(1, "aj_compressor_1x1", [x, 1, z]),
+                    ];
+                    let behind = (0..=1).contains(&x) && (0..=1).contains(&z);
+                    assert_eq!(analyze_nodes(&nodes).len() == 1, behind, "x={x} z={z} roll={roll}");
+                }
+            }
+        }
+        // Odd fans take a 2x2 core half a voxel off their axis in either direction.
+        for fan in ["aj_fan_3x3", "aj_fan_5x5"] {
+            for at in [[1, 1], [-1, 1], [1, -1], [-1, -1], [3, 1], [1, -3]] {
+                let nodes = [plain(0, fan, [0, 0, 0]), compact_node(1, "aj_compressor_2x2", at, 2, 1, 0)];
+                let near = at.iter().all(|v| v.abs() == 1);
+                assert_eq!(analyze_nodes(&nodes).len() == 1, near, "{fan} {at:?}");
+            }
+        }
+        // Only outward of a fan's outlet: a fan's inlet or an equal-parity offset does not count.
+        for (a, b) in [
+            (plain(0, "aj_compressor_1x1", [0, 0, 0]), plain(1, "aj_fan_2x2", [0, 1, 0])),
+            (plain(0, "aj_fan_3x3", [0, 0, 0]), plain(1, "aj_compressor_1x1", [1, 2, 1])),
+            (plain(0, "aj_intake_2x2", [0, 0, 0]), plain(1, "aj_compressor_1x1", [0, 2, 0])),
+        ] {
+            assert_eq!(analyze_nodes(&[a, b]).len(), 2);
+        }
+
+        let lp = JetMark { spool: JetSpool::Lp, turb_stages: 3, ..Default::default() };
+        let mut nodes = vec![plain(0, "aj_intake_3x3", [0, 0, 0]), plain(1, "aj_fan_3x3", [0, 2, 0])];
+        for (def, y) in [("aj_compressor_2x2", 4), ("aj_combustor_2x2", 5), ("aj_turbine_2x2", 6), ("aj_turbine_2x2", 7), ("aj_nozzle_var_2x2", 8)] {
+            nodes.push(plain(nodes.len(), def, [0, y, 0]));
+        }
+        nodes[5].mark = lp;
+        let a = analyze_nodes(&nodes).pop().unwrap();
+        assert!(a.spec.valid, "{:?}", a.diagnostics);
+        assert_eq!((a.spec.fan_size, a.spec.core_size), (SizeClass::Medium, SizeClass::Compact));
+        let d = SizeClass::Medium.bore_diameter_m() / SizeClass::Compact.bore_diameter_m();
+        assert!((a.spec.effective_bpr() - (1.23 * d * d - 1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compact_flex_ducts_span_between_collar_axes() {
+        // Both collars share the axis (1, 1) in half-voxels, though their origins are a voxel apart.
+        for roll in 0..4 {
+            for mirror in [0, 1, 4, 5] {
+                let nodes = [
+                    compact_node(0, "aj_flex_duct_2x2", [1, 1], 0, 0, 0),
+                    compact_node(1, "aj_flex_duct_2x2", [1, 1], 5, roll, mirror),
+                ];
+                let asms = analyze_nodes_with_links(&nodes, &[(nodes[0].pos, nodes[1].pos)]);
+                assert_eq!(asms.len(), 1);
+                let link = &asms[0].flex_links[0];
+                assert_eq!(link.size, SizeClass::Compact);
+                assert!((link.bench_dist_m - 1.0).abs() < 1e-12, "roll={roll}: {}", link.bench_dist_m);
+                assert!((link.bench_loss - 0.025).abs() < 1e-12);
+            }
+        }
     }
 
     #[test]

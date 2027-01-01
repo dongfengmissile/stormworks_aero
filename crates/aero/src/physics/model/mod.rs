@@ -22,7 +22,7 @@ pub struct JointSettings {
     pub fixed: HashSet<[i32; 3]>,
 }
 use crate::voxel::{Grid, EMPTY, INTERIOR, VOXEL_M};
-use crate::physics::wing::{build_panels, panel_forces, Key, Panel, Role, WingFlow, MAX_DEFLECT};
+use crate::physics::wing::{build_panels, panel_forces, FoilKind, Key, Panel, Role, WingFlow, FIN_DEFAULT, MAX_DEFLECT};
 
 
 mod atmo;
@@ -111,6 +111,13 @@ pub struct Designations {
 }
 
 impl Designations {
+    pub fn default_section(&self, kind: FoilKind) -> usize {
+        match kind {
+            FoilKind::Wing => Some(self.default_foil).filter(|&f| kind.accepts(f)).unwrap_or(0),
+            FoilKind::Fin => self.default_fin.filter(|&f| kind.accepts(f)).unwrap_or(FIN_DEFAULT),
+        }
+    }
+
     /// Wing stiffness multiplier (`marks::FLEX_STIFFNESS_RANGE`).
     pub fn flex_stiffness(&self) -> f64 {
         self.flex_stiffness.unwrap_or(1.0).clamp(0.1, 3.0)
@@ -316,6 +323,10 @@ pub struct Model {
     pub com: V3,
     /// Ixx, Iyy, Izz, Ixy, Iyz, Ixz about the CoM, body frame, kg·m².
     pub inertia: [f64; 6],
+    /// Largest horizontal planform per side, projected onto the body XY plane.
+    pub main_wing_area: f64,
+    /// All lifting surfaces, including tails and missile fins (zero on a bare body).
+    pub lifting_area: f64,
     pub s_ref: f64,
     pub mac_ref: f64,
     pub b_ref: f64,
@@ -390,9 +401,8 @@ impl Model {
         let mut is_cs = vec![false; comps.len()];
         let mut is_wing = vec![false; comps.len()];
         let mut hinge: Vec<Option<V3>> = vec![None; comps.len()];
-        // Parts whose flat mesh pieces lift as their own panels (missile fins far below voxel
-        // size): rocket fins always, other non-block parts once marked as wing. Vanilla wing
-        // parts stay voxel panels, so they keep joining into whole wings.
+        // Only rocket fins need independent sub-voxel mesh panels. Ordinary marked plates
+        // share voxel occupancy, planform area and interference with the wing they touch.
         let mut plates: Vec<(usize, Arc<crate::defs::Def>)> = Vec::new();
         let bare: HashSet<[i32; 3]> = bare_role_blocks(&comps, des, &mut |d| part_kind(lib, d)).into_iter().collect();
         for (i, c) in comps.iter().enumerate() {
@@ -401,10 +411,7 @@ impl Model {
                 let h = c.part_to_aero(d.hinge) - c.part_to_aero(V3::ZERO);
                 hinge[i] = (is_cs[i] && h.len() > 1e-9).then(|| h.norm());
                 is_wing[i] = d.is_wing();
-                // A marked joint half (the pivot head on a flap) is a wing block like its neighbours,
-                // not its own fins.
-                let marked = des.wings.contains(&c.pos) && ![crate::defs::TYPE_RUDDER, crate::defs::TYPE_MULTIBODY].contains(&d.type_) && !d.block;
-                if !d.plates.is_empty() && (d.fins || marked) {
+                if d.fins && !d.plates.is_empty() {
                     plates.push((i, d.clone()));
                     continue;
                 }
@@ -439,9 +446,10 @@ impl Model {
         // else the default.
         let mut marked_foil = vec![false; panels.len()];
         for (p, marked) in panels.iter_mut().zip(&mut marked_foil) {
-            let mark = p.cells.iter().map(|&c| grid.owner[c]).filter(|&o| (o as usize) < comps.len()).find_map(|o| des.foils.get(&comps[o as usize].pos).copied());
+            let mark = p.cells.iter().filter_map(|&c| comps.get(grid.owner[c] as usize))
+                .filter_map(|c| des.foils.get(&c.pos).copied()).find(|&f| FoilKind::Wing.accepts(f));
             *marked = mark.is_some();
-            p.foil = mark.unwrap_or(des.default_foil);
+            p.foil = mark.unwrap_or_else(|| des.default_section(FoilKind::Wing));
         }
         // Voxel panels replace the skin of their cells; plate panels share cells with the body.
         let mut no_skin = vec![false; grid.fill.len()];
@@ -476,7 +484,7 @@ impl Model {
                 cells.retain(|x| seen.insert(*x));
                 let tris: Vec<[V3; 3]> = piece.iter().map(|t| t.0.map(|q| c.part_to_aero(q))).collect();
                 if let Some(mut p) = crate::physics::wing::plate_panel(&pts, &tris, cells, Role::None, com) {
-                    p.foil = des.foils.get(&c.pos).copied().unwrap_or(des.default_fin.unwrap_or(crate::physics::wing::FIN_DEFAULT));
+                    p.foil = des.foils.get(&c.pos).copied().filter(|&f| FoilKind::Fin.accepts(f)).unwrap_or_else(|| des.default_section(FoilKind::Fin));
                     let live = ctrl.map(|f| FinLive { comp: *i, src: LiveSrc::Rocket { a: f.a }, sign: live_sign(c, &p, f.axis, false) });
                     panels.push(p);
                     fin_live.push(live);
@@ -559,9 +567,19 @@ impl Model {
         }
         let body = BodyAero::build(&grid, &no_skin, &skip);
 
+        let mut projected = vec![0.0; panels.len()];
+        for p in panels.iter().filter(|p| p.planform != usize::MAX && p.n.z.abs() >= 0.5) {
+            projected[p.planform] += p.area * p.n.z.abs();
+        }
+        let mut halves = [0.0_f64; 2];
+        for (p, area) in panels.iter().zip(projected) {
+            let side = usize::from(p.centroid.y >= com.y);
+            halves[side] = halves[side].max(area);
+        }
+        let main_wing_area = halves.iter().sum();
         let s: f64 = panels.iter().map(|p| p.area).sum();
         let (s_ref, mac_ref, b_ref) = if s > 1e-6 {
-            let mac = panels.iter().map(|p| p.mac * p.area).sum::<f64>() / s;
+            let mac = panels.iter().map(|p| p.section_mac * p.area).sum::<f64>() / s;
             // Tip-to-tip extent of the lifting surfaces across the flow.
             let ys = panels.iter().flat_map(|p| p.cells.iter().map(|&c| aero_pos(grid.cell(c)).y));
             let (lo, hi) = ys.fold((f64::MAX, f64::MIN), |(a, b), y| (a.min(y), b.max(y)));
@@ -668,6 +686,8 @@ impl Model {
             mass,
             com,
             inertia,
+            main_wing_area,
+            lifting_area: s,
             s_ref,
             mac_ref,
             b_ref,
@@ -725,6 +745,10 @@ impl Model {
     /// One flight condition (FAR `GetClCdCmSteady`), coefficients on S, MAC and span.
     pub fn eval(&self, c: &Cond, stall: &mut [f64]) -> Coeffs {
         let at = atmosphere(c.alt);
+        if at.rho <= 0.0 {
+            stall.fill(0.0);
+            return Coeffs::default();
+        }
         let mach = c.mach.max(0.001);
         let speed = mach * at.a;
         let q = 0.5 * at.rho * speed * speed;
@@ -777,7 +801,7 @@ impl Model {
         let mut mw = V3::ZERO;
         for f in &pf {
             fw += f.force;
-            mw += (f.at - com).cross(f.force);
+            mw += (f.at - com).cross(f.force) + f.torque;
         }
         let qs = q * self.s_ref;
         let f = fw + fb;
@@ -837,19 +861,27 @@ impl Model {
             }
         }
         let washed = wash.iter().map(|w| w.len()).fold(0.0, f64::max);
-        if speed.max(washed) < 1.0 || !speed.is_finite() {
+        let spinning = bodies.iter().any(|b| b.omega.dot(b.omega) > 1e-12);
+        if at.rho <= 0.0 || (speed.max(washed) < 1.0 && !spinning) || !speed.is_finite() {
             stall.iter_mut().for_each(|s| *s = 0.0);
             return Vec::new();
         }
         // Standing still in the propwash: the panels' Mach and Reynolds numbers come from the wash.
-        let speed = speed.max(washed);
-        let mach = speed / at.a;
+        let mut speed = speed.max(washed);
+        if spinning && speed < 1.0 {
+            for (p, &b) in self.panels.iter().zip(&owner) {
+                let lb = &bodies[b];
+                let arm = lb.to_world(p.centroid) - lb.com;
+                speed = speed.max(lb.omega.cross(arm).len() + 0.5 * p.b * lb.omega.cross(lb.dir_to_world(p.s)).len());
+            }
+        }
+        let mach = (speed / at.a).max(0.001);
         let re_m = reynolds_per_m(&at, mach);
         let mut out = Vec::new();
 
         // Fuselage (slender body) in the main body's frame.
         let flow = body_flow(mach, re_m, self.body.length.max(0.25));
-        let (fb, mbm) = if v_main.len() >= 1.0 {
+        let (fb, mbm) = if v_main.len() >= 1.0 || spinning {
             self.body.forces(&flow, -mb.dir_to_aero(v_main), mb.axial_to_aero(mb.omega), self.com, at.rho)
         } else {
             (V3::ZERO, V3::ZERO)
@@ -865,10 +897,8 @@ impl Model {
             .map(|(i, (p, &b))| {
                 let lb = &bodies[b];
                 // Skip cloning `cells` (unused by `panel_forces`) on every physics tick.
-                let mut w = Panel { cells: Vec::new(), fwd: p.fwd.clone(), aft: p.aft.clone(), ..*p };
-                if let Some(&phi) = ground.get(i) {
-                    w.ar = (p.ar / phi.clamp(0.25, 1.0)).min(30.0); // induced drag ×φ, lift slope up (Helmbold)
-                }
+                let mut w = Panel { cells: Vec::new(), fwd: p.fwd.clone(), aft: p.aft.clone(), wake: p.wake.clone(), ..*p };
+                w.ground = ground.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0);
                 w.centroid = lb.to_world(p.centroid);
                 w.n = lb.dir_to_world(p.n);
                 w.u = lb.dir_to_world(p.u);
@@ -881,7 +911,7 @@ impl Model {
         let deflect = if deflect.len() == world.len() { deflect } else { &zero };
         let pf = panel_forces(&world, &wf, &|i, p| air(&bodies[owner[i]], p) + wash[i], deflect, stall);
         for (f, &b) in pf.iter().zip(&owner) {
-            out.push(LiveForce { body: b, force: f.force, at: f.at, torque: V3::ZERO });
+            out.push(LiveForce { body: b, force: f.force, at: f.at, torque: f.torque });
         }
         // After the panels (the flight data reads force 1 + i as panel i): each gets its own drag arrow.
         for (b, force, point) in self.bluff_forces(bodies, main, &at) {

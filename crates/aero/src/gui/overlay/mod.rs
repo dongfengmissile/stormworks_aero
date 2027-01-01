@@ -365,7 +365,7 @@ impl Overlay {
         self.model_dirty = true;
         self.store_marks();
         self.status = if crate::markhooks::HOOKED.load(Ordering::Relaxed) {
-            "marks are stored on the parts: save the vehicle to keep them".into()
+            String::new()
         } else {
             "marks are kept for this session only (the game's save could not be hooked, see aero.log)".into()
         };
@@ -491,7 +491,7 @@ impl Overlay {
             Some(m) => {
                 let items = [
                     ("Mass", format!("{:.0} kg", m.mass)),
-                    ("Wing area", format!("{:.2} m²", m.s_ref)),
+                    ("Main / total lifting area", format!("{:.2} / {:.2} m²", m.main_wing_area, m.lifting_area)),
                     ("MAC", format!("{:.2} m", m.mac_ref)),
                     ("Span", format!("{:.2} m", m.b_ref)),
                     ("Panels", m.panels.len().to_string()),

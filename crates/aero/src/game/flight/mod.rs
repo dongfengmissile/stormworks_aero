@@ -938,7 +938,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     sleep_fresh.push(id);
                     if !dust.is_empty() {
                         let pace = Some((bodies[main], mb.world_to_grid(mb.com), mb.com, V3::ZERO));
-                        fx_out.push(crate::fx::Snapshot { id, now: craft.trails.now, dt, trails: Vec::new(), clouds: Vec::new(), cones: Vec::new(), dust, pace });
+                        fx_out.push(crate::fx::Snapshot { id, now: craft.trails.now, dt, trails: Vec::new(), clouds: Vec::new(), lerx: Vec::new(), cones: Vec::new(), dust, pace });
                     }
                 }
             }
@@ -1296,6 +1296,10 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             for c in &mut clouds {
                 c.body = bodies.get(c.body).copied().unwrap_or(0);
             }
+            let mut lerx = crate::fx::lerx::vortices(&model, &lbs, rh, craft.dt, &mut craft.mist);
+            for c in &mut lerx {
+                c.body = bodies.get(c.body).copied().unwrap_or(0);
+            }
             let mut cones = if crate::fx::MACH_CLOUDS.load(Ordering::Relaxed) {
                 crate::fx::mach::mach_cones(&model, &lbs, &forces[..n_aero], rh, craft.dt, &mut craft.mach)
             } else {
@@ -1362,7 +1366,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
             static FX_LOG_MS: AtomicU64 = AtomicU64::new(0);
             let ms = crate::game::editor::now_ms();
             let condensing = vortices.iter().any(|v| crate::fx::condensed_radius(v.gamma, v.core, v.rho, v.dp_sat) > 0.0);
-            let busy = condensing || !clouds.is_empty() || !cones.is_empty();
+            let busy = condensing || !clouds.is_empty() || !lerx.is_empty() || !cones.is_empty();
             let status = cfg!(feature = "logging") && vcom.len() > 30.0;
             if (busy || status) && ms.saturating_sub(FX_LOG_MS.load(Ordering::Relaxed)) > if busy { 5000 } else { 15000 } {
                 FX_LOG_MS.store(ms, Ordering::Relaxed);
@@ -1384,9 +1388,9 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     .iter()
                     .map(|v| format!("G{:.0} core {:.2} R {:.2}", v.gamma, v.core, crate::fx::condensed_radius(v.gamma, v.core, v.rho, v.dp_sat)))
                     .collect();
-                log_line(&format!("effects: vehicle {id}: fog {fog:.2} rain {rain:.2} humidity {rh:.2} at {:.0} m, {:.0} m/s; tips {tips:?}; {} wing panels condensing; {} Mach cones", own_com.y, vcom.len(), clouds.len(), cones.len()));
+                log_line(&format!("effects: vehicle {id}: fog {fog:.2} rain {rain:.2} humidity {rh:.2} at {:.0} m, {:.0} m/s; tips {tips:?}; {} wing panels and {} strake vortices condensing; {} Mach cones", own_com.y, vcom.len(), clouds.len(), lerx.len(), cones.len()));
             }
-            if !craft.trails.is_empty() || !clouds.is_empty() || !cones.is_empty() || !dust.is_empty() {
+            if !craft.trails.is_empty() || !clouds.is_empty() || !lerx.is_empty() || !cones.is_empty() || !dust.is_empty() {
                 let trails = craft
                     .trails
                     .tips
@@ -1402,7 +1406,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                     .collect();
                 let mb = model.main_body.min(lbs.len() - 1);
                 let pace = bodies.get(mb).map(|&b| (b, lbs[mb].world_to_grid(lbs[mb].com), lbs[mb].com, lbs[mb].vel));
-                fx_out.push(crate::fx::Snapshot { id, now: craft.trails.now, dt: craft.dt, trails, clouds, cones, dust, pace });
+                fx_out.push(crate::fx::Snapshot { id, now: craft.trails.now, dt: craft.dt, trails, clouds, lerx, cones, dust, pace });
             }
         } else {
             craft.trails = crate::fx::Trails::default();
@@ -1509,7 +1513,7 @@ pub(crate) unsafe fn on_post_step_sync(physics_scene: usize) {
                 d.margin = Some((cg - w).dot(nose));
             }
             d.mac = model.mac_ref;
-            d.ground = wing_height.map(|h| (h, crate::physics::model::ground_effect(h, model.b_ref)));
+            d.ground = wing_height.map(|h| (h, ground.iter().copied().fold(1.0, f64::min)));
             d.step = craft.dt;
             debug.push(d);
         }

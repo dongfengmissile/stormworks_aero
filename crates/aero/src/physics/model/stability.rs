@@ -1,7 +1,5 @@
 //! AoA/Mach sweeps, neutral point, stability derivatives, and linearised simulation.
 
-use std::f64::consts::PI;
-
 use super::{atmosphere, Coeffs, Cond, Model, G};
 use crate::math::{v3, V3};
 
@@ -46,52 +44,22 @@ impl Model {
 
     pub fn stability(&self, mach: f64, alt: f64, flap: f64) -> Stability {
         let at = atmosphere(alt);
-        let u0 = at.a * mach;
+        let u0 = at.a * mach.max(0.001);
         let q = 0.5 * at.rho * u0 * u0;
         let (s, c, b, m) = (self.s_ref, self.mac_ref, self.b_ref, self.mass.max(1e-3));
         let [ix, iy, iz, ixy, iyz, ixz] = self.inertia;
-        let cl_req = m * G / (q * s);
+        let cl_req = m * G / (q * s).max(1e-9);
         let base = Cond { mach, alt, flap, ..Default::default() };
-        let at_alpha = |a: f64, extra: &dyn Fn(&mut Cond)| {
-            let mut cond = Cond { alpha: a, ..base };
-            extra(&mut cond);
-            self.eval(&cond, &mut self.fresh_stall())
-        };
-        // Trim: secant on CL(α) = CL_req from 0° and 10° (FAR).
-        let f = |a: f64| at_alpha(a, &|_| {}).cl - cl_req;
-        let (mut x0, mut x1) = (0.0, 10f64.to_radians());
-        let (mut f0, mut f1) = (f(x0), f(x1));
-        let mut converged = false;
-        for _ in 0..50 {
-            if (f1 - f0).abs() < 1e-12 {
-                break;
-            }
-            let x2 = (x1 - f1 * (x1 - x0) / (f1 - f0)).clamp(-PI / 2.0, PI / 2.0);
-            if (x2 - x1).abs() <= 1e-4 + 1e-4 * x1.abs() {
-                x1 = x2;
-                converged = true;
-                break;
-            }
-            x0 = x1;
-            f0 = f1;
-            x1 = x2;
-            f1 = f(x1);
-        }
-        let alpha = if converged { x1 } else { 0.0 };
-        let nom = at_alpha(alpha, &|_| {});
-        let trim_note = if (nom.cl - cl_req).abs() / cl_req.abs().max(1e-9) > 0.1 {
-            if nom.cl > cl_req {
-                "<"
-            } else {
-                ">"
-            }
-        } else {
-            ""
-        };
+        let eval = |cond: Cond| self.eval(&cond, &mut self.fresh_stall());
+        let (trim, nom, trim_note) = longitudinal_trim(base, cl_req, &eval);
+        let alpha = trim.alpha;
         // Central differences.
         let d = |h: f64, set: &dyn Fn(&mut Cond, f64)| {
-            let p = at_alpha(alpha, &|c| set(c, h));
-            let n = at_alpha(alpha, &|c| set(c, -h));
+            let mut plus = trim;
+            let mut minus = trim;
+            set(&mut plus, h);
+            set(&mut minus, -h);
+            let (p, n) = (eval(plus), eval(minus));
             let k = 1.0 / (2.0 * h);
             Coeffs {
                 cl: (p.cl - n.cl) * k,
@@ -116,6 +84,8 @@ impl Model {
             u0,
             cl: nom.cl,
             cd: nom.cd,
+            cm: nom.cm,
+            pitch: trim.pitch,
             cl_req,
             alpha,
             trim_note,
@@ -147,12 +117,58 @@ impl Model {
     }
 }
 
+/// Damped Newton on lift and pitch moment. When elevator authority is absent or
+/// exhausted, report the best neutral-elevator lift match instead of claiming trim.
+fn longitudinal_trim(base: Cond, cl_req: f64, eval: &dyn Fn(Cond) -> Coeffs) -> (Cond, Coeffs, &'static str) {
+    let residual = |c: Coeffs| (c.cl - cl_req).hypot(c.cm);
+    let mut at = base;
+    let mut c = eval(at);
+    for _ in 0..16 {
+        if residual(c) < 1e-6 {
+            return (at, c, "");
+        }
+        let da = 1e-4;
+        let de = if at.pitch > 0.99 { -1e-3 } else { 1e-3 };
+        let a = eval(Cond { alpha: at.alpha + da, ..at });
+        let e = eval(Cond { pitch: at.pitch + de, ..at });
+        let (la, le) = ((a.cl - c.cl) / da, (e.cl - c.cl) / de);
+        let (ma, me) = ((a.cm - c.cm) / da, (e.cm - c.cm) / de);
+        let det = la * me - le * ma;
+        if det.abs() < 1e-9 || !det.is_finite() {
+            break;
+        }
+        let alpha = ((cl_req - c.cl) * me + c.cm * le) / det;
+        let pitch = (-(cl_req - c.cl) * ma - c.cm * la) / det;
+        let Some((next, cn)) = (0..7).find_map(|i| {
+            let k = 0.5_f64.powi(i);
+            let next = Cond { alpha: (at.alpha + alpha * k).clamp(-0.45, 0.65), pitch: (at.pitch + pitch * k).clamp(-1.0, 1.0), ..base };
+            let cn = eval(next);
+            (residual(cn) < residual(c)).then_some((next, cn))
+        }) else { break };
+        (at, c) = (next, cn);
+    }
+    let mut best = (base, eval(base));
+    for step in [2.0_f64, 0.2, 0.02, 0.002] {
+        let center = best.0.alpha;
+        for i in -10..=10 {
+            let trial = Cond { alpha: center + (i as f64 * step).to_radians(), ..base };
+            let c = eval(trial);
+            if (c.cl - cl_req).abs() < (best.1.cl - cl_req).abs() {
+                best = (trial, c);
+            }
+        }
+    }
+    (best.0, best.1, "Cannot balance lift and pitch. Showing closest lift at neutral elevator.")
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Stability {
     pub u0: f64,
     pub cl: f64,
     pub cd: f64,
     pub cl_req: f64,
+    pub cm: f64,
+    pub pitch: f64,
     pub alpha: f64,
     pub trim_note: &'static str,
     pub inertia: [f64; 6],
@@ -190,7 +206,8 @@ impl Stability {
             let [ix, _, iz, _, _, ixz] = s.inertia;
             let d = 1.0 - ixz * ixz / (ix * iz);
             let (lb, nb, lp, np, lr, nr) = (s.lb / d, s.nb / d, s.lp / d, s.np / d, s.lr / d, s.nr / d);
-            let (ki, kn) = (ixz / ix, ixz / iz);
+            // The stored off-diagonal is already −Σm xz. Inverting I negates it.
+            let (ki, kn) = (-ixz / ix, -ixz / iz);
             [
                 [s.yb / s.u0, s.yp / s.u0, s.yr / s.u0 - 1.0, G * s.alpha.cos() / s.u0],
                 [lb + ki * nb, lp + ki * np, lr + ki * nr, 0.0],

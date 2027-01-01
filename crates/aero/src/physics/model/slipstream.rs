@@ -384,7 +384,7 @@ impl Model {
             hub: d.root * s,
             chord: d.chord * s * u.width,
             blades,
-            foil: if u.airscrew { 2 } else { 4 }, // NACA 2412 propellers, NACA 0012 rotors and tail rotors
+            foil: if u.airscrew { crate::physics::prop::PROPELLER_FOIL } else { crate::physics::prop::ROTOR_FOIL },
             propeller: u.airscrew,
             tail_rotor: u.tail_rotor,
             // Tail rotor heads have their flap hinge skewed 45° (δ3) to keep the blades' flapping down.

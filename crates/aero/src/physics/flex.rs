@@ -177,7 +177,7 @@ impl WingFlexSpec {
         if !eligible {
             return Self::default();
         }
-        let af = &crate::physics::wing::AEROFOILS[panel.foil.min(crate::physics::wing::AEROFOILS.len() - 1)];
+        let af = panel.aerofoil();
         let e_u = panel.u.norm();
         let e_s = panel.s.norm();
         // Orient e_n upward (aero -z) for horizontal surfaces so positive q_h is always "up".
@@ -386,7 +386,7 @@ impl WingFlexSpec {
             a_soft_limit,
             lco_h_frac,
             m_dd,
-            cm0: -0.22 * af.cl0,
+            cm0: -0.22 * af.cl0 * panel.camber_sign * n_sign,
             lift_share,
         };
         spec.fit_swept_ea(grid, panel.cells.iter().copied());
@@ -653,17 +653,12 @@ impl WingFlexState {
         let dy = spec.span * D_ETA;
         let vspan = spec.visual_span.max(spec.span).max(0.25);
         let dip = transonic_dip(inp.mach, spec.m_dd);
-        let cm0_fade = (1.0 - ((inp.mach - 0.65) / 0.55).clamp(0.0, 1.0)) * spec.cm0;
+        let cm0_fade = crate::physics::wing::camber_fade(inp.mach) * spec.cm0;
         let stall = inp.stall.clamp(0.0, 1.0);
 
-        // AC-to-EA offset follows the AC with Mach: aft past mid-chord supersonic, where it goes
-        // negative and the circulatory pitch stiffness turns restoring. Grows mildly in the dip.
-        let x_ac_mid = crate::physics::wing::flex_ac_from_mid_chord(inp.mach, spec.mac, spec.tan_sweep.abs());
+        let x_ac_mid = crate::physics::wing::ac_from_mid_chord(inp.mach, spec.mac);
         let x_ea_mid = -a * b;
-        let mut e_ac = x_ac_mid - x_ea_mid;
-        if e_ac > 0.0 {
-            e_ac *= 1.0 + 0.12 * dip;
-        }
+        let e_ac = x_ac_mid - x_ea_mid;
         // Subsonic Theodorsen/Wagner fades to supersonic piston theory by Mach 1.35: no apparent
         // mass, no wake lag (φ(0) = 1) and downwash taken at mid-chord instead of 3/4 chord.
         let sub_t = ((inp.mach - 0.90) / 0.45).clamp(0.0, 1.0);
@@ -1296,10 +1291,17 @@ mod tests {
                 cells,
                 role: Role::None,
                 n: v3(0.0, 0.0, -1.0),
+                camber_sign: 1.0,
                 u: v3(1.0, 0.0, 0.0),
                 s: v3(0.0, 1.0, 0.0),
                 b,
                 mac,
+                planform: 0,
+                section_mac: mac,
+                system_span: 2.0 * b,
+                ground: 1.0,
+                wake: Vec::new(),
+                min_t_c: 0.0,
                 area: b * mac,
                 taper: 0.6,
                 tan_sweep: 0.7, // ~35 deg sweep
@@ -1545,14 +1547,14 @@ mod tests {
     }
     #[test]
     fn supersonic_ac_shift_stabilizes_past_transonic_bucket() {
-        use crate::physics::wing::{flex_ac_from_mid_chord, flex_lift_slope, Panel, Role, AEROFOILS};
+        use crate::physics::wing::{ac_from_mid_chord, flex_lift_slope, Panel, Role, AEROFOILS};
         use crate::voxel::Grid;
 
         let mac = 2.5;
-        assert!((flex_ac_from_mid_chord(0.5, mac, 1.0) - 0.25 * mac).abs() < 1e-12);
-        assert!(flex_ac_from_mid_chord(1.8, mac, 1.0).abs() < 1e-12, "AC at mid-chord once the leading edge is supersonic");
+        assert!((ac_from_mid_chord(0.5, mac) - 0.25 * mac).abs() < 1e-12);
+        assert!(ac_from_mid_chord(1.8, mac).abs() < 1e-12, "AC at mid-chord once the leading edge is supersonic");
         // Continuous through Mach 1.
-        assert!((flex_ac_from_mid_chord(1.0 - 1e-9, mac, 1.0) - flex_ac_from_mid_chord(1.0, mac, 1.0)).abs() < 1e-6);
+        assert!((ac_from_mid_chord(1.0 - 1e-9, mac) - ac_from_mid_chord(1.0, mac)).abs() < 1e-6);
 
         // 45 deg swept biconvex wing: 4 m semispan, 2.5 m chord, 1 voxel thick.
         let (span_vox, chord_vox) = (16usize, 10usize);
@@ -1576,10 +1578,17 @@ mod tests {
             cells,
             role: Role::None,
             n: v3(0.0, 0.0, -1.0),
+            camber_sign: 1.0,
             u: v3(1.0, 0.0, 0.0),
             s: v3(0.0, 1.0, 0.0),
             b,
             mac,
+            planform: 0,
+            section_mac: mac,
+            system_span: 2.0 * b,
+            ground: 1.0,
+            wake: Vec::new(),
+            min_t_c: 0.0,
             area: b * mac,
             taper: 0.3,
             tan_sweep: 1.0,

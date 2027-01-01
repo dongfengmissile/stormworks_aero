@@ -17,6 +17,9 @@ use std::f64::consts::PI;
 use crate::math::V3;
 use crate::physics::wing::{skin_friction, AEROFOILS};
 
+pub const PROPELLER_FOIL: usize = 2; // NACA 2412
+pub const ROTOR_FOIL: usize = 4; // NACA 0012
+
 /// Rotor geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct Prop {
@@ -1176,7 +1179,7 @@ mod rotors {
         // Just short of the stall: more drag than the attached polar's 0.01·cl².
         let a = 0.95 * fast;
         let (cl, cd) = section(4, a, 0.45, 3e6);
-        let cd0 = 2.0 * skin_friction(3e6, 0.45) * AEROFOILS[4].form_factor();
+        let cd0 = 2.0 * skin_friction(3e6, 0.45) * AEROFOILS[ROTOR_FOIL].form_factor();
         let (_, slope, _) = stall_angle(4, 0.45);
         let sep = (slope * a - cl) * a.sin();
         println!("alpha {:.1} deg: cl {cl:.3} cd {cd:.4} (separation {sep:.4})", a.to_degrees());

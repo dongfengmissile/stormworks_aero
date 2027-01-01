@@ -34,6 +34,14 @@ uniform vec3 amb_high;
 vec3 droplet_light(float sky, float shade) {
     return mix(amb_low, amb_high, sky) + sun_col * shade;
 }
+
+// Colour of condensed mist with an optical depth `over` of mist above it. The wing's mist, the
+// strakes' vortices and the trails all take it: of one colour, they blend into each other where
+// they overlap, whichever is drawn first.
+vec3 mist_light(float over) {
+    float lit = exp(-0.08 * over);
+    return 0.9 * droplet_light(mix(0.5, 1.0, lit), mix(0.4, 1.0, lit));
+}
 "
     };
 }
@@ -200,13 +208,169 @@ void main() {
         vec2 s = density(q);
         if (s.x <= 0.0) continue;
         float a = 1.0 - exp(-s.x * dt);
-        float lit = exp(-0.08 * s.y);
-        col += trans * a * 0.9 * droplet_light(mix(0.5, 1.0, lit), mix(0.4, 1.0, lit));
+        col += trans * a * mist_light(s.y);
         trans *= 1.0 - a;
         if (trans < 0.01) break;
     }
     if (trans > 0.999) discard;
     float fog = 1.0 / exp(v_w * fog_density);
+    color_out = vec4(col, 1.0 - trans) * fog;
+}
+");
+
+/// Floats per vertex attribute of a strake vortex's box (`fx::lerx::VortexVertex`).
+pub const VORTEX_ATTRS: [usize; 14] = [4; 14];
+
+pub const VORTEX_VERTEX: &str = "#version 330
+layout(location = 0) in vec4 pos; // camera-relative, and 1 when the camera is in the box
+layout(location = 1) in vec4 apex;
+layout(location = 2) in vec4 ax_x;
+layout(location = 3) in vec4 ax_s;
+layout(location = 4) in vec4 ax_n;
+layout(location = 5) in vec4 out0;
+layout(location = 6) in vec4 out1;
+layout(location = 7) in vec4 up0;
+layout(location = 8) in vec4 up1;
+layout(location = 9) in vec4 r0;
+layout(location = 10) in vec4 r1;
+layout(location = 11) in vec4 k0;
+layout(location = 12) in vec4 k1;
+layout(location = 13) in vec4 par;
+uniform mat4 view_proj;
+out vec4 v_pos;
+flat out vec4 f_apex, f_x, f_s, f_n, f_o0, f_o1, f_h0, f_h1, f_r0, f_r1, f_k0, f_k1, f_par;
+void main() {
+    gl_Position = view_proj * vec4(pos.xyz, 1.0);
+    v_pos = vec4(pos.xyz, gl_Position.w);
+    f_apex = apex; f_x = ax_x; f_s = ax_s; f_n = ax_n;
+    f_o0 = out0; f_o1 = out1; f_h0 = up0; f_h1 = up1; f_r0 = r0; f_r1 = r1; f_k0 = k0; f_k1 = k1;
+    f_par = par;
+}
+";
+
+// A strake's vortex (`fx::lerx`): the camera ray marched through its box, in its frame (x aft from
+// the apex, y outboard, z up off the wing). Vapour like the wing's mist, lit as it is: soft to
+// nothing at its edge, in filaments wound round it that ride the flow. Aft it spreads, flattens and
+// thins into the sheet over the wing; ragged where it has burst.
+pub const VORTEX_FRAGMENT: &str = concat!("#version 330
+in vec4 v_pos; // camera-relative, view depth
+flat in vec4 f_apex; // apex (camera-relative), length, m
+flat in vec4 f_x, f_s, f_n; // aft, outboard and up axes; burst point (m aft), core / radius, twist (rad/m)
+flat in vec4 f_o0, f_o1, f_h0, f_h1, f_r0, f_r1, f_k0, f_k1; // stations: axis outboard, axis up, radius (m), extinction per unit excess (1/m)
+flat in vec4 f_par; // seed, air flowed past (m), widest radius (m), 0
+uniform sampler2D gdepth;
+uniform vec2 target_size;
+uniform float fog_density;
+out vec4 color_out;
+", noise_glsl!(), scene_w_glsl!(), light_glsl!(), "
+// Weight of a station at distance d from the point (a quadratic B-spline: no kinks between them).
+vec4 weight(vec4 d) {
+    vec4 e = max(1.5 - d, 0.0);
+    return mix(0.5 * e * e, 0.75 - d * d, lessThan(d, vec4(0.5)));
+}
+
+// How far it has spread into the wing's mist at station coordinate t (0: at the strake, 1: aft),
+// and its lateral stretch there (STRETCH, FLAT: fx::lerx).
+float spread(float t) { return smoothstep(2.0, 6.5, t); }
+vec4 stretch(vec4 t) { return mix(vec4(1.25), vec4(2.2), smoothstep(2.0, 6.5, t)); }
+
+// Extinction at p (the vortex's frame), 1/m, and the optical depth of the vortex over it, and how far to
+// the next sample, m: a few across the vortex where it is, less than to its edge outside it.
+vec3 density(vec3 p) {
+    float len = f_apex.w;
+    if (p.x <= 0.0 || p.x >= len) return vec3(0.0, 0.0, 0.05);
+    float t = 7.0 * sqrt(p.x / len);
+    vec4 w0 = weight(abs(vec4(0.0, 1.0, 2.0, 3.0) - t)), w1 = weight(abs(vec4(4.0, 5.0, 6.0, 7.0) - t));
+    float iw = 1.0 / (dot(w0, vec4(1.0)) + dot(w1, vec4(1.0)));
+    float r = (dot(w0, f_r0) + dot(w1, f_r1)) * iw;
+    float aft = spread(t);
+    vec2 c = vec2((p.y - (dot(w0, f_o0) + dot(w1, f_o1)) * iw) / mix(1.25, 2.2, aft), p.z - (dot(w0, f_h0) + dot(w1, f_h1)) * iw);
+    float d = length(c);
+    // LUMP = 1.4 (fx::lerx).
+    float next = max(0.25 * r, 0.7 * (d - 1.4 * r));
+    if (d >= 1.4 * r) return vec3(0.0, 0.0, next);
+    float k = (dot(w0, f_k0) + dot(w1, f_k1)) * iw;
+    float seed = f_par.x;
+    float torn = smoothstep(0.0, 6.0 * f_par.z, p.x - f_x.w);
+    // Lumps as long as the vortex is wide, on the flow.
+    float sc = 0.35 / max(f_par.z, 0.1);
+    float along = (p.x - f_par.y) * sc;
+    float lump = 0.6 * noise(vec2(along, seed)) + 0.4 * noise(vec2(along * 2.7, seed + 9.0));
+    float n = 0.0, straight = smoothstep(2.5, 5.0, t);
+    if (straight < 1.0) {
+        // Filaments: points round the axis (no seam), turned with the swirl; the inner turns lead.
+        float a = f_n.w * p.x + 2.5 * (1.0 - d / (1.4 * r)) * sign(f_n.w);
+        float ca = cos(a), sa = sin(a);
+        vec2 q = c / max(d, 1e-4);
+        q = vec2(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
+        n = 0.55 * noise(q * 1.8 + vec2(seed, along * 0.5)) + 0.45 * noise(vec2(q.x * 4.5 + along * 1.2, q.y * 4.5 + seed));
+    }
+    if (straight > 0.0) {
+        // Aft they straighten along the flow, as the streaks of the wing's mist.
+        float across = c.x / max(f_r0.w, 0.02) + seed;
+        n = mix(n, 0.6 * noise(vec2(across * 1.6, along * 0.5)) + 0.4 * noise(vec2(across * 3.7 + 31.0, along * 1.1)), straight);
+    }
+    // They reach out of its edge unevenly: no smooth tube.
+    float rough = max(aft, torn);
+    float rl = r * mix(0.75 + 0.3 * lump + 0.35 * n, 0.4 + 0.5 * lump + 0.5 * n, torn);
+    float rho = d / rl;
+    if (rho >= 1.0) return vec3(0.0, 0.0, next);
+    // The drop past saturation: a Rankine vortex's (`fx::chord_depth`).
+    float co = f_s.w, c2 = co * co;
+    float ex = rho > co ? 1.0 / (rho * rho) - 1.0 : 2.0 / c2 - rho * rho / (c2 * c2) - 1.0;
+    // Droplet growth, not the excess, bounds the core's (GROWN = 1.9, THINNED = 0.6, fx::lerx); the
+    // narrow start of the cone is the fainter for its width.
+    float e = k * ex, cap = 1.9 * (1.0 - 0.6 * aft) / max(max(r, 0.7 * f_r0.w), 0.02);
+    // The noise only thins it, as the wing's mist: the edge and the aft part the most. Gone before
+    // the box ends.
+    float u = (1.0 - rho * rho) * (1.0 - smoothstep(5.8, 6.9, t));
+    float amp = mix(0.3, 0.5, max(rho, rough));
+    e = e / (1.0 + e / cap) * u * u * mix(1.0 - 2.0 * amp, 1.0, smoothstep(0.15, 0.75, n)) * mix(1.0, 1.6 * lump, 0.6 * rough);
+    // Over it: up to the top of the vortex, through mist thinning that way.
+    float over = 0.4 * e * max(sqrt(max(rl * rl - c.x * c.x, 0.0)) - c.y, 0.0);
+    return vec3(e * e / (e + 0.25), over, next);
+}
+
+void main() {
+    float tf = length(v_pos.xyz);
+    vec3 dir = v_pos.xyz / tf;
+    float scene_t = scene_w() / (v_pos.w / tf);
+    // The ray in the vortex's frame, through the slabs the box is made of.
+    vec3 o = -vec3(dot(f_apex.xyz, f_x.xyz), dot(f_apex.xyz, f_s.xyz), dot(f_apex.xyz, f_n.xyz));
+    vec3 d = vec3(dot(dir, f_x.xyz), dot(dir, f_s.xyz), dot(dir, f_n.xyz));
+    // As `fx::lerx::vortex_mesh`.
+    vec4 g0 = 1.4 * f_r0, g1 = 1.4 * f_r1;
+    vec4 s0 = g0 * stretch(vec4(1.5, 2.5, 3.5, 4.5)), s1 = g1 * stretch(vec4(5.5, 6.5, 7.5, 8.5));
+    vec4 ylo = min(f_o0 - s0, f_o1 - s1), yhi = max(f_o0 + s0, f_o1 + s1);
+    vec4 zlo = min(f_h0 - g0, f_h1 - g1), zhi = max(f_h0 + g0, f_h1 + g1);
+    vec3 lo = vec3(0.0, min(min(ylo.x, ylo.y), min(ylo.z, ylo.w)), min(min(zlo.x, zlo.y), min(zlo.z, zlo.w)));
+    vec3 hi = vec3(f_apex.w, max(max(yhi.x, yhi.y), max(yhi.z, yhi.w)), max(max(zhi.x, zhi.y), max(zhi.z, zhi.w)));
+    vec3 sd = vec3(abs(d.x) < 1e-6 ? 1e-6 : d.x, abs(d.y) < 1e-6 ? 1e-6 : d.y, abs(d.z) < 1e-6 ? 1e-6 : d.z);
+    vec3 ta = (lo - o) / sd, tb = (hi - o) / sd;
+    vec3 tn = min(ta, tb), tx = max(ta, tb);
+    float t0 = max(max(max(tn.x, tn.y), tn.z), 0.0);
+    float t1 = min(min(min(tx.x, tx.y), tx.z), scene_t);
+    if (t1 <= t0) discard;
+    float j = hash(gl_FragCoord.xy);
+    float t = t0 + 0.2 * f_r0.w * j;
+    vec3 col = vec3(0.0);
+    float trans = 1.0;
+    for (int i = 0; i < 48; i++) {
+        if (t >= t1) break;
+        vec3 s = density(o + d * t);
+        // At least as far as gets through the box with the samples left.
+        float dt = max(s.z * (0.8 + 0.4 * j), (t1 - t) / float(48 - i));
+        float at = t;
+        t += dt;
+        if (s.x <= 0.0) continue;
+        // Close in front of the scene it fades: no hard line where it meets the wing.
+        float a = (1.0 - exp(-s.x * dt)) * smoothstep(0.0, 0.2, scene_t - at);
+        col += trans * a * mist_light(s.y);
+        trans *= 1.0 - a;
+        if (trans < 0.01) break;
+    }
+    if (trans > 0.999) discard;
+    float fog = 1.0 / exp(v_pos.w * fog_density);
     color_out = vec4(col, 1.0 - trans) * fog;
 }
 ");
@@ -414,9 +578,8 @@ void main() {
     float streaks = mix(0.3, 1.7, 0.5 * (wisps(front) + wisps(3.14159 - front)));
     float tau = v_thread.z * lump * chord_depth(x, v_thread.w / lump) * streaks;
     float a = (1.0 - exp(-tau)) * soft / exp(v_w * fog_density);
-    // Thick parts shade themselves a little, thin wisps stay bright.
-    float thin = exp(-0.4 * tau);
-    vec3 col = 0.9 * droplet_light(mix(0.6, 0.85, thin), mix(0.5, 1.0, thin));
+    // Half of it over its middle: thick parts shade themselves a little, thin wisps stay bright.
+    vec3 col = mist_light(0.5 * tau);
     color_out = vec4(col * a, a);
 }
 ");
@@ -950,7 +1113,7 @@ mod tests {
     /// The shaders compile (skipped without glslangValidator).
     #[test]
     fn shaders_compile() {
-        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT), ("d.vert", super::DISC_VERTEX), ("d.frag", super::DISC_FRAGMENT), ("m.vert", super::CONE_VERTEX), ("m.frag", super::CONE_FRAGMENT), ("u.vert", super::DUST_VERTEX), ("u.frag", super::DUST_FRAGMENT), ("k.vert", super::DUST_CACHE_VERTEX), ("k.frag", super::DUST_CACHE_FRAGMENT), ("p.vert", crate::fx::jet_plume::VERTEX), ("p.frag", crate::fx::jet_plume::FRAGMENT)] {
+        for (name, src) in [("r.vert", super::VERTEX), ("r.frag", super::FRAGMENT), ("c.vert", super::CLOUD_VERTEX), ("c.frag", super::CLOUD_FRAGMENT), ("l.vert", super::VORTEX_VERTEX), ("l.frag", super::VORTEX_FRAGMENT), ("d.vert", super::DISC_VERTEX), ("d.frag", super::DISC_FRAGMENT), ("m.vert", super::CONE_VERTEX), ("m.frag", super::CONE_FRAGMENT), ("u.vert", super::DUST_VERTEX), ("u.frag", super::DUST_FRAGMENT), ("k.vert", super::DUST_CACHE_VERTEX), ("k.frag", super::DUST_CACHE_FRAGMENT), ("p.vert", crate::fx::jet_plume::VERTEX), ("p.frag", crate::fx::jet_plume::FRAGMENT)] {
             let path = std::env::temp_dir().join(format!("aero_fx_{name}"));
             std::fs::write(&path, src).unwrap();
             let Ok(out) = std::process::Command::new("glslangValidator").arg(&path).output() else { return };

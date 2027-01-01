@@ -141,7 +141,7 @@ impl Overlay {
         let Some(s) = &self.stab else {
             ui.text_colored(DIM, "Not calculated");
             if ui.is_item_hovered() {
-                hover_tip(ui, "Computes level-flight trim (lift = weight) at this condition, then evaluates stability derivatives.");
+                hover_tip(ui, "Balances lift against weight and pitching moment against zero, then evaluates stability derivatives.");
             }
             return;
         };
@@ -163,8 +163,9 @@ impl Overlay {
                 right(ui, v, if i == 1 && !s.trim_note.is_empty() { Some(WARN) } else { None });
             }
         }
+        ui.text(format!("Elevator command: {:+.1}%    Cm: {:+.5}", 100.0 * s.pitch, s.cm));
         if !s.trim_note.is_empty() {
-            ui.text_colored(WARN, "Cannot trim for level flight at this speed. Showing closest AoA.");
+            ui.text_colored(WARN, s.trim_note);
         }
         heading(ui, "Longitudinal");
         deriv_table(
@@ -583,7 +584,7 @@ impl Overlay {
                 if s.has_pto {
                     kv(ui, "Power Takeoff", &format!("{:.0} kW ({:.2}x / {:.0} RPS)", st.pto_max_kw, s.pto_gear_ratio, s.pto_gov_rps));
                 }
-                if !a.nozzles.is_empty() && s.nozzle_mode != crate::marks::JetNozzleMode::Turboshaft {
+                if s.nozzle_variable_area && s.nozzle_mode != crate::marks::JetNozzleMode::Turboshaft {
                     let targets = if s.has_ab {
                         "Idle ~0.46  Dry ~0.58  AB ~1.00"
                     } else {

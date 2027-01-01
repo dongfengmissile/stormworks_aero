@@ -185,7 +185,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
     let mut track: Vec<usize> = Vec::new();
     for s in &snaps {
         let heads = s.trails.iter().filter_map(|(_, h)| h.as_ref().map(|h| h.body));
-        for b in s.pace.map(|p| p.0).into_iter().chain(heads).chain(s.clouds.iter().map(|c| c.body)).chain(s.cones.iter().map(|c| c.body)) {
+        for b in s.pace.map(|p| p.0).into_iter().chain(heads).chain(s.clouds.iter().map(|c| c.body)).chain(s.lerx.iter().map(|c| c.body)).chain(s.cones.iter().map(|c| c.body)) {
             if b != 0 && !track.contains(&b) {
                 track.push(b);
             }
@@ -265,6 +265,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
     let mesh = crate::fx::ribbon_mesh(&snaps, eye, alpha as f64, &head);
     let anchor = |body: usize, local: crate::math::V3| drawn(body, local).map(|d| d.0);
     let clouds = crate::fx::wing::cloud_mesh(&snaps, eye, alpha as f64, &anchor);
+    let [lerx_under, lerx_over] = crate::fx::lerx::vortex_mesh(&snaps, eye, alpha as f64, &anchor);
     let cones = crate::fx::mach::cone_mesh(&snaps, eye, alpha as f64, &anchor);
     let disc_draws: Vec<_> = discs.iter().map(|d| disc_draw(d, eye, alpha as f64, &anchor)).collect();
     // Dust nearer than the nearest disc's centre (else the nearest vehicle) is drawn after the glass
@@ -313,7 +314,7 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
             discs.iter().map(|d| format!("{:.0} mm deep, cover {:.3}", d.slabs[36][0] as f64 * d.radius * 1000.0, d.rings[0][36][3])).collect::<Vec<_>>().join(", ")
         ));
     }
-    if mesh.is_empty() && clouds.is_empty() && cones.is_empty() && dust_far.is_empty() && dust_near.is_empty() && disc_draws.is_empty() && plumes.is_empty() && haze.is_empty() {
+    if mesh.is_empty() && clouds.is_empty() && lerx_under.is_empty() && lerx_over.is_empty() && cones.is_empty() && dust_far.is_empty() && dust_near.is_empty() && disc_draws.is_empty() && plumes.is_empty() && haze.is_empty() {
         return;
     }
     let target = read_usize_at(rt_set + 8);
@@ -346,8 +347,10 @@ unsafe fn draw_pre(rt_set: usize, view: usize, renderer: usize) {
         if log_now {
             log_line(&format!("effects: light sun {:.2?} ambient {:.2?}..{:.2?}", light.sun, light.amb_low, light.amb_high));
         }
-        // Mist under the trails: both are see-through, the trails mostly off the wing.
+        // The mist back to front: the strakes' vortices lie over the wing's, the trails mostly off it.
+        r.draw(&r.lerx, lerx_under.as_flattened(), &VORTEX_ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, None, GL_TRIANGLES);
         r.draw(&r.clouds, clouds.as_flattened(), &CLOUD_ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, None, GL_TRIANGLES);
+        r.draw(&r.lerx, lerx_over.as_flattened(), &VORTEX_ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, None, GL_TRIANGLES);
         r.draw(&r.cones, cones.as_flattened(), &CONE_ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, None, GL_TRIANGLES);
         r.draw(&r.dust, dust_far.as_flattened(), &DUST_ATTRS, &rel, size, depth, gcolor, gnormal, fog, &light, None, GL_TRIANGLES);
         for d in &disc_draws {
@@ -462,7 +465,7 @@ unsafe fn read_light(view: usize) -> Light {
     }
 }
 
-use crate::fx::glsl::{CLOUD_ATTRS, CLOUD_FRAGMENT, CLOUD_VERTEX, CONE_ATTRS, CONE_FRAGMENT, CONE_VERTEX, DISC_ATTRS, DUST_ATTRS, DUST_CACHE_ATTRS, DUST_CACHE_FRAGMENT, DUST_CACHE_VERTEX, DUST_FRAGMENT, DUST_VERTEX, DISC_FRAGMENT, DISC_VERTEX, FRAGMENT, RIBBON_ATTRS, VERTEX};
+use crate::fx::glsl::{CLOUD_ATTRS, CLOUD_FRAGMENT, CLOUD_VERTEX, CONE_ATTRS, CONE_FRAGMENT, CONE_VERTEX, DISC_ATTRS, DUST_ATTRS, DUST_CACHE_ATTRS, DUST_CACHE_FRAGMENT, DUST_CACHE_VERTEX, DUST_FRAGMENT, DUST_VERTEX, DISC_FRAGMENT, DISC_VERTEX, FRAGMENT, RIBBON_ATTRS, VERTEX, VORTEX_ATTRS, VORTEX_FRAGMENT, VORTEX_VERTEX};
 
 
 macro_rules! gl_fns {
@@ -562,6 +565,7 @@ struct Renderer {
     vbo: u32,
     ribbons: Program,
     clouds: Program,
+    lerx: Program,
     cones: Program,
     dust: Program,
     discs: Program,
@@ -599,6 +603,7 @@ unsafe fn make_renderer() -> Result<Renderer, String> {
     let gl = load_gl().ok_or("GL entry points missing")?;
     let ribbons = link(&gl, VERTEX, FRAGMENT).map_err(|e| format!("trail {e}"))?;
     let clouds = link(&gl, CLOUD_VERTEX, CLOUD_FRAGMENT).map_err(|e| format!("wing mist {e}"))?;
+    let lerx = link(&gl, VORTEX_VERTEX, VORTEX_FRAGMENT).map_err(|e| format!("strake vortex {e}"))?;
     let cones = link(&gl, CONE_VERTEX, CONE_FRAGMENT).map_err(|e| format!("vapour cone {e}"))?;
     let dust = link(&gl, DUST_VERTEX, DUST_FRAGMENT).map_err(|e| format!("rotor wash dust {e}"))?;
     let discs = link(&gl, DISC_VERTEX, DISC_FRAGMENT).map_err(|e| format!("propeller disc {e}"))?;
@@ -645,7 +650,7 @@ unsafe fn make_renderer() -> Result<Renderer, String> {
     (gl.FramebufferTexture2D)(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mat_tex, 0);
     (gl.BindFramebuffer)(GL_DRAW_FRAMEBUFFER, prev_fbo as u32);
     log_line("effects: shaders ready");
-    Ok(Renderer { gl, vao, vbo, ribbons, clouds, cones, dust, discs, plumes, haze, scene_copy: Mutex::default(), dust_cache, mat_fbo, mat_tex, noise_tex })
+    Ok(Renderer { gl, vao, vbo, ribbons, clouds, lerx, cones, dust, discs, plumes, haze, scene_copy: Mutex::default(), dust_cache, mat_fbo, mat_tex, noise_tex })
 }
 
 unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<Program, String> {

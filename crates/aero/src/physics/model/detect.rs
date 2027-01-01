@@ -43,16 +43,13 @@ pub(super) fn wing_groups(grid: &Grid, panel_of: &[usize], n: usize, joins: &dyn
 
 /// Bodies whose control role sits on one of their blocks (not on a vanilla control surface)
 /// while none of their blocks is marked as wing.
-/// What the role helpers need of a part definition: (a control surface, lifts as its own plates
-/// once marked). A closure, so the workbench can answer from a cache without the library lock
+/// What the role helpers need of a part definition: (a control surface, independent rocket
+/// fins). A closure, so the workbench can answer from a cache without the library lock
 /// (a model build holds it for tens of milliseconds).
 pub type PartKind<'a> = dyn FnMut(&str) -> (bool, bool) + 'a;
 
 pub fn part_kind(lib: &mut Library, def: &str) -> (bool, bool) {
-    lib.get(def).map_or((false, false), |d| {
-        let plates = !d.plates.is_empty() && !d.block && ![crate::defs::TYPE_RUDDER, crate::defs::TYPE_MULTIBODY].contains(&d.type_);
-        (d.is_control_surface(), plates)
-    })
+    lib.get(def).map_or((false, false), |d| (d.is_control_surface(), d.fins && !d.plates.is_empty()))
 }
 
 pub(super) fn bare_role_bodies(comps: &[Comp], des: &Designations, kind: &mut PartKind) -> HashSet<u32> {
@@ -67,7 +64,7 @@ pub(super) fn bare_role_bodies(comps: &[Comp], des: &Designations, kind: &mut Pa
 
 /// Blocks a control role makes lift with no wing marks: those of a body whose role sits on one
 /// of its blocks while none of them is marked (`bare_role_bodies`), but its control surfaces and
-/// parts that lift as their own plates once marked. Vehicles from before the Wing tool gave a
+/// parts with independent rocket fins. Vehicles from before the Wing tool gave a
 /// whole sub-grid a role this way. `Model::build` counts them as wing blocks; the workbench marks
 /// them on load (so they can be selected and erased), and `drop_bare_roles` after each edit.
 pub fn bare_role_blocks(comps: &[Comp], des: &Designations, kind: &mut PartKind) -> Vec<[i32; 3]> {

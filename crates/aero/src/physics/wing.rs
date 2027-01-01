@@ -60,6 +60,8 @@ pub struct Aerofoil {
     pub kappa: f64,
     /// Supersonic wave drag = k · (t/c)² / β: 16/3 biconvex, 4 double wedge, more for blunt noses.
     pub k_wave: f64,
+    /// Fraction of ideal leading-edge suction retained by the nose, before shocks.
+    pub le_suction: f64,
     pub kind: FoilKind,
 }
 
@@ -68,6 +70,12 @@ pub struct Aerofoil {
 pub enum FoilKind {
     Wing,
     Fin,
+}
+
+impl FoilKind {
+    pub fn accepts(self, index: usize) -> bool {
+        AEROFOILS.get(index).is_some_and(|f| f.kind == self)
+    }
 }
 
 impl Aerofoil {
@@ -83,28 +91,39 @@ impl Aerofoil {
 
 /// Selectable sections. The first is FAR's: its drag rise at Mach 0.8 and supersonic wave drag
 /// 0.009216/β are those of a ~4 % symmetric section.
-pub const AEROFOILS: [Aerofoil; 14] = [
-    Aerofoil { id: "far", name: "Default (thin symmetric)", note: "Thin symmetric section with zero camber. Low drag, stalls at a moderate angle of attack.", t_c: 0.0416, cl0: 0.0, cl_max: 0.9, kappa: 0.8416, k_wave: 16.0 / 3.0, kind: FoilKind::Wing },
-    Aerofoil { id: "naca4415", name: "NACA 4415 (high lift)", note: "Thick, heavily cambered section. High lift at low speed, higher drag at high speed.", t_c: 0.15, cl0: 0.45, cl_max: 1.75, kappa: 0.87, k_wave: 8.0, kind: FoilKind::Wing },
-    Aerofoil { id: "naca2412", name: "NACA 2412 (general aviation)", note: "Moderate thickness and camber. Good all-round subsonic wing.", t_c: 0.12, cl0: 0.24, cl_max: 1.6, kappa: 0.87, k_wave: 8.0, kind: FoilKind::Wing },
-    Aerofoil { id: "naca23015", name: "NACA 23015 (warbird)", note: "Thick section with mild camber. High maximum lift with little zero-AoA lift.", t_c: 0.15, cl0: 0.12, cl_max: 1.65, kappa: 0.87, k_wave: 8.0, kind: FoilKind::Wing },
-    Aerofoil { id: "naca0012", name: "NACA 0012 (symmetric)", note: "Symmetric section with no camber. For tails, stabilizers, and aerobatic wings.", t_c: 0.12, cl0: 0.0, cl_max: 1.5, kappa: 0.87, k_wave: 8.0, kind: FoilKind::Wing },
-    Aerofoil { id: "naca64a010", name: "NACA 64A010 (transonic)", note: "Thin symmetric section. Delays transonic drag rise at the cost of lower maximum lift.", t_c: 0.10, cl0: 0.0, cl_max: 1.3, kappa: 0.9, k_wave: 6.0, kind: FoilKind::Wing },
-    Aerofoil { id: "supercritical", name: "Supercritical SC(2)-0712 (airliner)", note: "High-camber supercritical section. Efficient near Mach 1, high drag above Mach 1.", t_c: 0.12, cl0: 0.5, cl_max: 1.7, kappa: 0.95, k_wave: 8.0, kind: FoilKind::Wing },
-    Aerofoil { id: "slotted0012", name: "Slotted symmetric (high AoA)", note: "Leading-edge slotted symmetric section. Delays stall to very high angles of attack, with higher drag. Good for all-moving tails and high-deflection flaps.", t_c: 0.14, cl0: 0.0, cl_max: 2.6, kappa: 0.86, k_wave: 9.0, kind: FoilKind::Wing },
-    Aerofoil { id: "biconvex4", name: "Biconvex 4% (supersonic)", note: "Thin sharp-edged supersonic section. Lowest wave drag above Mach 1, low lift and early stall at low speed.", t_c: 0.04, cl0: 0.0, cl_max: 0.9, kappa: 0.87, k_wave: 16.0 / 3.0, kind: FoilKind::Wing },
+pub const AEROFOILS: [Aerofoil; 17] = [
+    Aerofoil { id: "far", name: "Default (thin symmetric)", note: "Thin symmetric section with zero camber. Low drag, stalls at a moderate angle of attack.", t_c: 0.0416, cl0: 0.0, cl_max: 0.9, kappa: 0.8416, k_wave: 16.0 / 3.0, le_suction: 0.85, kind: FoilKind::Wing },
+    Aerofoil { id: "naca4415", name: "NACA 4415 (high lift)", note: "Thick, heavily cambered section. High lift at low speed, higher drag at high speed.", t_c: 0.15, cl0: 0.45, cl_max: 1.75, kappa: 0.87, k_wave: 8.0, le_suction: 0.95, kind: FoilKind::Wing },
+    Aerofoil { id: "naca2412", name: "NACA 2412 (general aviation)", note: "Moderate thickness and camber. Good all-round subsonic wing.", t_c: 0.12, cl0: 0.24, cl_max: 1.6, kappa: 0.87, k_wave: 8.0, le_suction: 0.93, kind: FoilKind::Wing },
+    Aerofoil { id: "naca23015", name: "NACA 23015 (warbird)", note: "Thick section with mild camber. High maximum lift with little zero-AoA lift.", t_c: 0.15, cl0: 0.12, cl_max: 1.65, kappa: 0.87, k_wave: 8.0, le_suction: 0.95, kind: FoilKind::Wing },
+    Aerofoil { id: "naca0012", name: "NACA 0012 (symmetric)", note: "Symmetric section with no camber. For tails, stabilizers, and aerobatic wings.", t_c: 0.12, cl0: 0.0, cl_max: 1.5, kappa: 0.87, k_wave: 8.0, le_suction: 0.95, kind: FoilKind::Wing },
+    Aerofoil { id: "naca64a010", name: "NACA 64A010 (transonic)", note: "Thin symmetric section. Delays transonic drag rise at the cost of lower maximum lift.", t_c: 0.10, cl0: 0.0, cl_max: 1.3, kappa: 0.9, k_wave: 6.0, le_suction: 0.75, kind: FoilKind::Wing },
+    Aerofoil { id: "supercritical", name: "Supercritical SC(2)-0712 (airliner)", note: "High-camber supercritical section. Efficient near Mach 1, high drag above Mach 1.", t_c: 0.12, cl0: 0.5, cl_max: 1.7, kappa: 0.95, k_wave: 8.0, le_suction: 0.93, kind: FoilKind::Wing },
+    Aerofoil { id: "slotted0012", name: "Slotted symmetric (high AoA)", note: "Leading-edge slotted symmetric section. Delays stall to very high angles of attack, with higher drag. Good for all-moving tails and high-deflection flaps.", t_c: 0.14, cl0: 0.0, cl_max: 2.6, kappa: 0.86, k_wave: 9.0, le_suction: 0.90, kind: FoilKind::Wing },
+    Aerofoil { id: "biconvex4", name: "Biconvex 4% (supersonic)", note: "Thin sharp-edged supersonic section. Lowest wave drag above Mach 1, low lift and early stall at low speed.", t_c: 0.04, cl0: 0.0, cl_max: 0.9, kappa: 0.87, k_wave: 16.0 / 3.0, le_suction: 0.15, kind: FoilKind::Wing },
+    Aerofoil { id: "naca65a005", name: "NACA 65A004.8 (Fighter)", note: "Thin rounded nose for supersonic fighters. Better low-speed lift than a sharp biconvex wing.", t_c: 0.048, cl0: 0.08, cl_max: 1.15, kappa: 0.93, k_wave: 6.0, le_suction: 0.55, kind: FoilKind::Wing },
+    Aerofoil { id: "naca64a006", name: "NACA 64A006 (Thin Sym)", note: "Thin symmetric section for fast jets and supersonic tails. Low wave drag and no camber trim moment.", t_c: 0.060, cl0: 0.00, cl_max: 0.98, kappa: 0.92, k_wave: 6.0, le_suction: 0.55, kind: FoilKind::Wing },
+    Aerofoil { id: "supercritical10", name: "Supercritical 10%", note: "Lightly cambered supercritical section for fast transonic transports.", t_c: 0.100, cl0: 0.36, cl_max: 1.50, kappa: 0.95, k_wave: 7.5, le_suction: 0.90, kind: FoilKind::Wing },
     // Missile fins: thin sharp-edged sections (modified double wedge or biconvex, t/c ≈ 3–5 %,
     // NSWC TR 81-156). Wave drag k: 4 diamond, 8 hexagonal with a flat middle half, more blunt.
     // High-angle: sharp edges on low aspect ratio fins keep lifting through a leading-edge vortex.
-    Aerofoil { id: "fin_hex4", name: "Hexagonal 4% (standard fin)", note: "Thin double-wedge fin with a flat center. Balanced drag and lift from subsonic to supersonic speeds.", t_c: 0.04, cl0: 0.0, cl_max: 1.2, kappa: 0.87, k_wave: 8.0, kind: FoilKind::Fin },
-    Aerofoil { id: "fin_diamond3", name: "Diamond 3% (low drag)", note: "Very thin double-wedge fin. Lowest supersonic wave drag for long-range missiles, less lift at low speed.", t_c: 0.03, cl0: 0.0, cl_max: 1.0, kappa: 0.88, k_wave: 4.0, kind: FoilKind::Fin },
-    Aerofoil { id: "fin_dogfight", name: "Sharp high-AoA (maneuvering)", note: "High-AoA fin section for tight turns on short-range missiles, with slightly more drag.", t_c: 0.035, cl0: 0.0, cl_max: 1.8, kappa: 0.86, k_wave: 6.0, kind: FoilKind::Fin },
-    Aerofoil { id: "fin_round10", name: "Rounded 10% (subsonic)", note: "Thicker rounded-nose fin. Good subsonic lift and gentle stall, high supersonic drag. For ATGMs, glide bombs, and drones.", t_c: 0.10, cl0: 0.0, cl_max: 1.4, kappa: 0.87, k_wave: 8.0, kind: FoilKind::Fin },
-    Aerofoil { id: "fin_flat", name: "Flat plate (rockets)", note: "Square-edged flat plate. Higher drag at all speeds and early stall. For unguided rockets.", t_c: 0.05, cl0: 0.0, cl_max: 0.9, kappa: 0.80, k_wave: 12.0, kind: FoilKind::Fin },
+    Aerofoil { id: "fin_hex4", name: "Hexagonal 4% (standard fin)", note: "Thin double-wedge fin with a flat center. Balanced drag and lift from subsonic to supersonic speeds.", t_c: 0.04, cl0: 0.0, cl_max: 1.2, kappa: 0.87, k_wave: 8.0, le_suction: 0.25, kind: FoilKind::Fin },
+    Aerofoil { id: "fin_diamond3", name: "Diamond 3% (low drag)", note: "Very thin double-wedge fin. Lowest supersonic wave drag for long-range missiles, less lift at low speed.", t_c: 0.03, cl0: 0.0, cl_max: 1.0, kappa: 0.88, k_wave: 4.0, le_suction: 0.10, kind: FoilKind::Fin },
+    Aerofoil { id: "fin_dogfight", name: "Sharp high-AoA (maneuvering)", note: "High-AoA fin section for tight turns on short-range missiles, with slightly more drag.", t_c: 0.035, cl0: 0.0, cl_max: 1.8, kappa: 0.86, k_wave: 6.0, le_suction: 0.20, kind: FoilKind::Fin },
+    Aerofoil { id: "fin_round10", name: "Rounded 10% (subsonic)", note: "Thicker rounded-nose fin. Good subsonic lift and gentle stall, high supersonic drag. For ATGMs, glide bombs, and drones.", t_c: 0.10, cl0: 0.0, cl_max: 1.4, kappa: 0.87, k_wave: 8.0, le_suction: 0.85, kind: FoilKind::Fin },
+    Aerofoil { id: "fin_flat", name: "Flat plate (rockets)", note: "Square-edged flat plate. Higher drag at all speeds and early stall. For unguided rockets.", t_c: 0.05, cl0: 0.0, cl_max: 0.9, kappa: 0.80, k_wave: 12.0, le_suction: 0.10, kind: FoilKind::Fin },
 ];
 
 /// Default section of missile fin panels.
-pub const FIN_DEFAULT: usize = 9;
+pub const FIN_DEFAULT: usize = 12;
+
+/// Shelf order is independent of the stored section indices and IDs.
+pub const FOIL_CATEGORIES: [&[usize]; 4] = [
+    &[0, 1, 2, 3, 4, 7],
+    &[5, 6, 11],
+    &[9, 10, 8],
+    &[FIN_DEFAULT, 13, 14, 15, 16],
+];
 
 pub fn aerofoil_index(id: &str) -> Option<usize> {
     AEROFOILS.iter().position(|a| a.id == id)
@@ -117,9 +136,11 @@ pub struct Panel {
     pub role: Role,
     /// Unit normal, chord (towards the leading edge) and span (root to tip) axes, body frame.
     pub n: V3,
+    /// Camber is fixed in the as-built body frame, not relative to world up.
+    pub camber_sign: f64,
     pub u: V3,
     pub s: V3,
-    /// Semispan (root to tip), MAC = area / b, taper, tan of mid-chord sweep (+ = tip aft).
+    /// Semispan (root to tip), aerodynamic mean chord, taper, tan of mid-chord sweep (+ = tip aft).
     pub b: f64,
     pub mac: f64,
     pub area: f64,
@@ -127,6 +148,15 @@ pub struct Panel {
     pub tan_sweep: f64,
     /// Area centroid, body frame.
     pub centroid: V3,
+    /// One physical half-wing, independent of control cuts and section marks.
+    pub planform: usize,
+    pub section_mac: f64,
+    /// Span reflected across a covered root. Ground attenuates induced flow, not geometry.
+    pub system_span: f64,
+    pub ground: f64,
+    /// Upstream panel and incremental wake angle per unit lift coefficient.
+    pub wake: Vec<(usize, f64)>,
+    pub min_t_c: f64,
     /// FAR wing-group aspect ratio, from root/tip coverage.
     pub ar: f64,
     pub root_covered: f64,
@@ -146,6 +176,20 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// Signed leading- and trailing-edge tangents. For a fitted trapezoid the half-chord
+    /// gradient is k / geometric AR; the aerodynamic mean chord is not S/b.
+    pub fn edge_sweeps(&self) -> (f64, f64) {
+        let k = (1.0 - self.taper) / (1.0 + self.taper);
+        let half_gradient = k * self.area / (self.b * self.b);
+        (self.tan_sweep + half_gradient, self.tan_sweep - half_gradient)
+    }
+
+    pub fn aerofoil(&self) -> Aerofoil {
+        let mut af = AEROFOILS[self.foil.min(AEROFOILS.len() - 1)];
+        af.t_c = af.t_c.max(self.min_t_c);
+        af
+    }
+
     /// Distance from a body-frame point to the panel's nearest cell (a voxel cube; `cell_pos`: a
     /// cell's centre, body frame), exact for swept, tapered and cranked panels. A panel without
     /// cells is a flat rectangle: MAC along `u`, `b` along `s`, about its centroid.
@@ -218,6 +262,7 @@ pub fn build_panels(grid: &Grid, key_of: &dyn Fn(u32) -> Option<(Key, Role)>, hi
     }
     // Split horizontal-ish wing panels that straddle the symmetry plane into left and right.
     let mut split = Vec::new();
+    let mut centered = Vec::new();
     for (k, role, cells) in panels {
         let ys: Vec<f64> = cells.iter().map(|&i| aero_pos(grid.cell(i)).y - mid_y).collect();
         let left = ys.iter().filter(|y| **y < -0.01).count();
@@ -231,6 +276,15 @@ pub fn build_panels(grid: &Grid, key_of: &dyn Fn(u32) -> Option<(Key, Role)>, hi
                 }
                 (l, r)
             });
+            // Keep each voxel's ownership unique, but share a symmetry-plane strip
+            // aerodynamically when the two sides are exact mirror images.
+            if left == right && left + right < cells.len() && cells.iter().all(|&i| {
+                let [x, y, z] = grid.cell(i);
+                let opposite = (2.0 * mid_y / VOXEL_M).round() as i32 - x;
+                grid.index([opposite, y, z]).is_some_and(|j| panel_of[j] == panel_of[i])
+            }) {
+                centered.push((l[0], r[0]));
+            }
             split.push((k, role, l));
             split.push((k, role, r));
         } else {
@@ -263,56 +317,142 @@ pub fn build_panels(grid: &Grid, key_of: &dyn Fn(u32) -> Option<(Key, Role)>, hi
             owner[c] = pi;
         }
     }
-    interactions(grid, &mut out, &owner);
-    chain_aspect_ratios(&mut out);
-    for p in &mut out {
-        p.ctrl_sign = control_sign(p, com);
+    planforms(grid, &mut out, &owner);
+    for (l, r) in centered {
+        let (i, j) = (owner[l], owner[r]);
+        if i >= j || j >= out.len() {
+            continue;
+        }
+        let (left, right) = out.split_at_mut(j);
+        let (a, b) = (&mut left[i], &mut right[0]);
+        let mid = (a.centroid + b.centroid) * 0.5;
+        let y = (b.centroid.y - a.centroid.y) * 0.5;
+        a.centroid = v3(mid.x, mid_y - y, mid.z);
+        b.centroid = v3(mid.x, mid_y + y, mid.z);
+        for (x, y) in [
+            (&mut a.area, &mut b.area), (&mut a.b, &mut b.b), (&mut a.mac, &mut b.mac),
+            (&mut a.ar, &mut b.ar), (&mut a.taper, &mut b.taper), (&mut a.tan_sweep, &mut b.tan_sweep),
+            (&mut a.section_mac, &mut b.section_mac), (&mut a.system_span, &mut b.system_span), (&mut a.min_t_c, &mut b.min_t_c),
+        ] {
+            *x = (*x + *y) * 0.5;
+            *y = *x;
+        }
     }
+    interactions(grid, &mut out, &owner);
+    for i in 0..out.len() {
+        let p = &out[i];
+        let leading = p.role == Role::Flap && p.aft.iter().any(|&(j, _)| out[j].mac > p.mac);
+        let sign = control_sign(p, com);
+        out[i].ctrl_sign = if leading { -sign } else { sign };
+    }
+    wake_links(&mut out);
     out
 }
 
-/// FAR wing-group aspect ratio, over whole wings: panels joined root-to-tip (when several
-/// lead into one panel, the one touching it with the most cells continues it) share the span
-/// and area of their chain, with the chain root's coverage (fuselage: a reflection plane,
-/// AR doubles) and the chain tip's (end plate, +half).
-fn chain_aspect_ratios(panels: &mut [Panel]) {
-    let n = panels.len();
-    let mut pred: Vec<Option<(usize, f64)>> = vec![None; n];
-    for (i, p) in panels.iter().enumerate() {
-        if let Some((j, share)) = p.tip_next.filter(|&(j, _)| j != i) {
-            if pred[j].is_none_or(|(_, best)| share > best) {
-                pred[j] = Some((i, share));
-            }
-        }
-    }
-    let next: Vec<Option<usize>> = (0..n).map(|i| panels[i].tip_next.map(|(j, _)| j).filter(|&j| pred[j].map(|(k, _)| k) == Some(i))).collect();
-    let link = |i: usize| next[i];
-    let mut has_prev = vec![false; n];
-    for i in 0..n {
-        if let Some(j) = link(i) {
-            has_prev[j] = true;
-        }
-    }
-    let mut done = vec![false; n];
-    // Chain starts first, then whatever is left (cycles) as single panels.
-    let starts: Vec<usize> = (0..n).filter(|&i| !has_prev[i]).chain(0..n).collect();
-    for start in starts {
-        if done[start] {
+/// Quasi-steady horseshoe wake. The induced angle grows from one to two times
+/// the lifting-line angle downstream; height and lateral overlap limit its reach.
+fn wake_links(panels: &mut [Panel]) {
+    for i in 0..panels.len() {
+        let tail = &panels[i];
+        if tail.camber_sign == 0.0 {
             continue;
         }
-        let mut chain = vec![start];
-        done[start] = true;
-        while let Some(j) = link(*chain.last().unwrap()).filter(|&j| !done[j]) {
-            done[j] = true;
-            chain.push(j);
+        let half = 0.5 * tail.b * tail.s.y.abs();
+        let mut wake = Vec::new();
+        for (j, wing) in panels.iter().enumerate() {
+            if wing.camber_sign == 0.0 || wing.planform == tail.planform || wing.n.dot(tail.n).abs() < 0.8 {
+                continue;
+            }
+            let d = wing.centroid - tail.centroid;
+            let gap = d.x - 0.5 * (wing.mac + tail.mac);
+            if gap < VOXEL_M * 0.5 || half < 1e-6 {
+                continue;
+            }
+            let span = wing.system_span;
+            let width = 0.5 * wing.b * wing.s.y.abs();
+            let overlap = (half.min(d.y + width) - (-half).max(d.y - width)).max(0.0) / (2.0 * half);
+            let height = 1.0 / (1.0 + (d.z / (0.2 * span)).powi(2));
+            let growth = 1.0 + d.x / d.x.hypot(0.5 * span);
+            let chord_share = (wing.area / (wing.b * wing.section_mac)).min(1.0);
+            // Elliptic loading: far-wake ε → 2 CL / (π AR). Oswald's drag loss
+            // also includes profile losses and is not an extra circulation factor.
+            let weight = overlap * height * growth * chord_share / (PI * wing.ar);
+            if weight > 1e-6 {
+                wake.push((j, weight));
+            }
         }
-        let b: f64 = chain.iter().map(|&i| panels[i].b).sum();
-        let area: f64 = chain.iter().map(|&i| panels[i].area).sum();
-        let root = panels[chain[0]].root_covered;
-        let tip = panels[*chain.last().unwrap()].tip_covered;
+        panels[i].wake = wake;
+    }
+}
+
+/// Join face-connected, roughly coplanar panels on the same side of the root. Control
+/// surfaces join across a chord cut but don't extend a fixed wing at its tip.
+fn planforms(grid: &Grid, panels: &mut [Panel], owner: &[usize]) {
+    for start in 0..panels.len() {
+        if panels[start].planform != usize::MAX {
+            continue;
+        }
+        panels[start].planform = start;
+        let mut group = vec![start];
+        let mut next = 0;
+        while next < group.len() {
+            let i = group[next];
+            next += 1;
+            let sd = grid_dir(panels[i].s);
+            for &cell in &panels[i].cells {
+                let c = grid.cell(cell);
+                for d in DIRS {
+                    let Some(k) = grid.index([c[0] + d[0], c[1] + d[1], c[2] + d[2]]) else { continue };
+                    let j = owner[k];
+                    if j == usize::MAX || panels[j].planform != usize::MAX {
+                        continue;
+                    }
+                    let (p, q) = (&panels[i], &panels[j]);
+                    if p.n.dot(q.n).abs() <= 0.85 || p.s.dot(q.s) <= 0.85 {
+                        continue;
+                    }
+                    if (d == sd || d == sd.map(|v| -v)) && (p.role == Role::None) != (q.role == Role::None) {
+                        continue;
+                    }
+                    panels[j].planform = start;
+                    group.push(j);
+                }
+            }
+        }
+        let reference = group.iter().map(|&i| &panels[i]).max_by(|a, b| a.area.total_cmp(&b.area)).unwrap();
+        let (s, u, n) = (reference.s, reference.u, reference.n);
+        let cells: Vec<_> = group.iter().flat_map(|&i| panels[i].cells.iter().copied()).collect();
+        let sum: f64 = group.iter().map(|&i| panels[i].area).sum();
+        let (b, area, mac) = if group.len() == 1 {
+            (reference.b, reference.area, reference.mac)
+        } else {
+            let strips = occupied_strips(cells.iter().map(|&c| aero_pos(grid.cell(c))), s, u);
+            let b = (strips.last().unwrap().0 - strips[0].0 + 1) as f64 * VOXEL_M;
+            (b, strips.iter().map(|t| t.1).sum::<f64>() * VOXEL_M, mean_chord(strips.iter().map(|t| t.1)))
+        };
+        let (root, tip) = end_coverage(grid, &cells, s, |c| owner[c] != usize::MAX && panels[owner[c]].planform == start);
         let ar = (b * b / area * (1.0 + root + 0.5 * tip)).clamp(0.25, 30.0);
-        for &i in &chain {
-            panels[i].ar = ar;
+        // Measure depth locally, not the height difference between root and tip of a dihedral wing.
+        let axis = grid_dir(n).iter().position(|&d| d != 0).unwrap();
+        let mut columns = HashMap::new();
+        let mut depth = 1;
+        for &c in &cells {
+            let mut column = grid.cell(c);
+            let h = std::mem::take(&mut column[axis]);
+            let (lo, hi) = columns.entry(column).or_insert((h, h));
+            *lo = (*lo).min(h);
+            *hi = (*hi).max(h);
+            depth = depth.max(*hi - *lo + 1);
+        }
+        for &i in &group {
+            let p = &mut panels[i];
+            p.ar = ar;
+            p.section_mac = mac;
+            p.system_span = b * (1.0 + root);
+            // A single voxel cannot resolve the thickness of a thin section.
+            p.min_t_c = if depth > 1 { depth as f64 * VOXEL_M / mac } else { 0.0 };
+            // Coincident layers painted as separate panels share the projected area.
+            p.area *= (area / sum).min(1.0);
         }
     }
 }
@@ -385,18 +525,26 @@ pub fn plate_panel(pts: &[V3], tris: &[[V3; 3]], cells: Vec<usize>, role: Role, 
     let mid_slope = fit_line(strips.iter().map(|t| (t.0, t.2)), 1e-12).0;
     let root_c = (mean_c - chord_slope * mean_x).max(1e-3);
     let tip_c = (mean_c + chord_slope * (b - mean_x)).max(0.0);
+    let mac = mean_chord(strips.iter().map(|t| t.1));
     let mut p = Panel {
         cells,
         role,
         n,
+        camber_sign: camber_sign(n),
         u,
         s,
         b,
-        mac: area / b,
+        mac,
         area,
         taper: (tip_c / root_c).clamp(0.0, 2.0),
         tan_sweep: -mid_slope,
         centroid: centroid * (1.0 / area),
+        planform: usize::MAX,
+        section_mac: mac,
+        system_span: 2.0 * b,
+        ground: 1.0,
+        wake: Vec::new(),
+        min_t_c: 0.0,
         // Root on the body, which mirrors the fin (FAR: a root against a fuselage doubles AR).
         ar: (2.0 * b * b / area).clamp(0.25, 30.0),
         root_covered: 1.0,
@@ -449,6 +597,35 @@ fn slice_2d(poly: &[[f64; 2]], x: f64) -> Option<(f64, f64)> {
     (hi > lo).then_some((lo, hi))
 }
 
+/// Area-weighted mean chord for equally spaced span stations: ∫c²dy / ∫c dy.
+fn mean_chord(chords: impl Iterator<Item = f64>) -> f64 {
+    let (area, moment) = chords.fold((0.0, 0.0), |(s, m), c| (s + c, m + c * c));
+    moment / area
+}
+
+/// Occupied chord and its centroid in each span strip. Merge the projected cell intervals,
+/// so a thickness layer contributes once and an open bay contributes nothing.
+fn occupied_strips(pts: impl Iterator<Item = V3>, s: V3, u: V3) -> Vec<(i64, f64, f64)> {
+    let mut rows: HashMap<i64, Vec<f64>> = HashMap::new();
+    for p in pts {
+        rows.entry((p.dot(s) / VOXEL_M).round() as i64).or_default().push(p.dot(u));
+    }
+    let mut strips = Vec::with_capacity(rows.len());
+    for (k, mut row) in rows {
+        row.sort_unstable_by(f64::total_cmp);
+        let (mut chord, mut moment, mut end) = (0.0, 0.0, f64::MIN);
+        for x in row {
+            let lo = end.max(x - VOXEL_M * 0.5);
+            end = x + VOXEL_M * 0.5;
+            chord += end - lo;
+            moment += (end - lo) * (end + lo) * 0.5;
+        }
+        strips.push((k, chord, moment / chord));
+    }
+    strips.sort_unstable_by_key(|t| t.0);
+    strips
+}
+
 fn panel_geometry(grid: &Grid, cells: Vec<usize>, role: Role, com: V3, hinge: Option<V3>) -> Result<Panel, &'static str> {
     if cells.len() < 2 {
         return Err("single-cell group");
@@ -485,45 +662,41 @@ fn panel_geometry(grid: &Grid, cells: Vec<usize>, role: Role, com: V3, hinge: Op
     if out < inn || (out == inn && (mean - com).dot(s) < 0.0) {
         s = -s;
     }
-    // Spanwise strips: chord extent per strip of cells.
-    let mut strips: HashMap<i64, (f64, f64, f64)> = HashMap::new(); // s index -> (umin, umax, fill)
-    for (p, wi) in pts.iter().zip(&w) {
-        let k = (p.dot(s) / VOXEL_M).round() as i64;
-        let e = strips.entry(k).or_insert((f64::MAX, f64::MIN, 0.0));
-        e.0 = e.0.min(p.dot(u));
-        e.1 = e.1.max(p.dot(u));
-        e.2 += wi;
-    }
-    let mut keys: Vec<i64> = strips.keys().copied().collect();
-    keys.sort();
-    let s0 = keys[0];
-    let b = (keys[keys.len() - 1] - s0 + 1) as f64 * VOXEL_M;
+    let strips = occupied_strips(pts.into_iter(), s, u);
+    let s0 = strips[0].0;
+    let b = (strips.last().unwrap().0 - s0 + 1) as f64 * VOXEL_M;
     let mut area = 0.0;
     let mut centroid = V3::ZERO;
     let mut fit = Vec::new(); // (span position, chord, mid-chord)
     let nmean = mean.dot(n);
-    for k in &keys {
-        let (umin, umax, _) = strips[k];
-        let chord = umax - umin + VOXEL_M;
-        let mid = 0.5 * (umin + umax);
-        let x = (*k - s0) as f64 * VOXEL_M;
+    for (k, chord, mid) in strips {
+        let x = (k - s0) as f64 * VOXEL_M;
         area += chord * VOXEL_M;
-        centroid += (u * mid + s * (*k as f64 * VOXEL_M) + n * nmean) * (chord * VOXEL_M);
+        centroid += (u * mid + s * (k as f64 * VOXEL_M) + n * nmean) * (chord * VOXEL_M);
         fit.push((x, chord, mid));
     }
     centroid = centroid * (1.0 / area);
     let (chord_slope, mean_x, mean_c) = fit_line(fit.iter().map(|t| (t.0, t.1)), 1e-9);
     let mid_slope = fit_line(fit.iter().map(|t| (t.0, t.2)), 1e-9).0;
-    let root_c = (mean_c - chord_slope * mean_x).max(VOXEL_M * 0.5);
-    let tip_c = (mean_c + chord_slope * (b - VOXEL_M - mean_x)).max(VOXEL_M * 0.5);
+    // Voxel stations are cell centres, half a spacing inside the physical ends.
+    let root_c = (mean_c - chord_slope * (mean_x + 0.5 * VOXEL_M)).max(VOXEL_M * 0.5);
+    let tip_c = (mean_c + chord_slope * (b - 0.5 * VOXEL_M - mean_x)).max(0.0);
+    let mac = mean_chord(fit.iter().map(|t| t.1));
     Ok(Panel {
         cells,
         role,
         n,
+        camber_sign: camber_sign(n),
+        planform: usize::MAX,
+        section_mac: mac,
+        system_span: b,
+        ground: 1.0,
+        wake: Vec::new(),
+        min_t_c: 0.0,
         u,
         s,
         b,
-        mac: area / b,
+        mac,
         area,
         taper: (tip_c / root_c).clamp(0.0, 2.0),
         tan_sweep: -mid_slope,
@@ -550,6 +723,25 @@ fn grid_dir(v: V3) -> [i32; 3] {
     d
 }
 
+fn end_coverage(grid: &Grid, cells: &[usize], s: V3, inside: impl Fn(usize) -> bool) -> (f64, f64) {
+    let sd = grid_dir(s);
+    let pos = |i| aero_pos(grid.cell(i)).dot(s);
+    let (lo, hi) = cells.iter().fold((f64::MAX, f64::MIN), |(a, b), &i| (a.min(pos(i)), b.max(pos(i))));
+    let cover = |end: f64, dir: [i32; 3]| {
+        let mut total = 0;
+        let mut hit = 0;
+        for &i in cells.iter().filter(|&&i| (pos(i) - end).abs() < 0.13) {
+            total += 1;
+            let c = grid.cell(i);
+            if grid.index([c[0] + dir[0], c[1] + dir[1], c[2] + dir[2]]).is_some_and(|j| grid.owner[j] != EMPTY && !inside(j)) {
+                hit += 1;
+            }
+        }
+        hit as f64 / total.max(1) as f64
+    };
+    (cover(lo, sd.map(|v| -v)), cover(hi, sd))
+}
+
 /// Root/tip coverage, fore/aft neighbours and stacked-wing interference.
 fn interactions(grid: &Grid, panels: &mut [Panel], owner: &[usize]) {
     for pi in 0..panels.len() {
@@ -560,19 +752,7 @@ fn interactions(grid: &Grid, panels: &mut [Panel], owner: &[usize]) {
         let sd = grid_dir(p.s);
         let span_pos = |i: usize| aero_pos(grid.cell(i)).dot(p.s);
         let (lo, hi) = p.cells.iter().fold((f64::MAX, f64::MIN), |(a, b), &i| (a.min(span_pos(i)), b.max(span_pos(i))));
-        let cover = |end: f64, dir: [i32; 3]| {
-            let ends: Vec<usize> = p.cells.iter().copied().filter(|&i| (span_pos(i) - end).abs() < 0.13).collect();
-            let hit = ends
-                .iter()
-                .filter(|&&i| {
-                    let c = grid.cell(i);
-                    grid.index([c[0] + dir[0], c[1] + dir[1], c[2] + dir[2]]).is_some_and(solid_other)
-                })
-                .count();
-            hit as f64 / ends.len().max(1) as f64
-        };
-        panels[pi].root_covered = cover(lo, sd.map(|x| -x));
-        panels[pi].tip_covered = cover(hi, sd);
+        (panels[pi].root_covered, panels[pi].tip_covered) = end_coverage(grid, &p.cells, p.s, in_p);
         // The panel most of the tip strip runs into, if it is roughly coplanar (dihedral and
         // cranks up to ~30°; a winglet or fin is an end plate, not more span).
         let mut next: HashMap<usize, usize> = HashMap::new();
@@ -642,22 +822,26 @@ fn interactions(grid: &Grid, panels: &mut [Panel], owner: &[usize]) {
 
         // Interference: nearest other panel along ±normal within one semispan.
         let nd = grid_dir(p.n);
-        let c = grid.cell(p.cells[p.cells.len() / 2]);
-        let mut f = [1.0; 2];
-        for (side, sign) in [1, -1].into_iter().enumerate() {
-            let max = (p.b / VOXEL_M).ceil() as i32;
-            for t in 1..=max {
-                let Some(j) = grid.index([c[0] + nd[0] * t * sign, c[1] + nd[1] * t * sign, c[2] + nd[2] * t * sign]) else {
-                    break;
-                };
-                if owner[j] != usize::MAX && owner[j] != pi {
-                    let k = (t as f64 * VOXEL_M / p.b).clamp(0.0, 1.0);
-                    f[side] = 1.0 - (1.0 - k) * p.n.dot(panels[owner[j]].n).abs();
-                    break;
+        let mut loss = 0.0;
+        for k in 0..5 {
+            let at = p.centroid + (p.s - p.u * p.tan_sweep) * ((k as f64 - 2.0) * p.b / 5.0);
+            let distance = |i| {
+                let d = aero_pos(grid.cell(i)) - at;
+                d.dot(d)
+            };
+            let &cell = p.cells.iter().min_by(|&&i, &&j| distance(i).total_cmp(&distance(j))).unwrap();
+            let c = grid.cell(cell);
+            for sign in [1, -1] {
+                for t in 1..=(p.b / VOXEL_M).ceil() as i32 {
+                    let Some(j) = grid.index([c[0] + nd[0] * t * sign, c[1] + nd[1] * t * sign, c[2] + nd[2] * t * sign]) else { break };
+                    if owner[j] != usize::MAX && panels[owner[j]].planform != p.planform {
+                        loss += (1.0 - t as f64 * VOXEL_M / p.b).max(0.0) * p.n.dot(panels[owner[j]].n).abs();
+                        break;
+                    }
                 }
             }
         }
-        panels[pi].interference = 0.5 * (f[0] + f[1]);
+        panels[pi].interference = 1.0 - loss / 10.0;
     }
 }
 
@@ -692,16 +876,30 @@ pub struct WingFlow {
 /// Per-panel results of the first (raw) pass, read by neighbours.
 #[derive(Clone, Copy, Default)]
 struct Raw {
+    n: V3,
+    u: V3,
+    pl: V3,
+    velocity: V3,
+    center: V3,
     aoa: f64,
     lift_slope: f64,
     aoa_max: f64,
     cos_sweep: f64,
-    cd0_inc: f64,
     stall: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Device {
+    incidence: f64,
+    lift: f64,
+    drag: f64,
+    moment: f64,
+    stall_gain: f64,
 }
 
 pub struct PanelForce {
     pub force: V3,
+    pub torque: V3,
     pub at: V3,
     pub cl: f64,
     pub cd: f64,
@@ -710,131 +908,142 @@ pub struct PanelForce {
 /// Forces on every panel. `vel(panel, at)`: velocity of a point of that panel through the air.
 /// `deflect[i]`: control deflection of panel i in radians. `stall`: persistent stall state.
 pub fn panel_forces(panels: &[Panel], flow: &WingFlow, vel: &dyn Fn(usize, V3) -> V3, deflect: &[f64], stall: &mut [f64]) -> Vec<PanelForce> {
-    let mut raw = vec![Raw::default(); panels.len()];
-    let mut normals = vec![V3::ZERO; panels.len()];
+    // Two-point Gauss–Legendre integrates the quadratic roll moment exactly. Uniform
+    // flow needs only the centroid; both stations start from the same stall history.
+    let varying = panels.iter().enumerate().any(|(i, p)| {
+        let dv = vel(i, p.centroid + span_step(p)) - vel(i, p.centroid);
+        dv.dot(dv) > 1e-16
+    });
+    if !varying {
+        return station_forces(panels, flow, vel, deflect, stall, 0.0);
+    }
+    let mut inner_stall = stall.to_vec();
+    let mut out = station_forces(panels, flow, vel, deflect, &mut inner_stall, -1.0);
+    let outer = station_forces(panels, flow, vel, deflect, stall, 1.0);
+    for (i, (a, b)) in out.iter_mut().zip(outer).enumerate() {
+        let at = (a.at + b.at) * 0.5;
+        a.torque = (a.torque + b.torque + (a.at - at).cross(a.force) + (b.at - at).cross(b.force)) * 0.5;
+        a.at = at;
+        a.force = (a.force + b.force) * 0.5;
+        a.cl = (a.cl + b.cl) * 0.5;
+        a.cd = (a.cd + b.cd) * 0.5;
+        stall[i] = 0.5 * (stall[i] + inner_stall[i]);
+    }
+    out
+}
+
+fn span_step(p: &Panel) -> V3 {
+    (p.s - p.u * p.tan_sweep) * (p.b / 12.0_f64.sqrt())
+}
+
+/// Relative incidence comes from the actual hinge geometry, whether the game moves
+/// the sub-grid or the analysis supplies a virtual deflection.
+fn devices(panels: &[Panel], raw: &[Raw], mach: f64) -> Vec<Device> {
+    let mut effects = vec![Device::default(); panels.len()];
+    let effectiveness = 1.0 - 0.6 * smoothstep((mach - 0.65) / 0.95);
+    let slat_effect = 1.0 - smoothstep((mach - 0.8) / 0.15);
     for (i, p) in panels.iter().enumerate() {
-        let th = deflect[i];
-        normals[i] = (p.n * th.cos() + p.u * th.sin()).norm();
-        let v = vel(i, p.centroid);
-        let vn = v.norm();
-        let pl = match v.reject(normals[i]).norm() {
-            V3::ZERO => p.u,
+        let r = raw[i];
+        let forward = r.pl.dot(r.u);
+        if forward <= 0.0 {
+            continue;
+        }
+        let leading = p.aft.iter().any(|&(j, _)| panels[j].mac > p.mac) && p.fwd.is_empty();
+        if leading {
+            for &(j, overlap) in &p.aft {
+                let main = &panels[j];
+                if main.mac <= p.mac {
+                    continue;
+                }
+                let angle = r.n.dot(raw[j].u).clamp(-1.0, 1.0).asin();
+                let deploy = smoothstep(angle * p.camber_sign / 20_f64.to_radians()) * slat_effect;
+                let coverage = (p.b * overlap / main.b).min(1.0);
+                effects[j].stall_gain += 9_f64.to_radians() * deploy * coverage;
+                effects[i].incidence += angle * deploy * overlap;
+                effects[i].drag += 0.045 * deploy * overlap;
+            }
+            continue;
+        }
+        // Average properties over the covered part, not over the entire flap. Only
+        // the final load transfer scales with overlap; the hinge angle never does.
+        let upstream = |j: usize| panels[j].mac >= p.mac || p.role != Role::None;
+        let (mut chord, mut slope, mut angle, mut weight) = (0.0, 0.0, 0.0, 0.0);
+        for &(j, share) in &p.fwd {
+            if !upstream(j) {
+                continue;
+            }
+            chord += panels[j].mac * share;
+            slope += flex_lift_slope(&panels[j], mach) * share;
+            angle += r.n.dot(raw[j].u).clamp(-1.0, 1.0).asin() * share;
+            weight += share;
+        }
+        if weight <= 1e-8 || angle.abs() < 1e-9 {
+            continue;
+        }
+        let delta = angle / weight;
+        let ratio = p.mac / (p.mac + chord / weight);
+        let hinge = (2.0 * ratio - 1.0).clamp(-1.0, 1.0).acos();
+        let factor = 1.0 - (hinge - hinge.sin()) / PI;
+        let lift = slope / weight * delta.clamp(-PI / 4.0, PI / 4.0) * effectiveness;
+        let along = forward * forward;
+        let coverage = weight.min(1.0) * along;
+        effects[i].incidence = delta;
+        effects[i].lift += lift * (1.0 - (1.0 - factor) * coverage);
+        effects[i].drag += 0.35 * delta.sin().powi(2) * along;
+        effects[i].moment += 0.55 * delta.sin() * effectiveness * along;
+        for &(j, share) in &p.fwd {
+            if upstream(j) {
+                let overlap = (p.b * share / panels[j].b).min(1.0) * along;
+                effects[j].lift += lift * factor * overlap * raw[j].n.dot(r.n).signum();
+            }
+        }
+    }
+    effects
+}
+
+fn station_forces(panels: &[Panel], flow: &WingFlow, vel: &dyn Fn(usize, V3) -> V3, deflect: &[f64], stall: &mut [f64], station: f64) -> Vec<PanelForce> {
+    let mach = flow.mach;
+    let mut raw = Vec::with_capacity(panels.len());
+    for (i, p) in panels.iter().enumerate() {
+        let (sd, cd) = deflect[i].sin_cos();
+        // Rotate both in-plane axes normal to the hinge. Span is the hinge axis.
+        let (n, u) = (p.n * cd + p.u * sd, p.u * cd - p.n * sd);
+        let center = p.centroid + span_step(p) * station;
+        let velocity = vel(i, center);
+        let pl = match velocity.reject(n).norm() {
+            V3::ZERO => u,
             d => d,
         };
-        let (ls, cos_sweep) = subsonic_lift_slope(p, flow.mach, pl);
-        let af = &AEROFOILS[p.foil.min(AEROFOILS.len() - 1)];
-        raw[i] = Raw {
-            // Camber acts as built-in incidence toward body-up (none on fins: no "up" side).
-            aoa: normals[i].dot(vn).clamp(-1.0, 1.0).asin() - camber_sign(normals[i]) * af.camber_aoa() * camber_fade(flow.mach),
+        let (ls, cos_sweep) = subsonic_lift_slope(p, mach, pl, u);
+        let af = p.aerofoil();
+        let sin_a = n.dot(velocity.norm()).clamp(-1.0, 1.0);
+        raw.push(Raw {
+            n, u, pl, velocity, center,
+            aoa: sin_a.asin() - p.camber_sign * af.camber_aoa() * camber_fade(mach) * (1.0 - sin_a * sin_a),
             lift_slope: ls,
-            aoa_max: aoa_max(flow.mach, ls, af.cl_max),
+            aoa_max: aoa_max(mach, ls, af.cl_max),
             cos_sweep,
-            cd0_inc: cd_compressibility(flow.mach, cos_sweep, af),
             stall: stall[i],
-        };
+        });
     }
-    // Flap camber (FAR's thin-airfoil flap term, computed on the trailing panel from its upstream
-    // wing): the share over the wing's chord acts on the wing ahead, not on the flap. Kept on the
-    // flap, the whole section's extra lift sat at the trailing edge: a big nose-down moment the
-    // tail had to fight (flaps felt useless) and induced drag on a small, overloaded panel.
-    let mach_coeff = (1.0 - flow.mach * flow.mach).clamp(0.0, 1.0);
-    let mut flap_own = vec![0.0; panels.len()];
-    let mut wing_add = vec![0.0; panels.len()]; // Cl·area handed to a wing by the flaps behind it
-    for (i, p) in panels.iter().enumerate() {
-        let v = vel(i, p.centroid);
-        let pl = v.reject(normals[i]).norm();
-        if pl == V3::ZERO || mach_coeff <= 0.0 {
-            continue;
-        }
-        let fwd_w = pl.dot(p.u);
-        let list = if fwd_w > 0.0 { &p.fwd } else { &p.aft };
-        let wdir = fwd_w * fwd_w;
-        let (mut up_mac, mut up_b, mut up_area, mut up_ls, mut up_infl, mut up_aoa) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for &(j, infl) in list {
-            let f = infl * wdir;
-            let o = &panels[j];
-            up_mac += o.mac * f;
-            up_b += o.b * f;
-            up_area += o.area * f;
-            up_ls += raw[j].lift_slope * f;
-            up_infl += f;
-            up_aoa += (raw[i].aoa - raw[j].aoa * o.n.dot(p.n).signum()) * f;
-        }
-        if up_infl <= 0.0 || up_b <= 0.0 {
-            continue;
-        }
-        let flap_ratio = (p.mac / (p.mac + up_mac)).clamp(0.0, 1.0);
-        let th = (2.0 * flap_ratio - 1.0).clamp(-1.0, 1.0).acos();
-        let flap_factor = 1.0 - (th - th.sin()) / PI;
-        let wing_frac = (p.b / up_b).clamp(0.0, 1.0);
-        let flap_frac = (up_b / p.b).clamp(0.0, 1.0);
-        // Past ~45° a flap stops adding lift (separation off its upper surface).
-        let defl = up_aoa.clamp(-up_infl * PI / 4.0, up_infl * PI / 4.0);
-        // shortcut: added to Cl directly; FAR multiplies it by |sin α| again, which makes small
-        // flap deflections do almost nothing.
-        let on_flap = flap_factor * up_ls * defl * p.area * flap_frac - flap_frac * up_ls * defl * p.area;
-        let on_wing = flap_factor * up_ls * defl * up_area * wing_frac;
-        flap_own[i] = on_flap / p.area * mach_coeff;
-        for &(j, infl) in list {
-            // In the wing's own AoA sense (normals may point opposite ways).
-            wing_add[j] += on_wing * mach_coeff * (infl * wdir / up_infl) * panels[j].n.dot(p.n).signum();
-        }
-    }
-
-    let mut out = Vec::with_capacity(panels.len());
-    for (i, p) in panels.iter().enumerate() {
-        let n = normals[i];
-        let v = vel(i, p.centroid);
+    let controls = devices(panels, &raw, mach);
+    let solve = |i: usize, downwash: f64| {
+        let p = &panels[i];
+        let r = raw[i];
+        let effect = controls[i];
+        let v = r.velocity;
         let speed = v.len();
-        if speed < 0.1 {
-            stall[i] = 0.0;
-            out.push(PanelForce { force: V3::ZERO, at: p.centroid, cl: 0.0, cd: 0.0 });
-            continue;
+        if speed < 1e-6 {
+            return (PanelForce { force: V3::ZERO, torque: V3::ZERO, at: r.center, cl: 0.0, cd: 0.0 }, 0.0);
         }
         let vn = v * (1.0 / speed);
-        // Flow straight onto the face has no in-plane direction: any one gives the same pure drag.
-        let pl = match v.reject(n).norm() {
-            V3::ZERO => p.u,
-            d => d,
-        };
-        let perp = n.cross(pl).norm();
-        let lift_dir = perp.cross(v).norm();
-        let r = raw[i];
-        let alpha = r.aoa;
-        let mach = flow.mach;
-
-        // Upstream neighbours: those ahead along the in-plane flow.
-        let fwd_w = pl.dot(p.u);
-        let list = if fwd_w > 0.0 { &p.fwd } else { &p.aft };
-        let wdir = fwd_w * fwd_w;
-        let (mut up_ls, mut up_stall, mut up_cos, mut up_amax, mut up_cd0, mut up_infl, mut up_aoa) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for &(j, infl) in list {
-            let f = infl * wdir;
-            let o = &panels[j];
-            let rj = raw[j];
-            up_ls += rj.lift_slope * f;
-            up_stall += rj.stall * f;
-            up_cos += rj.cos_sweep * f;
-            up_amax += rj.aoa_max * f;
-            up_cd0 += rj.cd0_inc * f;
-            up_infl += f;
-            up_aoa += (alpha - rj.aoa * o.n.dot(p.n).signum()) * f;
-        }
-        let mut lift_slope = r.lift_slope;
-        let mut cos_sweep = r.cos_sweep;
-        let mut aoa_max = r.aoa_max;
-        // Flap camber: this panel's own share as a flap, plus what flaps behind it hand it.
-        let cl_inc = flap_own[i] + wing_add[i] / p.area.max(1e-9);
-        if up_infl > 0.0 {
-            aoa_max += up_amax;
-            lift_slope = lift_slope * (1.0 - up_infl) + up_ls;
-            cos_sweep = (cos_sweep * (1.0 - up_infl) + up_cos).clamp(0.0, 1.0);
-        }
-
-        // Stall with hysteresis. A trailing surface (flap) works in its upstream wing's flow: its stall
-        // angle is measured from that flow, not from its own deflection (else deflected flaps stall).
-        let last = stall[i];
-        let a = (alpha - up_aoa).abs();
+        let pl = r.pl;
+        let lift_dir = r.n.cross(pl).cross(v).norm();
+        let (lift_slope, cos_sweep) = (r.lift_slope, r.cos_sweep);
+        let aoa_max = r.aoa_max + effect.stall_gain;
+        let alpha = r.aoa - effect.incidence - downwash;
+        let last = r.stall;
+        let a = alpha.abs();
         let mut st = if a > aoa_max {
             ((a - aoa_max) * 10.0).clamp(0.0, 1.0).max(last)
         } else if a < aoa_max {
@@ -842,53 +1051,36 @@ pub fn panel_forces(panels: &[Panel], flow: &WingFlow, vel: &dyn Fn(usize, V3) -
         } else {
             last
         };
-        st = (st + up_stall).clamp(0.0, 1.0);
         if st < 1e-5 {
             st = 0.0;
         }
-        stall[i] = st;
-
-        // Skin friction from this panel's Reynolds number (×1.1 for thickness, FAR).
-        let af = &AEROFOILS[p.foil.min(AEROFOILS.len() - 1)];
-        let cf = skin_friction(flow.re_per_m * p.mac, mach) * af.form_factor();
-        let beta = (mach * mach - 1.0).sqrt().max(0.663_324_958_07); // `max` drops the subsonic NaN
-        let tan_sweep = (1.0 - cos_sweep * cos_sweep).clamp(0.0, 1.0).sqrt() / cos_sweep.max(1e-6);
-        let cd0_own = cd_compressibility(mach, cos_sweep, af);
-        let cd0 = if up_infl > 0.99 { up_cd0 } else { cd0_own * (1.0 - up_infl.min(1.0)) + up_cd0 } + 2.0 * cf;
-        let cd_max = flat_plate_cd(mach, p.ar);
-        let e = oswald(p.ar, cos_sweep, cd0, p.taper);
-        let pi_ar_e = p.ar * e * PI;
-        let cos_a = alpha.cos();
-        let sin_a = (1.0 - cos_a * cos_a).clamp(0.0, 1.0).sqrt();
+        // At high Mach the oblique-shock solution gives way to separated pressure flow.
+        // Transition over 12–36° rather than extending the attached polar out to 60°.
+        let sup = transonic_blend(mach);
+        let separation = smoothstep((alpha.abs() - 12_f64.to_radians()) / 24_f64.to_radians());
+        st += (separation - st) * sup;
+        let af = p.aerofoil();
+        let cf = skin_friction(flow.re_per_m * p.section_mac, mach) * af.form_factor();
+        let beta = wave_beta(mach);
+        let tan_sweep = (1.0 - cos_sweep * cos_sweep).max(0.0).sqrt() / cos_sweep.max(1e-6);
+        let cd90 = cd_max_flat_plate(mach, beta);
+        let finite_cd90 = flat_plate_cd(mach, p.ar);
+        let cd_max = finite_cd90 + sup * (cd90 - finite_cd90);
+        let (sin_a, cos_a) = (alpha.sin().abs(), alpha.cos());
         let sgn = alpha.signum();
-
-        let lift_slope = lift_slope * rounded(a, aoa_max);
-        let (mut cl, mut cd, cdi);
-        if mach <= 0.8 {
-            cl = lift_slope * cos_a * sgn * sin_a + cl_inc;
-            cdi = cl * cl / pi_ar_e;
-            cd = cdi + cd0;
+        let sub_cl = lift_slope * rounded(a, aoa_max) * cos_a * sgn * sin_a;
+        let attached = if sup == 0.0 {
+            sub_cl
         } else {
-            // Supersonic normal force: Ackeret linear theory with FAR's leading-edge factor.
-            // shortcut: FAR uses shock-expansion on a 0.05 rad diamond aerofoil; upgrade if
-            // supersonic Stormworks builds need it.
-            let sup = |m: f64| sin_a * supersonic_slope(p, m, tan_sweep);
-            if mach <= 1.4 {
-                let sc = transonic_blend(mach);
-                cl = lift_slope * cos_a * sin_a * sgn;
-                if mach <= 1.0 {
-                    cl += cl_inc;
-                }
-                cl *= 1.0 - sc;
-                cl += cos_a * sgn * sup(mach.max(1.2)) * sc;
-                let eff_beta = beta * sc + (1.0 - sc);
-                cdi = eff_beta * cl * cl / pi_ar_e;
-            } else {
-                cl = sup(mach) * cos_a * sgn;
-                cdi = beta * cl * cl / pi_ar_e;
-            }
-            cd = cdi + cd0;
-        }
+            // Interpolate inverse normal force between the small-angle Ackeret slope and
+            // broadside pressure. Bounded by Cd90 even when the linear slope is very high.
+            let slope = supersonic_slope(p, beta, tan_sweep);
+            let cn_att = cd90 * slope * sin_a / (cd90 * (1.0 - sin_a) + slope * sin_a).max(1e-12);
+            sub_cl + sup * (sgn * cn_att * cos_a - sub_cl)
+        };
+        let attached = (attached + effect.lift) * p.interference;
+        let cn_plate = cd_max * sin_a / (0.56 + 0.44 * sin_a);
+
         // Vortex lift of slender wings (Polhamus' leading-edge suction analogy, NASA TN D-3767 eq. 15):
         // the lost edge suction turns into a normal force Kv·sin²α, Kv ≈ π, so lift Kv·cos α·sin²α and
         // drag Kv·sin³α (his CD ≈ CL·tan α). Subsonic, like camber.
@@ -896,104 +1088,104 @@ pub fn panel_forces(panels: &[Panel], flow: &WingFlow, vel: &dyn Fn(usize, V3) -
         // lift of round-edged rectangular wings of aspect ratio 0.5 to 2 well. The vortices burst
         // near 30° (Wentz & Kohlman: 29° on a 70° delta).
         // shortcut: the fades from aspect ratio 2 to 3 and from 25° to 35° are guesses.
-        let vortex = PI * sin_a * sin_a * (3.0 - p.ar).clamp(0.0, 1.0) * ((0.61 - alpha.abs()) / 0.175).clamp(0.0, 1.0) * camber_fade(mach);
-        cl += vortex * cos_a * sgn;
-        cd += vortex * sin_a;
-        let mut at = p.centroid + pl * ac_offset(mach, p.mac, cos_sweep, cos_a);
-        if st > 0.0 {
-            at -= pl * (0.75 / 1.6 * p.mac * cl.abs() * st * cos_a);
+        let vortex_share = (3.0 - p.ar).clamp(0.0, 1.0) * ((0.61 - alpha.abs()) / 0.175).clamp(0.0, 1.0) * camber_fade(mach);
+        let vortex = PI * sin_a * sin_a * vortex_share * p.interference;
+        let cl = (attached + vortex * cos_a * sgn) * (1.0 - st) + cn_plate * cos_a * sgn * st * p.interference;
+        let cd0 = cd_compressibility(mach, cos_sweep, cl * (1.0 - st), &af) + 2.0 * cf + effect.drag;
+        let e = oswald(p.ar, cos_sweep, cd0, p.taper);
+        // Suction pulls the resultant forward. Once the leading edge is supersonic
+        // there is no upstream communication: pure pressure drag CL tan α.
+        let edge_m = beta / tan_sweep.max(1e-9);
+        // Vortex lift consumes the leading-edge suction that otherwise offsets pressure drag.
+        let retained = 1.0 - vortex_share * smoothstep(sin_a / 0.3);
+        let suction = af.le_suction * retained * (1.0 - sup * smoothstep((edge_m - 0.8) / 0.4));
+        let induced = p.ground * attached * attached / (PI * p.ar * e);
+        let pressure = attached.abs() * sin_a / cos_a.abs().max(1e-9);
+        let lift_drag = suction * induced + (1.0 - suction) * pressure;
+        let cd = cd0 + (lift_drag + vortex * sin_a) * (1.0 - st) + cn_plate * sin_a * st;
+        // Separated pressure settles near 0.42c, then reaches mid-chord at broadside.
+        let offset = ac_from_mid_chord(mach, p.mac) * (1.0 - st) + 0.09 * p.mac * cos_a.abs() * st;
+        let at = r.center + pl * offset;
+        let qs = 0.5 * flow.rho * speed * speed * p.area;
+        let force = (lift_dir * cl - vn * cd) * qs;
+        // Cross products transform as axial vectors in the left-handed live frame.
+        let cm0 = -0.22 * af.cl0 * p.camber_sign * camber_fade(mach);
+        let torque = r.u.cross(r.n) * ((cm0 + effect.moment) * qs * p.section_mac);
+        (PanelForce { force, torque, at, cl, cd }, st)
+    };
+    let mut out: Vec<_> = (0..panels.len()).map(|i| {
+        let (load, state) = solve(i, 0.0);
+        stall[i] = state;
+        load
+    }).collect();
+    // Use the upstream loads before any tail corrections, so results don't depend on panel order.
+    let mut wakes = Vec::new();
+    for (i, p) in panels.iter().enumerate().filter(|(_, p)| !p.wake.is_empty()) {
+        let along = raw[i].pl.dot(raw[i].u).max(0.0);
+        let epsilon: f64 = p.wake.iter().map(|&(j, weight)| {
+            out[j].cl * weight * panels[j].ground * raw[i].n.dot(raw[j].n) * along
+        }).sum();
+        if epsilon.abs() > 1e-10 {
+            wakes.push((i, epsilon.clamp(-0.35, 0.35)));
         }
-        // Stalled: a flat plate's normal force, CN = Cd90·sin α / (0.56 + 0.44 sin α). With Cd90 = 1.8
-        // it is within 0.06 of the NACA 0012 CL and CD measured from 30° to 90° (Sheldahl & Klimas,
-        // SAND80-2114, table 2). FAR instead scaled the unstalled lift and drag (×0.23, ×4): about half
-        // the lift and twice the drag at 30°.
-        let cn = cd_max * sin_a / (0.56 + 0.44 * sin_a);
-        cl += (cn * cos_a * sgn - cl) * st;
-        cd += (cn * sin_a + cd0 - cd) * st;
-        cl *= p.interference;
-        let q = 0.5 * flow.rho * speed * speed;
-        let force = (lift_dir * cl - vn * cd) * (q * p.area);
-        out.push(PanelForce { force, at, cl, cd });
+    }
+    for (i, epsilon) in wakes {
+        (out[i], stall[i]) = solve(i, epsilon);
     }
     out
 }
 
-/// Supersonic normal-force slope per rad (Ackeret with FAR's leading-edge factor), Mach floored at 1.2.
-fn supersonic_slope(p: &Panel, m: f64, tan_sweep: f64) -> f64 {
-    let bt = (m * m - 1.0).max(0.44).sqrt();
+/// The supersonic side of the transonic blend uses the Mach 1.2 solution down to Mach 0.8.
+fn wave_beta(mach: f64) -> f64 {
+    (mach * mach - 1.0).max(0.44).sqrt()
+}
+
+/// Supersonic normal-force slope per radian (swept-edge Ackeret).
+fn supersonic_slope(p: &Panel, bt: f64, tan_sweep: f64) -> f64 {
     // Tip Mach cones of a finite wing (linear theory, rectangular: 1 − 1/(2βA) for βA ≥ 1),
     // by how much tip there is. shortcut: below βA 1 a straight run to the slender wing's πA/2.
     let ba = bt * p.ar;
     let tips = if ba >= 1.0 { 1.0 - 0.5 / ba } else { ba * (PI / 2.0 + (2.0 - PI / 2.0) * ba) / 4.0 };
-    4.0 / bt * le_factor(p.ar, bt, tan_sweep) * (1.0 - (1.0 - tips) * p.taper.clamp(0.0, 1.0))
+    4.0 / bt * le_factor(bt, tan_sweep) * (1.0 - (1.0 - tips) * p.taper.clamp(0.0, 1.0))
 }
 
-/// Share of the supersonic slope between Mach 0.8 (0) and 1.4 (1): FAR's cubic.
+fn smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Transition into the range where the supersonic slope no longer needs a Mach floor.
 fn transonic_blend(mach: f64) -> f64 {
-    -(125.0 / 27.0) * (((2.0 * mach - 6.6) * mach + 6.72) * mach - 2.176)
+    smoothstep((mach - 0.8) / 0.4)
 }
 
-/// Small-angle lift slope per rad of a panel in chordwise flow, the same curve `panel_forces`
-/// follows: subsonic below Mach 0.8, blended to supersonic linear theory by 1.4.
+/// Small-angle lift slope per radian, using the same edge geometry and Mach blend as rigid loads.
 pub fn flex_lift_slope(p: &Panel, mach: f64) -> f64 {
-    let (ls, cos_sweep) = subsonic_lift_slope(p, mach, p.u);
+    let ls = subsonic_lift_slope(p, mach, p.u, p.u).0;
     if mach <= 0.8 {
         return ls;
     }
-    let tan_sweep = (1.0 - cos_sweep * cos_sweep).clamp(0.0, 1.0).sqrt() / cos_sweep.max(1e-6);
-    if mach <= 1.4 {
-        let sc = transonic_blend(mach);
-        ls * (1.0 - sc) + supersonic_slope(p, mach.max(1.2), tan_sweep) * sc
-    } else {
-        supersonic_slope(p, mach, tan_sweep)
-    }
+    ls + transonic_blend(mach) * (supersonic_slope(p, wave_beta(mach), p.edge_sweeps().0.abs()) - ls)
 }
 
-/// Aerodynamic centre ahead of mid-chord (m) for the flex model, continuous across Mach 1:
-/// quarter chord subsonic, the `ac_offset` transonic rise, then back toward mid-chord as the
-/// shocks attach (Mach 1 to 1.4) and the leading edge turns supersonic (β ≥ tan Λ).
-pub fn flex_ac_from_mid_chord(mach: f64, mac: f64, tan_sweep: f64) -> f64 {
-    let cos2 = 1.0 / (1.0 + tan_sweep * tan_sweep);
-    if mach < 0.85 {
-        0.25 * mac
-    } else if mach < 0.90 {
-        mac * ((mach - 0.85) * 2.0 * cos2 + 0.25)
-    } else if mach < 1.0 {
-        mac * ((1.0 - mach) * cos2 + 0.25)
-    } else {
-        let smoothstep = |t: f64| {
-            let t = t.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        let beta = (mach * mach - 1.0).max(0.0).sqrt();
-        mac * (0.25 - 0.15 * smoothstep((mach - 1.0) / 0.40) - 0.10 * smoothstep(beta / tan_sweep.abs().max(0.25)))
-    }
+/// Distance forward of mid-chord: quarter chord subsonic, mid-chord supersonic.
+pub fn ac_from_mid_chord(mach: f64, mac: f64) -> f64 {
+    0.25 * mac * (1.0 - transonic_blend(mach))
 }
 
-/// FAR `CalculateSubsonicLiftSlope` + `SetSweepAngle`: (lift slope per rad, cos LE sweep).
-fn subsonic_lift_slope(p: &Panel, mach: f64, pl: V3) -> (f64, f64) {
-    let lam = p.taper;
-    let k = (1.0 - lam) / (1.0 + lam);
-    let geom_ar = p.b / p.mac;
-    let sweep = p.tan_sweep.atan();
-    // In-plane flow direction in panel coordinates: x along span, y along chord.
-    let px = pl.dot(p.s);
-    let py = pl.dot(p.u);
-    let mss = (PI / 2.0 - (p.tan_sweep + k * 4.0 / geom_ar).atan()) * k * 0.5;
-    let c1 = (sweep.sin() * -px + sweep.cos() * py).clamp(-1.0, 1.0);
-    let c2 = (mss.cos() * px + mss.sin() * py).clamp(-1.0, 1.0);
-    let x = if c1.abs() > c2.abs() { c1 } else { c2 };
-    let cy2 = py.clamp(-1.0, 1.0).powi(2);
-    let sy2 = (1.0 - cy2).clamp(0.0, 1.0);
-    let b_eff = (p.b * cy2).max(p.mac * sy2);
-    let mac_eff = p.mac * cy2 + p.b * sy2;
-    let ar_t = b_eff / mac_eff;
-    let t = (1.0 - x * x).max(0.0).sqrt() / x.abs().max(1e-9);
-    let tt = t + k * 2.0 / ar_t;
-    let cos_sweep = (1.0 / (1.0 + tt * tt).sqrt()).min(1.0);
-    let beta2 = if mach < 0.9 { 1.0 - mach * mach } else { 0.19 };
+/// Helmbold lift slope uses mid-chord sweep; the leading edge controls shocks and drag.
+fn subsonic_lift_slope(p: &Panel, mach: f64, pl: V3, chord: V3) -> (f64, f64) {
+    let (px, py) = (pl.dot(p.s), pl.dot(chord));
+    let normal_flow = |tan: f64| ((py + px * tan) / (1.0 + tan * tan).sqrt()).abs().clamp(0.0, 1.0);
+    let (le, te) = p.edge_sweeps();
+    // In reverse flow the trailing edge meets the air first; in crossflow it is the tip.
+    let across = px.abs().min(1.0);
+    let mid = normal_flow(p.tan_sweep).max(across);
+    let cos_sweep = normal_flow(if py >= 0.0 { le } else { te }).max(across);
+    let tan2 = (1.0 - mid * mid).max(0.0) / (mid * mid).max(1e-12);
+    let beta2 = (1.0 - mach * mach).max(0.19);
     let ar = p.ar;
-    let ls = 2.0 * PI / (2.0 + (4.0 + ar * ar * (beta2 + t * t)).sqrt()) * ar;
+    let ls = 2.0 * PI * ar / (2.0 + (4.0 + ar * ar * (beta2 + tan2)).sqrt());
     (ls, cos_sweep)
 }
 
@@ -1007,7 +1199,7 @@ fn camber_sign(n: V3) -> f64 {
 }
 
 /// Camber lift is a subsonic effect (linear supersonic theory: camber gives no lift).
-fn camber_fade(mach: f64) -> f64 {
+pub(super) fn camber_fade(mach: f64) -> f64 {
     ((1.2 - mach) / 0.4).clamp(0.0, 1.0)
 }
 
@@ -1028,100 +1220,81 @@ fn rounded(a: f64, aoa_max: f64) -> f64 {
 }
 
 fn aoa_max(mach: f64, lift_slope: f64, cl_max: f64) -> f64 {
-    // Slender wings: cl_max / slope runs past 60°, but their vortex lift breaks down near 30°
-    // (Polhamus: the analogy holds to 20-25° at AR 0.5-2). shortcut: 30° is a round figure.
-    // ×2/(1+ROUND_FROM): the rounded top (`rounded`) reaches cl_max later than a straight line would.
-    let tmp = (cl_max / lift_slope * 2.0 / (1.0 + ROUND_FROM)).min(0.52 * (cl_max / 1.6).max(1.0));
-    if mach < 0.8 {
-        tmp
-    } else if mach > 1.4 {
-        PI / 3.0
-    } else {
-        (mach - 0.8) * (PI / 3.0 - tmp) / 0.6 + tmp
-    }
+    // Progressive buffet from Mach 0.35 to the transonic regime. Slender-wing
+    // vortices still break down around 30° even with very low lift slopes.
+    let buffet = 1.0 - 0.15 * smoothstep((mach - 0.35) / 0.55);
+    (cl_max * buffet / lift_slope * 2.0 / (1.0 + ROUND_FROM)).min(0.52 * (cl_max / 1.6).max(1.0))
 }
 
-fn ac_offset(mach: f64, mac: f64, cos_sweep: f64, cos_a: f64) -> f64 {
-    let tmp = cos_a * cos_a;
-    let off = if mach < 0.85 {
-        0.25 * mac
-    } else if mach > 1.4 {
-        0.10 * mac
-    } else if mach >= 1.0 {
-        mac * (-0.375 * mach + 0.625)
-    } else {
-        let sf = cos_sweep * cos_sweep * tmp;
-        if mach < 0.9 {
-            mac * ((mach - 0.85) * 2.0 * sf + 0.25)
-        } else {
-            mac * ((1.0 - mach) * sf + 0.25)
+/// Linearized swept-edge factor mπ/(2E(√(1−m²))). Evaluate the complete elliptic
+/// integral of the second kind by the arithmetic-geometric mean, with complementary modulus m.
+fn le_factor(beta: f64, tan_sweep: f64) -> f64 {
+    let m = beta / tan_sweep.abs().max(1e-12);
+    if m >= 1.0 {
+        return 1.0;
+    }
+    if m < 1e-8 {
+        return m * PI * 0.5;
+    }
+    let (mut a, mut b) = (1.0, m);
+    let (mut sum, mut weight) = (0.5 * (1.0 + m * m), 1.0);
+    for _ in 0..10 {
+        let c = (a - b) * 0.5;
+        if c < 1e-13 {
+            break;
         }
-    };
-    off * tmp
-}
-
-fn le_factor(ar: f64, beta: f64, tan_sweep: f64) -> f64 {
-    let art = ar * tan_sweep;
-    let bt = beta / tan_sweep.max(1e-9);
-    if bt < 1.0 {
-        let f = if bt < 0.5 { 1.57 * ar / (art + 0.5) } else { (1.57 - 0.28 * (bt - 0.5)) * ar / (art + 0.5 - 0.25 * (bt - 0.5)) };
-        f * beta
-    } else {
-        1.0 + (1.0 / bt) * (1.43 * art / (art + 0.375) - 1.0)
+        sum -= weight * c * c;
+        (a, b) = ((a + b) * 0.5, (a * b).sqrt());
+        weight *= 2.0;
     }
+    m * a / sum
 }
 
-/// Zero-lift drag rise from compressibility (FAR `CdCompressibilityZeroLiftIncrement`, own part),
-/// scaled to the section: drag divergence at Korn's κ − t/c (FAR: 0.8), transonic peak with
+/// Compressibility drag: lift-dependent Korn drag divergence, transonic peak with
 /// (t/c)^1.5 and supersonic wave drag k·(t/c)²/β (FAR: 0.009216/β, a 4 % biconvex).
-fn cd_compressibility(mach: f64, cos_sweep: f64, af: &Aerofoil) -> f64 {
+fn cd_compressibility(mach: f64, cos_sweep: f64, cl: f64, af: &Aerofoil) -> f64 {
     let cos_sweep = cos_sweep.max(1e-6);
-    let beta = (mach * mach - 1.0).sqrt().max(0.663_324_96);
+    let beta = wave_beta(mach);
     let tan_sweep = (1.0 - cos_sweep * cos_sweep).max(0.0).sqrt() / cos_sweep;
     let bt = beta / tan_sweep.max(1e-9);
     let wave = af.k_wave * af.t_c * af.t_c;
     let sup = if bt < 1.0 { wave / tan_sweep } else { wave / beta };
-    if mach > 1.4 {
+    if mach >= 1.2 {
         return sup;
     }
-    let dd = (af.kappa - af.t_c) / cos_sweep.sqrt();
+    // Korn lift correction; the approximation breaks down in near-spanwise flow.
+    let shift = (cl.abs() / (10.0 * cos_sweep.powi(3))).min(0.35);
+    let dd = ((af.kappa - af.t_c) / cos_sweep.sqrt() - shift).max(0.3);
     let pk = dd + 0.3 / cos_sweep.sqrt();
     let pk_inc = 0.025 * cos_sweep.powf(2.5) * (af.t_c / 0.0416).powf(1.5);
-    let mut inc = if mach < dd {
+    let inc = if mach < dd {
         0.0
     } else if mach > pk {
         pk_inc
     } else {
         pk_inc * (((2.0 * mach - 3.0 * (dd + pk)) * mach + 6.0 * dd * pk) * mach + dd * dd * (dd - 3.0 * pk)) / (dd - pk).powi(3)
     };
-    let sc = pk.min(1.2);
-    if mach >= sc {
-        let s = (mach - 1.4) / (sc - 1.4);
-        inc = inc * s + (1.0 - s) * sup;
-    }
-    inc
+    // Korn shifts drag onset, not the Mach at which attached supersonic waves take over.
+    inc + (sup - inc) * smoothstep((mach - 1.0) / 0.2)
 }
 
 /// Drag of a flat plate square to the flow: FAR's Mach curve (2.0 when slow, an endless plate),
 /// scaled to the plate's aspect ratio by Spera's fit to Hoerner's and Binder's plates,
 /// Cd90 = 1.98·(0.60 + 0.40·e^(−20/AR)) (NASA/CR-2008-215434 eq. 4a): 1.19 square, 1.98 endless.
 pub fn flat_plate_cd(mach: f64, ar: f64) -> f64 {
-    let beta = (mach * mach - 1.0).sqrt().max(0.663_324_958_07);
+    let beta = wave_beta(mach);
     let ar = ar.max(1e-3);
     let ar = ar.max(1.0 / ar);
     cd_max_flat_plate(mach, beta) * (0.60 + 0.40 * (-20.0 / ar).exp())
 }
 
 fn cd_max_flat_plate(mach: f64, beta: f64) -> f64 {
-    if mach < 0.5 {
-        2.0
-    } else if mach < 1.0 {
-        2.0 + 2.0 * (mach - 0.5).powi(2)
-    } else if mach <= 1.2 {
-        3.39 - 0.609091 * mach
-    } else {
-        0.4 / (beta * beta) + 1.75
+    if mach > 1.2 {
+        return 0.4 / (beta * beta) + 1.75;
     }
+    let sub = 2.0 + 2.0 * (mach - 0.5).max(0.0).powi(2);
+    let sup = 0.4 / 0.44 + 1.75 + 0.609091 * (1.2 - mach);
+    sub + smoothstep((mach - 0.9) / 0.2) * (sup - sub)
 }
 
 /// Nita–Scholz Oswald efficiency (FAR `CalculateOswaldsEfficiencyNitaScholz`, exact exp/pow).
@@ -1177,6 +1350,162 @@ mod tests {
             }
         }
         (Grid::from_cells(&cells), v3(0.75, 0.0, 0.0))
+    }
+
+    fn device_wing(leading: bool) -> (Vec<Panel>, usize, usize) {
+        let cells: Vec<_> = (1..=48).flat_map(|x| (0..8).map(move |z| {
+            let device = if leading { z >= 6 } else { z < 2 };
+            ([x, 0, z], 1.0, u32::from(device))
+        })).collect();
+        let g = Grid::from_cells(&cells);
+        let key = |o| Some(if o == 1 { (Key::Body(1), Role::Flap) } else { (Key::Wing(0), Role::None) });
+        let p = build_panels(&g, &key, &|_| None, V3::ZERO);
+        let i = p.iter().position(|p| p.role == Role::Flap).unwrap();
+        (p, i, 1 - i)
+    }
+
+    fn device_loads(panels: &[Panel], device: usize, mach: f64, alpha: f64, deploy: f64) -> (Vec<PanelForce>, Vec<f64>) {
+        let flow = WingFlow { mach, rho: 1.225, re_per_m: 4.6e6 };
+        let (s, c) = alpha.to_radians().sin_cos();
+        let mut deflect = vec![0.0; panels.len()];
+        deflect[device] = panels[device].ctrl_sign * deploy.to_radians();
+        let mut state = vec![0.0; panels.len()];
+        let loads = panel_forces(panels, &flow, &|_, _| v3(c, 0.0, s) * (340.0 * mach), &deflect, &mut state);
+        (loads, state)
+    }
+
+    #[test]
+    fn flap_basis_matches_physical_hinge_and_overlap_is_linear() {
+        let (mut panels, flap, main) = device_wing(false);
+        let mut physical = panels.clone();
+        let p = &mut physical[flap];
+        let (s, c) = (p.ctrl_sign * 30_f64.to_radians()).sin_cos();
+        (p.n, p.u) = (p.n * c + p.u * s, p.u * c - p.n * s);
+        for mach in [0.2, 0.99, 1.0, 1.01, 1.6] {
+            let (virtual_loads, _) = device_loads(&panels, flap, mach, 4.0, 30.0);
+            let (mechanical, _) = device_loads(&physical, flap, mach, 4.0, 0.0);
+            let (clean, _) = device_loads(&panels, flap, mach, 4.0, 0.0);
+            for (v, m) in virtual_loads.iter().zip(mechanical) {
+                assert!((v.force - m.force).len() < 1e-7 && (v.torque - m.torque).len() < 1e-7);
+                assert!((v.at - m.at).len() < 1e-9);
+            }
+            assert!(virtual_loads[main].cl.abs() > clean[main].cl.abs() + 0.05, "control at M{mach}");
+            assert!(virtual_loads[flap].cd > clean[flap].cd && virtual_loads[flap].torque.y < 0.0);
+        }
+        let base = device_loads(&panels, flap, 0.2, 5.0, 0.0).0[main].cl;
+        let full = device_loads(&panels, flap, 0.2, 5.0, 30.0).0[main].cl - base;
+        for coverage in [0.25, 0.5, 0.6, 0.75] {
+            panels[flap].fwd[0].1 = coverage;
+            let (loads, state) = device_loads(&panels, flap, 0.2, 5.0, 30.0);
+            assert!(((loads[main].cl - base) / full - coverage).abs() < 1e-8);
+            assert_eq!(state[flap], 0.0, "flap must see the incoming wing flow");
+        }
+    }
+
+    #[test]
+    fn leading_edge_device_delays_separation_and_fades_transonically() {
+        let (p, slat, main) = device_wing(true);
+        let (clean, sc) = device_loads(&p, slat, 0.25, 17.0, 0.0);
+        let (deployed, sd) = device_loads(&p, slat, 0.25, 17.0, 20.0);
+        assert!(sc[main] > 0.5 && sd[main] == 0.0);
+        assert!(deployed[main].cl.abs() > clean[main].cl.abs() * 1.3);
+        let low = |def| device_loads(&p, slat, 0.25, 0.0, def).0[slat].cd;
+        assert!(low(20.0) > low(0.0) + 0.02);
+        let high = |def| device_loads(&p, slat, 0.95, 17.0, def).0[main].cl;
+        assert!((high(20.0) - high(0.0)).abs() < 1e-10);
+    }
+
+    #[test]
+    fn odd_span_is_balanced_and_roll_damping_integrates_the_full_span() {
+        let cells: Vec<_> = (-12..=12).flat_map(|x| (0..8).map(move |z| ([x, 0, z], 1.0, 0))).collect();
+        let g = Grid::from_cells(&cells);
+        let panels = build_panels(&g, &|_| Some((Key::Wing(0), Role::None)), &|_| None, V3::ZERO);
+        assert_eq!(panels.len(), 2);
+        let flow = WingFlow { mach: 0.2, rho: 1.225, re_per_m: 4.6e6 };
+        let speed = 68.0;
+        let roll = |alpha: f64, rate: f64| {
+            let vel = |_: usize, r: V3| v3(speed, 0.0, speed * alpha + r.y * rate);
+            let loads = panel_forces(&panels, &flow, &vel, &[0.0; 2], &mut [0.0; 2]);
+            loads.iter().map(|f| (f.at.cross(f.force) + f.torque).x).sum::<f64>()
+        };
+        assert!(roll(0.1, 0.0).abs() < 1e-8);
+        let (span, rate) = (25.0 * VOXEL_M, 0.01);
+        let slope = flex_lift_slope(&panels[0], flow.mach) + sample(&panels[0], flow.mach, 0.0).cd;
+        let exact = -0.5 * flow.rho * speed * slope * rate * panels[0].mac * span.powi(3) / 12.0;
+        let ratio = roll(0.0, rate) / exact;
+        assert!((ratio - 1.0).abs() < 0.02, "damping ratio {ratio}");
+    }
+
+    #[test]
+    fn ground_and_stacking_change_induced_drag_not_the_stall_geometry() {
+        let mut p = test_panel("far");
+        let (clear, broadside) = (sample(&p, 0.3, 5.0), sample(&p, 0.3, 90.0));
+        p.ground = 0.25;
+        let near = sample(&p, 0.3, 5.0);
+        assert_eq!(clear.cl, near.cl);
+        assert!(near.cd < clear.cd);
+        assert!((sample(&p, 0.3, 90.0).cd - broadside.cd).abs() < 1e-10);
+        p.ground = 1.0;
+        p.interference = 0.6;
+        let stacked = sample(&p, 0.3, 5.0);
+        assert!((stacked.cl - 0.6 * clear.cl).abs() < 1e-10 && stacked.cd < clear.cd);
+        let mut cells: Vec<_> = (1..=20).flat_map(|x| (0..8).map(move |z| ([x, 0, z], 1.0, 0))).collect();
+        cells.extend((13..=20).flat_map(|x| (0..8).map(move |z| ([x, 3, z], 1.0, 1))));
+        let g = Grid::from_cells(&cells);
+        let panels = build_panels(&g, &|o| Some((Key::Wing(o), Role::None)), &|_| None, V3::ZERO);
+        let lower = panels.iter().find(|p| p.b == 5.0).unwrap();
+        assert!((0.7..0.95).contains(&lower.interference), "tip overlap {}", lower.interference);
+    }
+
+    #[test]
+    fn wake_requires_span_overlap_and_fades_near_ground() {
+        let wing = test_panel("far");
+        let mut tail = wing.clone();
+        tail.planform += 10;
+        tail.centroid.x -= 5.0;
+        tail.centroid.y += wing.b + 0.5;
+        let mut p = [wing, tail];
+        wake_links(&mut p);
+        assert!(p[1].wake.is_empty());
+        let lift = |p: &[Panel]| device_loads(p, 0, 0.25, 4.0, 0.0).0[1].cl.abs();
+        let free = lift(&p);
+        p[1].centroid.y = p[0].centroid.y;
+        wake_links(&mut p);
+        let wake = lift(&p);
+        assert!(wake < free);
+        p[0].ground = 0.0;
+        assert!((lift(&p) - free).abs() < 1e-10);
+        p[0].ground = 1.0;
+        p[1].centroid.z += p[0].system_span;
+        wake_links(&mut p);
+        assert!(lift(&p) > wake && lift(&p) > 0.95 * free);
+    }
+
+    #[test]
+    fn slender_wing_vortices_pay_the_lost_suction_drag() {
+        let mut p = test_panel("naca0012");
+        p.ar = 2.0;
+        let (mach, deg) = (0.25, 20.0_f64);
+        let f = sample(&p, mach, deg);
+        let cd0 = sample(&p, mach, 0.0).cd;
+        // Full vortex lift: all circulatory drag is pressure drag, including the
+        // otherwise suction-supported fraction of attached lift.
+        assert!((f.cd - cd0 - f.cl.abs() * deg.to_radians().tan()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stalled_pressure_center_stays_inside_the_chord() {
+        let p = test_panel("far");
+        for mach in [0.3, 1.0, 1.6] {
+            for a in 20..=90 {
+                let f = sample(&p, mach, a as f64);
+                let cp = 0.5 - (f.at - p.centroid).dot(p.u) / p.mac;
+                assert!((0.24..0.51).contains(&cp));
+                if a == 90 {
+                    assert!((cp - 0.5).abs() < 1e-9);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1310,6 +1639,137 @@ mod tests {
         assert!(skin_friction(1e7, 0.2) > 0.002 && skin_friction(1e7, 0.2) < 0.004);
     }
 
+    fn test_panel(foil: &str) -> Panel {
+        let (g, com) = flat_wing();
+        let mut p = build_panels(&g, &|o| (o == 0).then_some((Key::Wing(0), Role::None)), &|_| None, com).remove(0);
+        p.foil = aerofoil_index(foil).unwrap();
+        p
+    }
+
+    fn sample(p: &Panel, mach: f64, degrees: f64) -> PanelForce {
+        let flow = WingFlow { mach, rho: 1.225, re_per_m: 4.6e6 };
+        let (s, c) = degrees.to_radians().sin_cos();
+        let v = v3(c, 0.0, s) * (340.0 * mach);
+        panel_forces(std::slice::from_ref(p), &flow, &|_, _| v, &[0.0], &mut [0.0]).remove(0)
+    }
+
+    #[test]
+    fn measured_edges_and_mac_match_trapezoids() {
+        let flat = test_panel("far");
+        assert_eq!(flat.edge_sweeps(), (0.0, 0.0));
+        assert_eq!(flat.mac, 2.0);
+        // Chord 4 → 2 m over 6 m, with a straight trailing edge.
+        let pts = [v3(0.0, 1.0, 0.0), v3(4.0, 1.0, 0.0), v3(2.0, 7.0, 0.0), v3(0.0, 7.0, 0.0)];
+        let p = plate_panel(&pts, &[], vec![], Role::None, V3::ZERO).unwrap();
+        let (le, te) = p.edge_sweeps();
+        assert!((le - 1.0 / 3.0).abs() < 1e-9 && te.abs() < 1e-9);
+        let mac = (2.0 / 3.0) * 4.0 * (1.0 + 0.5 + 0.25) / 1.5;
+        assert!((p.mac - mac).abs() < 0.001, "MAC {}", p.mac);
+        // Forward swept, straight leading edge. Section chord at station centres: 23, 21, …, 9 cells.
+        let cells: Vec<_> = (0..8).flat_map(|x| (2 * x..23).map(move |z| ([x + 1, 0, z], 1.0, 0))).collect();
+        let g = Grid::from_cells(&cells);
+        let p = build_panels(&g, &|_| Some((Key::Wing(0), Role::None)), &|_| None, V3::ZERO).remove(0);
+        let (le, te) = p.edge_sweeps();
+        assert!(le.abs() < 1e-9 && (te + 2.0).abs() < 1e-9, "{le} / {te}");
+        assert!((subsonic_lift_slope(&p, 0.7, p.u, p.u).1 - 1.0).abs() < 1e-9);
+        assert!((p.mac - 4.0 * (1.0 + 1.0 / 3.0 + 1.0 / 9.0) / (1.0 + 1.0 / 3.0)).abs() < 0.01);
+        assert_eq!(p.section_mac, p.mac);
+    }
+
+    #[test]
+    fn swept_edge_factor_and_ackeret_limit() {
+        // Independent quadrature of the elliptic integral.
+        for (m, factor) in [(0.1, 0.15460691994415), (0.5, 0.64852339241014), (0.8, 0.88615173575489), (1.0, 1.0), (2.0, 1.0)] {
+            assert!((le_factor(m, 1.0) - factor).abs() < 1e-11);
+            assert_eq!(le_factor(m, -1.0), le_factor(m, 1.0));
+        }
+        let mut p = test_panel("biconvex4");
+        p.ar = 1e5;
+        for mach in [1.2_f64, 1.6, 2.0] {
+            let beta = (mach * mach - 1.0).sqrt();
+            let alpha = 1e-4_f64;
+            let load = sample(&p, mach, alpha.to_degrees());
+            let slope = load.cl.abs() / alpha;
+            assert!((slope * beta / 4.0 - 1.0).abs() < 0.001, "M{mach}: {slope}");
+            let pressure = load.cd - sample(&p, mach, 0.0).cd;
+            assert!((pressure / (beta * load.cl.powi(2) / 4.0) - 1.0).abs() < 0.001, "M{mach}: {pressure}");
+        }
+    }
+
+    #[test]
+    fn mach_sweep_has_continuous_coefficients_and_shared_ac() {
+        let mut p = test_panel("naca64a006");
+        p.tan_sweep = 0.85;
+        let mut last_ac = 0.25;
+        for mach in [0.7, 0.8, 0.9, 1.0, 1.2, 1.4, 1.6, 2.0] {
+            let (lo, hi) = (mach - 1e-7, mach + 1e-7);
+            assert!((flat_plate_cd(lo, p.ar) - flat_plate_cd(hi, p.ar)).abs() < 1e-5, "Cd90 at M{mach}");
+            let (l, h) = (sample(&p, lo, 5.0), sample(&p, hi, 5.0));
+            assert!((l.cl - h.cl).abs() < 1e-5 && (l.cd - h.cd).abs() < 1e-5, "coefficients at M{mach}");
+            let f = sample(&p, mach, 0.0001);
+            let slope = f.cl.abs() / 0.0001_f64.to_radians();
+            assert!((slope - flex_lift_slope(&p, mach)).abs() < 0.0001);
+            let ac = 0.5 - (f.at - p.centroid).dot(p.u) / p.mac;
+            assert!((ac - (0.5 - ac_from_mid_chord(mach, p.mac) / p.mac)).abs() < 1e-10);
+            assert!(ac >= last_ac - 1e-10 && ac <= 0.500001);
+            last_ac = ac;
+            if mach == 1.2 {
+                assert!((3.0..5.8).contains(&slope), "lift slope {slope}");
+                eprintln!("M1.2 swept lift slope: {slope:.4}/rad");
+            }
+        }
+        assert!((last_ac - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn supersonic_pressure_drag_rises_to_broadside() {
+        let mut p = test_panel("naca65a005");
+        for sweep in [0.0, 0.85, 1.7] {
+            p.tan_sweep = sweep;
+            for mach in [1.01, 1.1, 1.2, 1.4, 1.6, 2.0] {
+                let mut last = 0.0;
+                let mut peak = 0.0_f64;
+                for step in 0..=360 {
+                    let degrees = step as f64 / 4.0;
+                    let f = sample(&p, mach, degrees);
+                    assert!(f.cd >= last - 1e-9, "M{mach}, tan Λ {sweep}, α {degrees}°: {} after {last}", f.cd);
+                    last = f.cd;
+                    peak = peak.max(f.cl.abs());
+                }
+                let f = sample(&p, mach, 45.0);
+                assert!(f.cl.abs() / f.cd < 1.01 && peak < 1.8);
+                if sweep == 0.0 && mach == 1.6 {
+                    eprintln!("M1.6 peak CL {peak:.4}, 45° CL {:.4} CD {:.4} L/D {:.4}, 60° CD {:.4}", f.cl.abs(), f.cd, f.cl.abs() / f.cd, sample(&p, mach, 60.0).cd);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fighter_section_suction_buffet_and_camber_moment() {
+        let mut p = test_panel("naca65a005");
+        let f = sample(&p, 0.3, 5.0);
+        let wave = cd_compressibility(1.6, 1.0, 0.0, &p.aerofoil());
+        let cm = f.torque.y / (0.5 * 1.225 * (340.0_f64 * 0.3).powi(2) * p.area * p.mac);
+        eprintln!("fighter M0.3, 5°: CL {:.4}, CD {:.4}, Cm0 {cm:.4}, M1.6 wave CD {wave:.5}", f.cl.abs(), f.cd);
+        assert!((0.4..0.6).contains(&f.cl.abs()) && (0.010..0.012).contains(&wave));
+        assert!((cm + 0.22 * 0.08).abs() < 1e-10);
+        p.n = -p.n;
+        p.camber_sign = -p.camber_sign;
+        assert_eq!(sample(&p, 0.3, 5.0).torque, f.torque);
+        assert_eq!(sample(&p, 1.6, 5.0).torque, V3::ZERO);
+        let excess = |id| {
+            let p = test_panel(id);
+            sample(&p, 0.3, 5.0).cd - sample(&p, 0.3, 0.0).cd
+        };
+        assert_eq!(test_panel("biconvex4").aerofoil().cl_max, 0.9);
+        assert!(excess("biconvex4") > excess("naca64a006"));
+        assert!(aoa_max(0.8, 5.0, 1.15) < aoa_max(0.3, 5.0, 1.15));
+        let af = p.aerofoil();
+        let drag = |cl| cd_compressibility(0.85, 1.0, cl, &af);
+        assert!(drag(0.7) > drag(0.0) && drag(-0.7) == drag(0.7));
+    }
+
     #[test]
     fn aerofoils_trade_lift_for_drag() {
         let (g, com) = flat_wing();
@@ -1351,7 +1811,7 @@ mod tests {
         assert!(cls_gal.abs() < 1e-6, "{cls_gal}");
         // Supercritical delays the drag rise (zero-lift compressibility drag, straight wing).
         let foil = |id| &AEROFOILS[aerofoil_index(id).unwrap()];
-        let (sc, n0012) = (cd_compressibility(0.8, 1.0, foil("supercritical")), cd_compressibility(0.8, 1.0, foil("naca0012")));
+        let (sc, n0012) = (cd_compressibility(0.8, 1.0, 0.0, foil("supercritical")), cd_compressibility(0.8, 1.0, 0.0, foil("naca0012")));
         assert!(sc < 1e-9 && n0012 > 1e-3, "M 0.8: supercritical {sc} vs 0012 {n0012}");
     }
 
@@ -1417,6 +1877,64 @@ mod tests {
         assert_eq!(panels.iter().filter(|p| (p.b - VOXEL_M).abs() < 1e-9).count(), 2);
         for p in &panels {
             assert!(p.s.y * p.centroid.y > 0.0, "span {:?} at {:?}", p.s, p.centroid);
+        }
+    }
+
+    #[test]
+    fn chord_cuts_and_neutral_flaps_preserve_the_section_polar() {
+        let flow = WingFlow { mach: 0.25, rho: 1.225, re_per_m: 5.8e6 };
+        let polar = |cuts: i32, flap: bool| {
+            let cells: Vec<_> = (1..=24).flat_map(|x| (0..8).map(move |z| ([x, 0, z], 1.0, (z * cuts / 8) as u32))).collect();
+            let g = Grid::from_cells(&cells);
+            let key = |o| Some(if flap && o == 0 { (Key::Comp(o), Role::Flap) } else { (Key::Split(0, o), Role::None) });
+            let panels = build_panels(&g, &key, &|_| None, V3::ZERO);
+            assert_eq!(panels.len(), cuts as usize);
+            assert!(panels.iter().all(|p| (p.ar - 3.0).abs() < 1e-10 && (p.section_mac - 2.0).abs() < 1e-10));
+            [0.0_f64, 5.0, 13.0, 21.0].map(|deg| {
+                let (s, c) = deg.to_radians().sin_cos();
+                let v = v3(c, 0.0, s) * 85.0;
+                let loads = panel_forces(&panels, &flow, &|_, _| v, &vec![0.0; panels.len()], &mut vec![0.0; panels.len()]);
+                let f = loads.iter().fold(V3::ZERO, |f, p| f + p.force) * (1.0 / (0.5 * flow.rho * v.dot(v) * 12.0));
+                [f.dot(v3(s, 0.0, -c)), -f.dot(v.norm())]
+            })
+        };
+        let base = polar(1, false);
+        for (cuts, flap) in [(2, false), (4, false), (4, true)] {
+            let split = polar(cuts, flap);
+            for (a, b) in base.iter().flatten().zip(split.iter().flatten()) {
+                assert!((a - b).abs() < 0.01 * a.abs().max(1e-8), "{cuts} strips, flap {flap}: {a} versus {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_wing_frame_counts_only_occupied_chord() {
+        let cells: Vec<_> = (1..=16).flat_map(|x| (0..8).filter(move |&z| x == 1 || x == 16 || z == 0 || z == 7).map(move |z| ([x, 0, z], 1.0, 0))).collect();
+        let g = Grid::from_cells(&cells);
+        let panels = build_panels(&g, &|_| Some((Key::Wing(0), Role::None)), &|_| None, V3::ZERO);
+        assert_eq!(panels.len(), 1);
+        assert_eq!(panels[0].area, cells.len() as f64 * VOXEL_M.powi(2));
+    }
+
+    #[test]
+    fn painted_layers_share_area_and_cannot_hide_thickness() {
+        let build = |depth: i32, split: bool| {
+            let cells: Vec<_> = (0..depth).flat_map(|y| (1..=16).flat_map(move |x| (0..8).map(move |z| ([x, y, z], 1.0, y as u32)))).collect();
+            let g = Grid::from_cells(&cells);
+            build_panels(&g, &|o| Some((Key::Wing(if split { o } else { 0 }), Role::None)), &|_| None, V3::ZERO)
+        };
+        let thin = build(1, false);
+        assert_eq!(thin[0].aerofoil().t_c, AEROFOILS[0].t_c);
+        for split in [false, true] {
+            let thick = build(2, split);
+            assert_eq!(thick.len(), if split { 2 } else { 1 });
+            assert_eq!(thick.iter().map(|p| p.area).sum::<f64>(), thin[0].area);
+            assert!(thick.iter().all(|p| p.ar == thin[0].ar && p.aerofoil().t_c == 0.25));
+            let drag = |panels: &[Panel]| {
+                let flow = WingFlow { mach: 1.6, rho: 1.225, re_per_m: 1.0e7 };
+                panel_forces(panels, &flow, &|_, _| v3(500.0, 0.0, 0.0), &vec![0.0; panels.len()], &mut vec![0.0; panels.len()]).iter().map(|f| -f.force.x).sum::<f64>()
+            };
+            assert!(drag(&thick) > 2.0 * drag(&thin));
         }
     }
 

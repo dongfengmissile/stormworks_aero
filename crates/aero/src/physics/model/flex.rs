@@ -8,7 +8,7 @@ use crate::defs::Library;
 use crate::math::{v3, V3};
 use crate::physics::body::aero_pos;
 use crate::physics::flex::{cantilever_dphi, deform_aero_point, FlexInput, FlexPanelLoad, WingFlexSpec, WingFlexState};
-use crate::physics::wing::{Panel, Role, AEROFOILS};
+use crate::physics::wing::{Panel, Role};
 use crate::vehicle::Comp;
 use crate::voxel::{Grid, VOXEL_M};
 
@@ -443,7 +443,7 @@ impl Model {
             let s = pos_aero.dot(spec.e_s) - spec.s_root;
             // Mid-chord lies `a_ea` semi-chords ahead (+e_u) of the swept elastic axis.
             let u_mid = spec.ea_u - s * spec.ea_sweep + spec.a_ea * spec.semi_chord;
-            let half_thick = (AEROFOILS[p.foil.min(AEROFOILS.len() - 1)].t_c * spec.mac * 0.5).max(0.5 * VOXEL_M);
+            let half_thick = (p.aerofoil().t_c * spec.mac * 0.5).max(0.5 * VOXEL_M);
             let (lim_u, lim_n) = (spec.semi_chord * 1.25, half_thick + 0.45);
             let (du, dn) = ((pos_aero.dot(spec.e_u) - u_mid).abs(), (pos_aero.dot(spec.e_n) - spec.n_mid).abs());
             if !(0.0..=spec.visual_span.max(spec.span) + 0.25).contains(&s) || du > lim_u || dn > lim_n {
@@ -595,11 +595,11 @@ impl Model {
             let v = lb.vel + lb.omega.cross(pos_w - lb.com) - lb.wind;
             let speed = v.len();
             let mach = speed / at.a.max(1.0);
-            let af = &AEROFOILS[p.foil.min(AEROFOILS.len() - 1)];
+            let af = p.aerofoil();
             let cl_alpha = crate::physics::wing::flex_lift_slope(p, mach);
             let alpha_rigid = if speed > 0.5 {
                 let vn = v * (1.0 / speed);
-                let camber = af.camber_aoa() * (1.0 - ((mach - 0.65) / 0.35).clamp(0.0, 1.0));
+                let camber = af.camber_aoa() * p.camber_sign.abs() * crate::physics::wing::camber_fade(mach);
                 let raw = (-e_n_w.dot(vn)).clamp(-1.0, 1.0).asin() + camber;
                 let alpha_cap = (af.cl_max.max(1.0) / cl_alpha.max(1.0)).clamp(0.14, 0.30);
                 alpha_cap * (raw / alpha_cap).tanh()

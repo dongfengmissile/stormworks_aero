@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn the_box_shows_its_near_faces_from_outside_and_far_faces_from_inside() {
-        let snap = crate::fx::Snapshot { id: 1, now: 0.0, dt: 1.0 / 60.0, trails: Vec::new(), clouds: Vec::new(), cones: vec![cone()], dust: Vec::new(), pace: None };
+        let snap = crate::fx::Snapshot { id: 1, now: 0.0, dt: 1.0 / 60.0, trails: Vec::new(), clouds: Vec::new(), lerx: Vec::new(), cones: vec![cone()], dust: Vec::new(), pace: None };
         let snaps = [snap];
         let anchor = |_: usize, p: V3| Some(p + v3(100.0, 50.0, 0.0));
         // Off a corner: three faces turned to the eye.

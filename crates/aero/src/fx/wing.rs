@@ -12,7 +12,9 @@
 //! on the panel (`fx::draw`; the shader mirrors `field`), its top billowing in lumps on the flow.
 
 use crate::fx::{extinction_per_pa, saturation_drop};
+use crate::fx::lerx::{Planform, Trap};
 use crate::math::V3;
+use crate::physics::body::aero_pos;
 use crate::physics::model::{LiveBody, LiveForce, Model};
 
 /// Chord stations of a profile, at x = (i + 0.5) / STATIONS from the leading edge.
@@ -28,7 +30,7 @@ const MAX_LOCAL_MACH: f64 = 1.6;
 /// Prandtl-Glauert's 1/β grows without bound at Mach 1; real transonic perturbations do not.
 const MIN_BETA: f64 = 0.35;
 /// Half a voxel: the panel's surface above its mid-plane, m.
-const HALF_THICK: f64 = 0.125;
+pub(crate) const HALF_THICK: f64 = 0.125;
 /// Supersaturation the air must reach over a wing for the mist to show. It crosses the wing in
 /// milliseconds (a vortex holds its air for seconds), too short for droplets on the few aerosols
 /// that activate near saturation to grow visible; strong supersaturation activates many tiny ones.
@@ -38,7 +40,7 @@ const S_VISIBLE: f64 = 2.0;
 /// Those droplets are smaller than a trail's (`fx::DROPLET_R`, 3 µm), so the same water is denser.
 const DENSER: f64 = 3.0;
 /// Wings whose tip spans at least this share of the largest one's (not tails and fins).
-const MAIN_WING: f64 = 0.7;
+pub(crate) const MAIN_WING: f64 = 0.7;
 /// Evaporation of a mist droplet of radius r in air at relative humidity RH: r·dr/dt = G·(RH − 1)
 /// (diffusional growth, G for water near 15 °C), so it lasts r²/(2G(1 − RH)): 1 µm droplets
 /// (`DENSER`) about 30 ms in 85 % air, 7 ms in 30 %. At 250 m/s that is metres of flow.
@@ -48,10 +50,10 @@ const MIST_DROPLET_R: f64 = 1e-6;
 /// the largest ride on and evaporate over the next metres (a veil, not bare wing).
 const SHOCK_CLEAR: f64 = 0.6;
 /// The mist eases in and out over these, s, so a tick's jitter in the lift does not flash it.
-const RISE_S: f64 = 0.08;
-const FALL_S: f64 = 0.25;
+pub(crate) const RISE_S: f64 = 0.08;
+pub(crate) const FALL_S: f64 = 0.25;
 /// The flow distance wraps here, m (a jump in the streaks every few minutes; f32 stays precise).
-const FLOW_WRAP: f64 = 1e5;
+pub(crate) const FLOW_WRAP: f64 = 1e5;
 
 /// Per vehicle: each panel's eased ratio profile, eased layer thickness (its streaks' scale), m,
 /// and how far its streaks have flowed past, in streak units.
@@ -60,6 +62,22 @@ pub struct Mist {
     ratio: Vec<[f64; STATIONS]>,
     thick: Vec<f64>,
     phase: Vec<f64>,
+    /// The strakes and the panels' outlines without them, found once per model (`planform_of`).
+    pub(crate) planform: Planform,
+    planform_of: Option<(usize, usize, [u64; 3])>,
+    /// Per strake: its eased angle of attack and sideways drift; how far the air has flowed past, m.
+    pub(crate) strake_air: Vec<[f64; 2]>,
+    pub(crate) strake_flow: f64,
+}
+
+impl Mist {
+    pub(crate) fn update_planform(&mut self, m: &Model) {
+        let key = (m.panels.as_ptr() as usize, m.panels.iter().map(|p| p.cells.len()).sum(), [m.com.x, m.com.y, m.com.z].map(f64::to_bits));
+        if self.planform_of != Some(key) {
+            self.planform_of = Some(key);
+            self.planform = crate::fx::lerx::planform(&m.panels, &m.tips, &|c| aero_pos(m.grid.cell(c)), &|j| m.panel_body(&m.panels[j]));
+        }
+    }
 }
 
 /// How fast the streaks' scale follows the layer's thickness, s: the flow phase is integrated at
@@ -288,6 +306,7 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
     if bodies.is_empty() || forces.len() < 1 + m.panels.len() {
         return out;
     }
+    mist.update_planform(m);
     let mb = &bodies[m.main_body.min(bodies.len() - 1)];
     let speed0 = (mb.vel - mb.wind).len();
     mist.ratio.resize(m.panels.len(), [0.0; STATIONS]);
@@ -329,7 +348,14 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
         let lift = f - fwd * f.dot(fwd);
         let cl = lift.len() / (0.5 * atmo.rho * speed * speed * p.area);
         let foil = &crate::physics::wing::AEROFOILS[p.foil.min(crate::physics::wing::AEROFOILS.len() - 1)];
-        let (prof, shock, strong, beta, after) = suction_profile(speed / atmo.a, cl, foil.t_c, p.tan_sweep, atmo.temp);
+        // The panel's trapezoid: where a strake is part of it, the wing's behind the strake (fitted
+        // with it, the leading edge would lie ahead of the wing's further out).
+        let trap = mist.planform.trim[j].unwrap_or_else(|| {
+            let taper = p.taper.max(0.01);
+            let y_c = p.b * (1.0 + 2.0 * taper) / (3.0 * (1.0 + taper));
+            Trap { root: p.centroid - p.s * y_c + p.u * (p.tan_sweep * y_c), c_root: 2.0 * p.mac / (1.0 + taper), taper, tan_sweep: p.tan_sweep }
+        });
+        let (prof, shock, strong, beta, after) = suction_profile(speed / atmo.a, cl, foil.t_c, trap.tan_sweep, atmo.temp);
         // A shock clears the mist as far as it leaves the air short of saturation, so the tiny
         // droplets evaporate at once. Well below Mach 1 a hard pull's shock leaves it still
         // supersaturated, and the mist rides on. Eased over ±50 % of the drop that saturates it
@@ -343,11 +369,10 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
         let rh_ = rh.max(1e-3);
         let grow = |r: f64| speed * MIST_DROPLET_R * MIST_DROPLET_R / (2.0 * G_GROWTH * (rh_ * (S_VISIBLE / rh_).powf(r) - 1.0).max(1e-3));
         // The section runs on over the flaps behind it (their chord, as a share of the span).
-        let (lambda0, ext) = (p.taper.max(0.01), ext(j));
-        let c0 = 2.0 * p.mac / (1.0 + lambda0);
+        let (lambda0, c0, ext) = (trap.taper, trap.c_root, ext(j));
         let (c_root, lambda) = (c0 + ext, (c0 * lambda0 + ext) / (c0 + ext));
         let c_max = c_root * lambda.max(1.0);
-        let (col, mean, wake) = condense(mist.ratio[j], shock, clear, p.mac + ext, beta, fade, &grow);
+        let (col, mean, wake) = condense(mist.ratio[j], shock, clear, 0.5 * c0 * (1.0 + lambda0) + ext, beta, fade, &grow);
         let wake_fade = (fade * WAKE_FADE_SCALE).min(WAKE_FADE_MAX_CHORDS * c_max);
         let wake = (wake * (wake_fade / fade.max(1e-6))).min(WAKE_MAX_CHORDS * c_max);
         // The shader's layer ends at 4 mean heights, lumps thickening it by up to LUMP.
@@ -367,8 +392,7 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
         let up = if lift.dot(lb.dir_to_world(p.n)) >= 0.0 { p.n } else { p.n * -1.0 };
         let (u_w, up_w) = (lb.dir_to_world(p.u), lb.dir_to_world(up));
         let slope = if air.dot(u_w) > 1e-6 { (-air.dot(up_w) / air.dot(u_w)).clamp(0.0, 0.5) } else { 0.0 };
-        let y_c = p.b * (1.0 + 2.0 * lambda0) / (3.0 * (1.0 + lambda0));
-        let root = p.centroid - p.s * y_c + p.u * (p.tan_sweep * y_c - 0.5 * ext) + up * HALF_THICK;
+        let root = trap.root - p.u * (0.5 * ext) + up * HALF_THICK;
         let local = |v: V3| lb.world_to_grid(lb.to_world(v));
         let has_root = (0..m.panels.len()).any(|k| k != j && main.contains(&k) && next(k) == Some(j));
         let spill = [if has_root { (0.4 * c_root).min(0.5 * p.b) } else { 0.0 }, if next(j).is_some() { (0.4 * c_root * lambda).min(0.5 * p.b) } else { 0.0 }];
@@ -378,7 +402,7 @@ pub fn wing_clouds(m: &Model, bodies: &[LiveBody], forces: &[LiveForce], rh: f64
             b: p.b,
             c_root,
             taper: lambda,
-            tan_sweep: p.tan_sweep,
+            tan_sweep: trap.tan_sweep,
             col,
             mean,
             k: DENSER * extinction_per_pa(pa, atmo.temp) * dp_sat,

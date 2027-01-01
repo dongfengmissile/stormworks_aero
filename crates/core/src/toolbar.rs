@@ -991,6 +991,39 @@ impl CheckboxRow {
     }
 }
 
+/// `(this, x, y, w, h, anchor, text (the callee frees it), align, ABGR colour, scale, f32, auto height)`.
+type TextElementCtor =
+    unsafe extern "system" fn(*mut u8, f32, f32, f32, f32, i32, *mut GStr, i32, u32, f32, f32, u8) -> *mut u8;
+/// The container the panel currently adds rows to; its vtable slot 0 is `add(container, ctx, element)`.
+const OFF_PANEL_ROW_CONTAINER: usize = 0x28;
+
+/// Adds a wrapped line of plain body text to `panel`, as the game does for a microcontroller
+/// without properties. The panel owns the element.
+pub unsafe fn add_panel_note(ctx: usize, panel: usize, text: &str) {
+    let base = MODULE_BASE.load(Ordering::Relaxed);
+    let (Some(f), Some(rva_ctor)) = (fns(), crate::addrs::get().ui_text_element_ctor) else { return };
+    if panel < PTR_MIN || !readable(panel + OFF_PANEL_ROW_CONTAINER, 8) {
+        return;
+    }
+    let container = read_usize_at(panel + OFF_PANEL_ROW_CONTAINER);
+    if container < PTR_MIN || !readable(container, 8) {
+        return;
+    }
+    let vt = read_usize_at(container);
+    if vt < PTR_MIN || !readable(vt, 8) {
+        return;
+    }
+    let elem = (f.op_new)(0xC8) as *mut u8;
+    if elem.is_null() {
+        return;
+    }
+    let ctor: TextElementCtor = std::mem::transmute(base + rva_ctor);
+    let add: unsafe extern "system" fn(usize, usize, *mut u8) = std::mem::transmute(read_usize_at(vt));
+    ctor(elem, 0.0, 0.0, 0.0, 0.075, 0, &mut gstr(f, text), 0, 0xFF4F_5152, 0.0005, 0.8, 1);
+    add(container, ctx, elem);
+    note_panel_rows(panel);
+}
+
 // Rebuilding the part panel (knowledge/editor-ui.md "Component configuration panel"): what the
 // editor does when it picks a part, without changing the selection.
 const OFF_EDITOR_PANEL: usize = 0x8F0;

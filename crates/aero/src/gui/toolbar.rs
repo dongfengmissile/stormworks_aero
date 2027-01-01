@@ -21,21 +21,22 @@ const ICON: &str = "propulsion";
 /// `Role::ALL`) and the aerofoil (index into `AEROFOILS`); set from the shelf clicks.
 pub(crate) static TOOL: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ROLE: AtomicUsize = AtomicUsize::new(1);
-/// Aerofoil shelf category (0 lifting surfaces, 1 missile fins) and the pick in each.
-pub(crate) static FOIL_CAT: AtomicUsize = AtomicUsize::new(0);
-pub(crate) static FOIL: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(crate::physics::wing::FIN_DEFAULT)];
+use crate::physics::wing::FOIL_CATEGORIES;
 
-/// The aerofoil picked on the shelves (index into `AEROFOILS`).
+const N_CAT: usize = FOIL_CATEGORIES.len();
+const N_SHELVES: usize = 4 + N_CAT;
+static FOIL_CAT: AtomicUsize = AtomicUsize::new(0);
+/// Each category remembers its own local slot, not a global index.
+static FOIL: [AtomicUsize; N_CAT] = [const { AtomicUsize::new(0) }; N_CAT];
+
 pub(crate) fn foil() -> usize {
-    FOIL[FOIL_CAT.load(Ordering::Relaxed).min(1)].load(Ordering::Relaxed)
+    let cat = FOIL_CAT.load(Ordering::Relaxed).min(N_CAT - 1);
+    FOIL_CATEGORIES[cat][FOIL[cat].load(Ordering::Relaxed)]
 }
 
-/// `AEROFOILS` range offered in each aerofoil category (the grid section is never offered).
-fn foil_range(cat: usize) -> std::ops::Range<usize> {
-    use crate::physics::wing::{FoilKind, AEROFOILS};
-    let kind = if cat == 0 { FoilKind::Wing } else { FoilKind::Fin };
-    let first = AEROFOILS.iter().position(|a| a.kind == kind).unwrap_or(0);
-    first..first + AEROFOILS[first..].iter().take_while(|a| a.kind == kind).count()
+fn foil_buttons(cat: usize) -> std::ops::Range<i32> {
+    let start = ID_FOIL + FOIL_CATEGORIES[..cat].iter().map(|list| list.len() as i32).sum::<i32>();
+    start..start + FOIL_CATEGORIES[cat].len() as i32
 }
 /// Wing blocks tool: 0 mark blocks, 1 fill body, 2 merge wings, 3 eraser.
 pub(crate) static WING_MODE: AtomicUsize = AtomicUsize::new(0);
@@ -83,13 +84,11 @@ pub(crate) static REDO_REQ: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 const ID_TOOL: i32 = 201;
 const ID_ROLE: i32 = 211;
 const ID_FOIL_CAT: i32 = 291;
-/// Aerofoil buttons: `ID_FOIL` + index into `AEROFOILS`.
+/// Aerofoil buttons: `ID_FOIL` + slot across all shelves.
 const ID_FOIL: i32 = 301;
 
-/// Side shelves (game thread): tools, wing modes, roles, aerofoil categories, lifting-surface
-/// aerofoils, missile-fin aerofoils, the toolbar they were built for, and the help tips
-/// (`build_tips` order).
-static SHELVES: Mutex<(usize, [usize; 6], [usize; 9])> = Mutex::new((0, [0; 6], [0; 9]));
+/// Interface, tools/wing modes/roles/categories and one shelf per category, then help tips.
+static SHELVES: Mutex<(usize, [usize; N_SHELVES], [usize; 9])> = Mutex::new((0, [0; N_SHELVES], [0; 9]));
 
 /// Our button.
 static BUTTON: AtomicUsize = AtomicUsize::new(0);
@@ -106,60 +105,11 @@ pub(crate) fn take_click() -> Option<[f32; 2]> {
     CLICK.lock().ok()?.take()
 }
 
-/// Our icons (tools/icons.py): DXT5 mips 64..4 px, written into the free lower half of the game's
-/// icon atlas (1024², DXT5, 11 mips) on a 64-aligned grid so every mip stays block aligned.
+use super::icons::FOIL_ICONS;
 #[cfg(feature = "standalone")]
-const ICONS: [(&str, &[u8]); 23] = [
-    ("aero_foil", include_bytes!("../../assets/icons/aero_foil.bc3")),
-    ("aero_x1", include_bytes!("../../assets/icons/aero_x1.bc3")),
-    ("aero_twinotter", include_bytes!("../../assets/icons/aero_twinotter.bc3")),
-    ("aero_cessna", include_bytes!("../../assets/icons/aero_cessna.bc3")),
-    ("aero_spitfire", include_bytes!("../../assets/icons/aero_spitfire.bc3")),
-    ("aero_extra", include_bytes!("../../assets/icons/aero_extra.bc3")),
-    ("aero_f86", include_bytes!("../../assets/icons/aero_f86.bc3")),
-    ("aero_a320", include_bytes!("../../assets/icons/aero_a320.bc3")),
-    ("aero_f4", include_bytes!("../../assets/icons/aero_f4.bc3")),
-    ("aero_f104", include_bytes!("../../assets/icons/aero_f104.bc3")),
-    ("aero_role_none", include_bytes!("../../assets/icons/aero_role_none.bc3")),
-    ("aero_pitch", include_bytes!("../../assets/icons/aero_pitch.bc3")),
-    ("aero_roll", include_bytes!("../../assets/icons/aero_roll.bc3")),
-    ("aero_yaw", include_bytes!("../../assets/icons/aero_yaw.bc3")),
-    ("aero_flap", include_bytes!("../../assets/icons/aero_flap.bc3")),
-    ("aero_wingblocks", include_bytes!("../../assets/icons/aero_wingblocks.bc3")),
-    ("aero_detect", include_bytes!("../../assets/icons/aero_detect.bc3")),
-    ("aero_missile", include_bytes!("../../assets/icons/aero_missile.bc3")),
-    ("aero_m_sparrow", include_bytes!("../../assets/icons/aero_m_sparrow.bc3")),
-    ("aero_m_amraam", include_bytes!("../../assets/icons/aero_m_amraam.bc3")),
-    ("aero_m_sidewinder", include_bytes!("../../assets/icons/aero_m_sidewinder.bc3")),
-    ("aero_m_hellfire", include_bytes!("../../assets/icons/aero_m_hellfire.bc3")),
-    ("aero_m_rocket", include_bytes!("../../assets/icons/aero_m_rocket.bc3")),
-];
+use super::icons::ICONS;
 #[cfg(not(feature = "standalone"))]
-const ICON_NAMES: [&str; 23] = [
-    "aero_foil", "aero_x1", "aero_twinotter", "aero_cessna", "aero_spitfire", "aero_extra",
-    "aero_f86", "aero_a320", "aero_f4", "aero_f104", "aero_role_none", "aero_pitch",
-    "aero_roll", "aero_yaw", "aero_flap", "aero_wingblocks", "aero_detect", "aero_missile",
-    "aero_m_sparrow", "aero_m_amraam", "aero_m_sidewinder", "aero_m_hellfire", "aero_m_rocket",
-];
-/// Aircraft / missile icon per aerofoil, in `AEROFOILS` order (the grid section is not offered).
-const FOIL_ICONS: [&str; 15] = [
-    "aero_x1",
-    "aero_twinotter",
-    "aero_cessna",
-    "aero_spitfire",
-    "aero_extra",
-    "aero_f86",
-    "aero_a320",
-    "aero_f4",
-    "aero_f104",
-    "aero_m_sparrow",
-    "aero_m_amraam",
-    "aero_m_sidewinder",
-    "aero_m_hellfire",
-    "aero_m_rocket",
-    "mechanics",
-];
-const _: () = assert!(FOIL_ICONS.len() >= crate::physics::wing::AEROFOILS.len());
+use super::icons::ICON_NAMES;
 
 /// Atlas pixel origin of icon `i` (8 per row, 128 px apart, from (64, 576)).
 fn icon_origin(i: usize) -> (u32, u32) {
@@ -279,8 +229,8 @@ pub(crate) fn upload_icons() {
     }
 }
 
-/// The three side shelves for the current interface (game thread, after it finished building).
-unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
+/// Side shelves for the current interface (game thread, after it finished building).
+unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; N_SHELVES] {
     use crate::physics::wing::{Role, AEROFOILS};
     // Old buttons die with the old interface: never call into them if this build fails.
     UNDO_BTN.store(0, Ordering::SeqCst);
@@ -324,18 +274,12 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
         })
         .collect();
     let role_items: Vec<(&str, &str, &str)> = roles.iter().zip(icons).map(|((t, d), i)| (i, t.as_str(), d.as_str())).collect();
-    let foil_items = |cat: usize| -> Vec<(&str, &str, &str)> {
-        foil_range(cat).map(|i| (if own { FOIL_ICONS[i] } else { "mechanics" }, AEROFOILS[i].name, AEROFOILS[i].note)).collect()
-    };
     let cats = [
-        (if own { "aero_foil" } else { "mechanics" }, "Lifting Surfaces", "Aerofoils for wings, tails, and control surfaces."),
-        (
-            if own { "aero_missile" } else { "mechanics" },
-            "Missile Fins",
-            "Aerofoils for rocket and missile fins.",
-        ),
-    ];
-    let pick = |cat: usize| FOIL[cat].load(Ordering::Relaxed).saturating_sub(foil_range(cat).start);
+        ("aero_subsonic", "Subsonic", "General aviation, high lift and aerobatic sections."),
+        ("aero_transonic", "Transonic", "Swept wings and supercritical sections for fast cruise."),
+        ("aero_supersonic", "Supersonic", "Thin fighter, tail and low wave-drag sections."),
+        ("aero_missile", "Missile Fins", "Aerofoils for rocket and missile fins."),
+    ].map(|(icon, name, tip)| (if own { icon } else { "mechanics" }, name, tip));
     let tool_actions = [
         ("undo", "Undo", "Undo the last wing, role, or aerofoil change.", ID_UNDO, false),
         ("redo", "Redo", "Redo the last undone change.", ID_REDO, false),
@@ -358,14 +302,15 @@ unsafe fn build_shelves(f: &Fns, iface: usize, ctx: usize) -> [usize; 6] {
     UNDO_BTN.store(b.first().copied().unwrap_or(0), Ordering::SeqCst);
     REDO_BTN.store(b.get(1).copied().unwrap_or(0), Ordering::SeqCst);
     let pose = b.get(3).copied().unwrap_or(0);
-    let shelves = [
-        tools_shelf,
-        shelf(0.17, &wing_items, ID_WING, WING_MODE.load(Ordering::Relaxed).min(3), &wing_actions).0,
-        shelf(0.17, &role_items, ID_ROLE, ROLE.load(Ordering::Relaxed), &[]).0,
-        shelf(0.17, &cats, ID_FOIL_CAT, FOIL_CAT.load(Ordering::Relaxed), &[]).0,
-        shelf(0.34, &foil_items(0), ID_FOIL + foil_range(0).start as i32, pick(0), &[]).0,
-        shelf(0.34, &foil_items(1), ID_FOIL + foil_range(1).start as i32, pick(1), &[]).0,
-    ];
+    let mut shelves = [0; N_SHELVES];
+    shelves[0] = tools_shelf;
+    shelves[1] = shelf(0.17, &wing_items, ID_WING, WING_MODE.load(Ordering::Relaxed).min(3), &wing_actions).0;
+    shelves[2] = shelf(0.17, &role_items, ID_ROLE, ROLE.load(Ordering::Relaxed), &[]).0;
+    shelves[3] = shelf(0.17, &cats, ID_FOIL_CAT, FOIL_CAT.load(Ordering::Relaxed), &[]).0;
+    for (cat, entries) in FOIL_CATEGORIES.iter().enumerate() {
+        let items: Vec<_> = entries.iter().map(|&i| (if own { FOIL_ICONS[i] } else { "mechanics" }, AEROFOILS[i].name, AEROFOILS[i].note)).collect();
+        shelves[4 + cat] = shelf(0.34, &items, foil_buttons(cat).start, FOIL[cat].load(Ordering::Relaxed), &[]).0;
+    }
     // Undo and Redo follow the history on their own (`tick`).
     let (undo, redo) = (UNDO_BTN.load(Ordering::SeqCst), REDO_BTN.load(Ordering::SeqCst));
     locked.retain(|&b| b != pose && b != undo && b != redo);
@@ -387,7 +332,7 @@ unsafe fn build_tips(iface: usize, ctx: usize) -> [usize; 9] {
         "Click a wing, then click another wing to merge them".into(),
         format!("Hold {pick} + click to unmark a whole wing"),
         "Click a control surface or hinged sub-grid to assign role".into(),
-        "Click a wing to assign the selected aerofoil".into(),
+        "Click a wing or missile fin to assign a matching aerofoil".into(),
         "Workbench Pose is active (turn it off to edit wings)".into(),
     ]
     .map(|t| add_help_tip(iface, ctx, &t))
@@ -427,12 +372,11 @@ unsafe fn event(editor: usize, i: i32) {
         DETECT_REQ.store(true, Ordering::Relaxed);
     } else if (ID_WING..ID_WING + 4).contains(&i) {
         WING_MODE.store((i - ID_WING) as usize, Ordering::Relaxed);
-    } else if (ID_FOIL_CAT..ID_FOIL_CAT + 2).contains(&i) {
+    } else if (ID_FOIL_CAT..ID_FOIL_CAT + N_CAT as i32).contains(&i) {
         FOIL_CAT.store((i - ID_FOIL_CAT) as usize, Ordering::Relaxed);
     } else if (ID_FOIL..ID_FOIL + crate::physics::wing::AEROFOILS.len() as i32).contains(&i) {
-        let a = (i - ID_FOIL) as usize;
-        if let Some(cat) = (0..2).find(|&c| foil_range(c).contains(&a)) {
-            FOIL[cat].store(a, Ordering::Relaxed);
+        if let Some(cat) = (0..N_CAT).find(|&c| foil_buttons(c).contains(&i)) {
+            FOIL[cat].store((i - foil_buttons(cat).start) as usize, Ordering::Relaxed);
         }
     } else if i == MY_ID {
         mode_clicked(editor, BUTTON.load(Ordering::SeqCst));
@@ -883,6 +827,7 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
     fn nozzle_sizes(size: SizeClass) -> &'static [(u32, &'static str)] {
         match size {
             SizeClass::Small => &[(0, "1x1"), (1, "2x2")],
+            SizeClass::Compact => &[(0, "2x2"), (1, "3x3")],
             SizeClass::Medium => &[(0, "3x3"), (1, "4x4")],
             SizeClass::Large => &[(0, "5x5"), (1, "6x6"), (2, "7x7")],
             SizeClass::Huge => &[(0, "7x7")],
@@ -891,6 +836,11 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             SizeClass::Mega => &[(0, "13x13")],
         }
     }
+    let area_note = |variable: bool| {
+        if !variable {
+            stormworks_core::toolbar::add_panel_note(ctx, panel, "Nozzle Area input has no effect on this fixed-area nozzle.");
+        }
+    };
     match spec.kind {
         PartKind::Intake if spec.is_block_variant() => {}
         PartKind::Intake => {
@@ -938,6 +888,7 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             let styles = JetNozzleStyle::for_size(spec.size);
             let style = j.nozzle_style.clamp_for_size(spec.size);
             JET_NOZZLE_STYLE.add(comp, ctx, panel, "Nozzle Style", &opts(styles, JetNozzleStyle::label), selected(styles, style));
+            area_note(style.has_variable_area());
             let size_opts = nozzle_sizes(spec.size);
             let cur_extra = j.nozzle_size_extra.min(spec.size.max_nozzle_extra()) as u32;
             JET_NOZZLE_SIZE.add(comp, ctx, panel, "Nozzle Size", size_opts, cur_extra);
@@ -955,6 +906,7 @@ unsafe fn add_jet_rows(comp: usize, ctx: usize, panel: usize) {
             let styles = JetTvcStyle::for_size(spec.size);
             let style = j.tvc_style.clamp_for_size(spec.size);
             JET_TVC_STYLE.add(comp, ctx, panel, "Nozzle Style", &opts(styles, JetTvcStyle::label), selected(styles, style));
+            area_note(style.has_variable_area());
             let modes: Vec<(u32, &'static str)> = JetVectorMode::ALL
                 .iter()
                 .enumerate()
@@ -1199,6 +1151,7 @@ pub(crate) unsafe fn panel_rows_tick(editor: usize) {
         if let Some((comp, v, size)) = JET_NOZZLE_STYLE.moved(editor).and_then(sized) {
             let Some(&style) = JetNozzleStyle::for_size(size).get(v) else { return };
             set_jet_mark(comp, |j| j.nozzle_style = style);
+            let _ = stormworks_core::toolbar::rebuild_panel(editor, comp);
         }
         if let Some((comp, v, size)) = JET_TVC_STYLE.moved(editor).and_then(sized) {
             let Some(&style) = JetTvcStyle::for_size(size).get(v) else { return };

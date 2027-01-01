@@ -14,7 +14,7 @@ use crate::gui::widgets::*;
 use crate::logging::log_line;
 use crate::math::V3;
 use crate::physics::model::{Designations, Model};
-use crate::physics::wing::{Role, AEROFOILS};
+use crate::physics::wing::{FoilKind, Role, AEROFOILS};
 use crate::voxel::{EMPTY, INTERIOR};
 
 /// The hover preview as the workbench pre-UI pass draws it.
@@ -496,8 +496,8 @@ impl Overlay {
                     for pos in &owners {
                         self.des.foils.remove(pos);
                     }
-                    let default = if m.fin_comp[j].is_some() { self.des.default_fin.unwrap_or(crate::physics::wing::FIN_DEFAULT) } else { self.des.default_foil };
-                    if self.foil_pick != default {
+                    let kind = if m.fin_comp[j].is_some() { FoilKind::Fin } else { FoilKind::Wing };
+                    if kind.accepts(self.foil_pick) && self.foil_pick != self.des.default_section(kind) {
                         let at = if j == pi { comp.pos } else { owners[0] };
                         self.des.foils.insert(at, self.foil_pick);
                     }
@@ -777,7 +777,7 @@ impl Overlay {
     /// `colours`: see `Tool::colours`.
     fn panel_color(&self, m: &Model, p: usize, colours: u8) -> [u8; 3] {
         match colours {
-            1 => FOIL_COLORS[m.panels[p].foil % FOIL_COLORS.len()],
+            1 => crate::gui::icons::FOIL_COLORS[m.panels[p].foil],
             // Wing block tools: one colour per whole wing; the wing being painted into lighter.
             2 => {
                 let n = m.separate.get(p).copied().unwrap_or(0);
@@ -869,10 +869,6 @@ fn wing_color(n: u32, hue: usize) -> [u8; 3] {
         _ => MADE[hue % MADE.len()],
     }
 }
-
-/// Panel colour per aerofoil (index into `AEROFOILS`) in the aerofoil tool.
-const FOIL_COLORS: [[u8; 3]; 9] =
-    [[90, 150, 230], [230, 120, 40], [80, 200, 90], [200, 80, 200], [230, 220, 60], [60, 210, 210], [150, 90, 40], [240, 90, 110], [120, 120, 255]];
 
 /// The selected wing's colour: a little lighter, still clear of white.
 fn lighter(c: [u8; 3]) -> [u8; 3] {

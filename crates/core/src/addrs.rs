@@ -124,6 +124,7 @@ pub struct Resolved {
     pub dropdown_select: Option<usize>,
     pub panel_reset: Option<usize>,
     pub panel_show: Option<usize>,
+    pub ui_text_element_ctor: Option<usize>,
     pub category_name: Option<usize>,
     pub chooser_sort_layout: Option<usize>,
     pub chooser_cat_layout: Option<usize>,
@@ -338,6 +339,7 @@ const AOB_SPECS: &[(&str, &str)] = &[
     ("sfx_emitter_3d_create", "48 8B C4 48 89 58 20 48 89 50 10 48 89 48 08 55"),
     ("sfx_emitter_3d_update", "48 89 5C 24 08 57 48 83 EC 70 0F 29 74 24 60 0F 57 C0"),
     ("ui_root_draw", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 50 F3 0F 10 8A ?? ?? 00 00 48 8B EA 0F"),
+    ("ui_text_element_ctor_call", "F3 0F 10 5F 10 C6 44 24 58 01 F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 44 24 50 F3 0F 11 74 24 48"),
     ("undo_apply", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 54 41 55 41 56 41 57 48 8D 6C 24 F0"),
     ("undo_copy", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 30 48 8B FA"),
     ("undo_from_comp", "48 89 5C 24 18 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 50 49 8B E8"),
@@ -539,6 +541,12 @@ pub fn resolve_all(pe: &PeImage) -> Resolved {
         _ => None,
     };
     r.particle_emitter_handle_release = record("particle_emitter_handle_release", release);
+    // The text element constructor shares its prologue with others; the heading's init calls it.
+    let text_ctor = match hits[idx_of("ui_text_element_ctor_call")].as_slice() {
+        &[site] if pe.rva_bytes(site + 0x55, 1) == Some(&[0xE8]) => call_target(site + 0x55),
+        _ => None,
+    };
+    r.ui_text_element_ctor = record("ui_text_element_ctor", text_ctor);
     r.explosion_push = uniq("explosion_push", &mut record);
     r.post_step_sync = uniq("post_step_sync", &mut record);
     r.push_232 = uniq("push_232", &mut record);
@@ -881,6 +889,7 @@ mod tests {
             assert_eq!(r.sfx_emitter_3d_create, Some(0x2eef20));
             assert_eq!(r.sfx_emitter_3d_update, Some(0x2ee500));
             assert_eq!(r.category_name, Some(0x388fc0));
+            assert_eq!(r.ui_text_element_ctor, Some(0x2a8c70));
             assert_eq!(r.chooser_cat_layout, Some(0x6718f0));
             assert_eq!(r.chooser_sort_layout, Some(0x671370));
             assert_eq!(r.lua_world_draw, Some(0x39e1e0));
@@ -913,6 +922,7 @@ mod tests {
         assert_eq!(r.off_wheel_double, Some(0x444));
         assert_eq!(r.off_joint_power, Some(0x388));
         assert_eq!(r.add_checkbox_row, Some(0x92cb60));
+        assert_eq!(r.ui_text_element_ctor, Some(0x246ab0));
         assert_eq!(r.multibody_create_constraint, Some(0x3bb410));
         assert_eq!(r.multibody_physics_tick, Some(0x3bc110));
         assert_eq!(r.physics_queue_hinge_angular_limits, Some(0x1b09e0));

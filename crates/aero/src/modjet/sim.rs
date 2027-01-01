@@ -29,6 +29,9 @@ pub const FLAG_UNSTART: u32 = 1 << 11;
 const RATED_FUEL: f64 = 0.78;
 const REHEAT_C: f64 = 420.0;
 
+/// Aperture reported by nozzles without a variable throat.
+const FIXED_NOZZLE_OPEN: f64 = 0.58;
+
 fn smooth_ramp(x: f64, start: f64, end: f64) -> f64 {
     let t = ((x - start) / (end - start)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -87,6 +90,8 @@ pub struct EngineSpec {
     pub plume_scale: f32,
     pub nozzle_count: u32,
     pub nozzle_mode: JetNozzleMode,
+    /// Whether any nozzle's aperture follows `EngineInputs::nozzle_area_cmd`.
+    pub nozzle_variable_area: bool,
     pub is_tvc: bool,
     pub vec_mode: JetVectorMode,
     pub max_angle_deg: f64,
@@ -128,6 +133,7 @@ impl Default for EngineSpec {
             plume_scale: 1.0,
             nozzle_count: 1,
             nozzle_mode: JetNozzleMode::VariableCd,
+            nozzle_variable_area: true,
             is_tvc: false,
             vec_mode: JetVectorMode::Pitch2D,
             max_angle_deg: 20.0,
@@ -183,7 +189,7 @@ pub struct EngineInputs {
     pub pto_gov_throttle: f64,
     /// Current mechanical shaft RPS on the PTO port.
     pub pto_shaft_rps: f64,
-    /// Manual nozzle aperture (`0..1`).
+    /// Manual nozzle aperture (`0..1`); ignored by fixed-area nozzles.
     pub nozzle_area_cmd: f64,
     /// TVC pitch command (`-1..1`).
     pub tvc_pitch: f64,
@@ -943,11 +949,17 @@ impl EngineState {
         }
 
         // Manual nozzle aperture tracking and physically meaningful choking backpressure.
-        let target_area = inp.nozzle_area_cmd.clamp(0.10, 1.0);
-        self.nozzle_open += (target_area - self.nozzle_open) * (dt * 3.5).min(1.0);
+        // Fixed-area nozzles are sized for the engine: they never choke, unload or mismatch.
+        let fixed_area = !spec.nozzle_variable_area || spec.nozzle_mode == JetNozzleMode::Turboshaft;
+        if fixed_area {
+            self.nozzle_open = FIXED_NOZZLE_OPEN;
+        } else {
+            let target_area = inp.nozzle_area_cmd.clamp(0.10, 1.0);
+            self.nozzle_open += (target_area - self.nozzle_open) * (dt * 3.5).min(1.0);
+        }
 
         let ideal_area = ideal_nozzle_area(self.n2, self.ab_frac);
-        let choke = if spec.nozzle_count > 0 && spec.nozzle_mode != JetNozzleMode::Turboshaft {
+        let choke = if spec.nozzle_count > 0 && !fixed_area {
             (ideal_area - 0.12 - self.nozzle_open).max(0.0)
         } else {
             0.0
@@ -1037,7 +1049,7 @@ impl EngineState {
             .clamp(0.75, 4.5) / spool_rate;
         let governor = inp.pto_gov_throttle.clamp(0.0, 1.0);
         let mut drive = spec.shaft_drive(ram_p, inp.pto_shaft_rps, governor);
-        if spec.nozzle_count > 0 && spec.nozzle_mode != JetNozzleMode::Turboshaft {
+        if spec.nozzle_count > 0 && !fixed_area {
             drive += 0.15 * smooth_ramp(self.nozzle_open - ideal_area, 0.02, 0.42);
         }
         let hung = self.lit && !starter_active && windmill_n2 < 0.25 && self.n2 < 0.25;
@@ -1195,8 +1207,8 @@ impl EngineState {
             JetNozzleMode::Convergent => (1.0 - 0.24 * (mach - 1.15).max(0.0)).max(0.55),
             _ => 1.0 + 0.15 * recovery,
         };
-        // Manual area mismatch efficiency penalty (always active for non-turboshaft nozzles).
-        let area_eff = if spec.nozzle_mode == JetNozzleMode::Turboshaft {
+        // Manual area mismatch efficiency penalty (variable-area nozzles only).
+        let area_eff = if fixed_area {
             1.0
         } else {
             (1.0 - 0.55 * (self.nozzle_open - ideal_area).abs()).clamp(0.60, 1.0)
@@ -1811,6 +1823,46 @@ mod tests {
     }
 
     #[test]
+    fn only_variable_nozzles_respond_to_the_area_command() {
+        use crate::marks::{JetNozzleStyle as N, JetTvcStyle as T};
+        let var = |s: N| (s.token(), s.mode(), s.has_variable_area(), false);
+        let tvc = |s: T| (s.token(), JetNozzleMode::VariableCd, s.has_variable_area(), true);
+        let run = |mode, variable, is_tvc, ab_throttle: f64, nozzle_area_cmd: f64| {
+            let (spec, mut st, inp) = rated();
+            let spec = EngineSpec { nozzle_mode: mode, nozzle_variable_area: variable, is_tvc, ..spec };
+            let out = run_for(&spec, &mut st, &EngineInputs { ab_throttle, nozzle_area_cmd, ..inp }, 4.0);
+            (out, st)
+        };
+        for (name, mode, variable, is_tvc) in
+            [var(N::Plain), var(N::Plug), var(N::Chevron), var(N::Industrial), tvc(T::Gimbal)]
+        {
+            assert!(!variable, "{name}");
+            for ab in [0.0, 1.0] {
+                let (base, st) = run(mode, variable, is_tvc, ab, 0.5);
+                assert_eq!((st.nozzle_open, st.surge_event), (FIXED_NOZZLE_OPEN, 0), "{name}");
+                assert!(base.thrust_n > 0.0);
+                for cmd in [0.0, 1.0] {
+                    let (out, other) = run(mode, variable, is_tvc, ab, cmd);
+                    assert_eq!(
+                        (out.thrust_n, other.egt_c, other.n1, other.n2, out.surge_margin),
+                        (base.thrust_n, st.egt_c, st.n1, st.n2, base.surge_margin),
+                        "{name} ab={ab} cmd={cmd}"
+                    );
+                }
+            }
+        }
+        for (name, mode, variable, is_tvc) in [var(N::F100), tvc(T::Al31)] {
+            assert!(variable, "{name}");
+            let (matched, st) = run(mode, variable, is_tvc, 0.0, 0.58);
+            let (wide, _) = run(mode, variable, is_tvc, 0.0, 1.0);
+            let (_, shut) = run(mode, variable, is_tvc, 0.0, 0.0);
+            assert!(wide.thrust_n < matched.thrust_n * 0.95, "{name}: over-open nozzle must lose thrust");
+            assert_eq!(st.surge_event, 0, "{name}");
+            assert!(shut.surge_event > 0, "{name}: choked nozzle must surge");
+        }
+    }
+
+    #[test]
     fn afterburner_requires_high_spool_and_ramps_gradually() {
         let spec = EngineSpec {
             core_size: SizeClass::Medium,
@@ -1860,6 +1912,7 @@ mod tests {
     fn size_classes_match_stormworks_thrust_targets() {
         for (sz, dry_lo, dry_hi, wet_lo, wet_hi) in [
             (SizeClass::Small, 5.5, 7.5, 9.0, 12.5),
+            (SizeClass::Compact, 20.0, 25.5, 32.0, 42.0),
             (SizeClass::Medium, 44.0, 56.0, 72.0, 92.0),
             (SizeClass::Large, 100.0, 130.0, 160.0, 210.0),
         ] {

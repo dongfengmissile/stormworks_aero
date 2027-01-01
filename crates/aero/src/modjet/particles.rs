@@ -15,6 +15,7 @@ pub(super) fn queue_explosion(pos: V3, size: SizeClass) {
     }
     let magnitude = match size {
         SizeClass::Small => 0.25,
+        SizeClass::Compact => 0.35,
         SizeClass::Medium => 0.45,
         SizeClass::Large => 0.65,
         SizeClass::Huge => 0.85,

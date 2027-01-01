@@ -124,8 +124,34 @@ fn spool(x: f32) -> u16 {
     }
 }
 
+/// Size classes by 3-bit wire index: two low bits in the config byte, the high bit in `size_hi`.
+/// Existing indices are fixed by the protocol, so new sizes go at the end.
+const WIRE_SIZES: [SizeClass; 8] = [
+    SizeClass::Small,
+    SizeClass::Medium,
+    SizeClass::Large,
+    SizeClass::Huge,
+    SizeClass::Wide,
+    SizeClass::Jumbo,
+    SizeClass::Mega,
+    SizeClass::Compact,
+];
+
+const fn wire_size(size: SizeClass) -> u8 {
+    match size {
+        SizeClass::Small => 0,
+        SizeClass::Medium => 1,
+        SizeClass::Large => 2,
+        SizeClass::Huge => 3,
+        SizeClass::Wide => 4,
+        SizeClass::Jumbo => 5,
+        SizeClass::Mega => 6,
+        SizeClass::Compact => 7,
+    }
+}
+
 fn put_extension(out: &mut Vec<u8>, a: &EngineAudioSnap) {
-    let size = |s: SizeClass| (s as u8 >> 1) & 3;
+    let size = |s: SizeClass| wire_size(s) & 3;
     // Keep existing wire IDs independent of the order of the menu choices.
     let mode = match a.nozzle_mode {
         JetNozzleMode::VariableCd => 0,
@@ -172,17 +198,8 @@ fn read_extension(r: &mut Reader<'_>, a: &mut EngineAudioSnap, flags: u8, size_h
     a.is_tvc = flags & 128 != 0;
     let config = r.u8()? as usize;
     let hi = size_hi as usize;
-    let sizes = [
-        SizeClass::Small,
-        SizeClass::Medium,
-        SizeClass::Large,
-        SizeClass::Huge,
-        SizeClass::Wide,
-        SizeClass::Jumbo,
-        SizeClass::Mega,
-    ];
-    a.intake_size = *sizes.get((config & 3) | ((hi & 1) << 2))?;
-    a.fan_size = *sizes.get(((config >> 2) & 3) | ((hi & 2) << 1))?;
+    a.intake_size = *WIRE_SIZES.get((config & 3) | ((hi & 1) << 2))?;
+    a.fan_size = *WIRE_SIZES.get(((config >> 2) & 3) | ((hi & 2) << 1))?;
     let intake = ((config >> 4) & 3) | ((flags as usize & 64) >> 4);
     a.intake_type = *JetIntakeType::ALL.get(intake)?;
     a.nozzle_mode = match config >> 6 {
@@ -300,7 +317,7 @@ fn encode(visuals: &[NozzleVisual], audio: &[EngineAudioSnap], magic: [u8; 4], s
         out.push(quant_u8(a.thrust_frac, 2.0));
         out.push(quant_u8(a.ab_frac, 1.5));
         let size_hi = if v2 {
-            ((a.intake_size as u8 >> 3) & 1) | (((a.fan_size as u8 >> 3) & 1) << 1)
+            (wire_size(a.intake_size) >> 2) | ((wire_size(a.fan_size) >> 2) << 1)
         } else {
             0
         };
@@ -448,8 +465,10 @@ fn decode(data: &[u8]) -> Option<(Option<u16>, Vec<NozzleVisual>, Vec<EngineAudi
             a.airflow_norm = n1.max(0.6 * n2);
             a.fuel_valve = thrust_frac;
             a.nozzle_open = super::sim::ideal_nozzle_area(n2 as f64, ab_frac as f64) as f32;
-            a.fan_size = if size_scale < 0.8 {
+            a.fan_size = if size_scale < 0.665 {
                 SizeClass::Small
+            } else if size_scale < 0.89 {
+                SizeClass::Compact
             } else if size_scale > 3.05 {
                 SizeClass::Mega
             } else if size_scale > 2.65 {
@@ -734,10 +753,18 @@ mod tests {
         assert_eq!((a.intake_size, a.fan_size), (jet.intake_size, jet.fan_size));
         assert_eq!((a.intake_type, a.nozzle_mode), (jet.intake_type, jet.nozzle_mode));
         assert_eq!(a.bpr, 18.0);
-        for sz in [SizeClass::Huge, SizeClass::Wide, SizeClass::Jumbo, SizeClass::Mega] {
-            let widebody = EngineAudioSnap { intake_size: sz, fan_size: sz, ..jet };
-            let (_, _, decoded) = decode(&encode_frame_v2(&[], &[widebody], 0)).unwrap();
-            assert_eq!((decoded[0].intake_size, decoded[0].fan_size), (sz, sz));
+        // Peers without the compact class rely on the first seven indices.
+        assert_eq!([1, 3, 5, 7, 9, 11, 13, 2], WIRE_SIZES.map(|s| s.width_voxels()));
+        for (i, &intake_size) in WIRE_SIZES.iter().enumerate() {
+            assert_eq!(wire_size(intake_size) as usize, i);
+            for fan_size in WIRE_SIZES {
+                let sized = EngineAudioSnap { intake_size, fan_size, ..jet };
+                let (_, _, decoded) = decode(&encode_frame_v2(&[], &[sized], 0)).unwrap();
+                assert_eq!((decoded[0].intake_size, decoded[0].fan_size), (intake_size, fan_size));
+            }
+            let legacy = EngineAudioSnap { size_scale: intake_size.audio_scale(), ..jet };
+            let (_, decoded) = decode_frame(&encode_frame(&[], &[legacy])).unwrap();
+            assert_eq!(decoded[0].fan_size, intake_size);
         }
         for &intake_type in JetIntakeType::ALL {
             for nozzle_mode in [JetNozzleMode::VariableCd, JetNozzleMode::Convergent, JetNozzleMode::Turboshaft] {

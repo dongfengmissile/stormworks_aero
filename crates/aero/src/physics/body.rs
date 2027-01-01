@@ -55,7 +55,8 @@ pub struct Section {
     hyp_moment_fwd: f64,
     hyp_moment_back: f64,
     diameter: f64,
-    merge_factor: f64,
+    slices: u32,
+    volume: f64,
     pub centroid: V3,
     x_ref: V3,
     n_ref: V3,
@@ -305,12 +306,7 @@ impl BodyAero {
         self.skin_area = self.xs[front..=back].iter().map(|s| s.surface).sum::<f64>() * viscous_drag_factor;
         let crit = critical_mach_number(fineness) * self.crit_factor_unsmooth(fineness);
         self.critical_mach = crit;
-        // FAR: `blendFactor = lowFinenessRatioFactor--` keeps the value BEFORE the decrement, so
-        // `1 - blend` is negative. That contradicts its comments but is what keeps the Mach 1
-        // pressure term a drag (using the decremented value gave negative wave drag on real
-        // vehicles), so it is kept as written.
-        let low_fineness = 1.0 / (1.0 + 0.5 * fineness);
-        let blend = 1.0 + low_fineness;
+        let low_fineness = blunt_blend(fineness);
 
         // Flow round the ends relieves a short body's wake. shortcut: Spera's factor for flat plates by
         // aspect ratio (NASA/CR-2008-215434 eq. 4a) stands in for prisms; Jorgensen's η is a plot.
@@ -367,7 +363,7 @@ impl BodyAero {
 
             let cp_fwd = xs[index].cp_sonic_fwd;
             let cp_back = xs[index].cp_sonic_back;
-            let area_for_forces = (cur + prev - (next + cur)) * 0.5;
+            let area_for_forces = (prev - next) * 0.5;
 
             // Key 0 (critical Mach) of both pressure curves, then the sonic drag at Mach 1.
             let (k0_fwd, k0_back);
@@ -381,12 +377,10 @@ impl BodyAero {
             let back_frac = (back_frac + 1.0) * 0.5;
             let base_s0 = if sonic_base_drag < 0.0 { sonic_base_drag } else { 0.0 };
             let base_s180 = if sonic_base_drag > 0.0 { sonic_base_drag } else { 0.0 };
-            sonic0 = -(cp_fwd * area_for_forces) + base_s0 + 0.3 * hyp_fwd * fwd_frac;
-            sonic0 *= 1.0 - blend;
-            sonic0 += (hyp_fwd * fwd_frac * 1.4 + base_s0) * blend;
-            sonic180 = cp_back * -area_for_forces + base_s180 - 0.3 * hyp_back * back_frac;
-            sonic180 *= 1.0 - blend;
-            sonic180 += (-hyp_back * back_frac * 1.4 + base_s180) * blend;
+            let pressure = 1.0 - low_fineness;
+            let impact = 0.3 * pressure + 1.4 * low_fineness;
+            sonic0 = base_s0 - pressure * cp_fwd * area_for_forces + impact * hyp_fwd * fwd_frac;
+            sonic180 = base_s180 - pressure * cp_back * area_for_forces - impact * hyp_back * back_frac;
 
             // The smoothing spreads a step over its neighbours: the bluntest of the slices within two.
             let keep = 1.0 - (index.saturating_sub(2)..=(index + 2).min(blunt_share.len() - 1)).map(|k| blunt_share[k]).fold(0.0, f64::max);
@@ -447,7 +441,8 @@ impl BodyAero {
                 hyp_moment_fwd,
                 hyp_moment_back,
                 diameter: visc_crossflow / t,
-                merge_factor: 0.0,
+                slices: 1,
+                volume: cur * t,
                 centroid: xs[index].centroid,
                 x_ref,
                 n_ref,
@@ -460,7 +455,7 @@ impl BodyAero {
         self.sections = sections;
 
         // Mach 1 wave drag area: FAR `UpdateSonicDragArea` (M 1, q 1, flow along the axis).
-        let flow = Flow { mach: 1.0, reynolds_per_m: 50000.0, pseudo_knudsen: 0.0, cf: 0.005 };
+        let flow = Flow { mach: 1.0, reynolds_per_m: 50000.0, pseudo_knudsen: 0.0, cf: 0.0 };
         let (f, _) = self.forces(&flow, -main_axis, V3::ZERO, V3::ZERO, 2.0);
         self.sonic_drag_area = -f.x;
     }
@@ -526,34 +521,34 @@ impl BodyAero {
 
 impl Section {
     fn can_merge(&self, o: &Section) -> bool {
-        if self.merge_factor >= 10.0 {
-            return false;
-        }
-        let flat_rel = (self.flatness - o.flatness) * self.inv_flatness;
-        if flat_rel < 0.05 && self.flatness >= 1.05 && self.n_ref.dot(o.n_ref).abs() <= 0.999 {
-            return false;
-        }
-        (self.diameter - o.diameter) / self.diameter < 0.05
+        let similar = |a: f64, b: f64| (a - b).abs() < 0.05 * a.max(b);
+        self.slices + o.slices <= 11
+            && similar(self.diameter, o.diameter)
+            && similar(self.flatness, o.flatness)
+            && (self.flatness.max(o.flatness) < 1.05 || self.n_ref.dot(o.n_ref).abs() > 0.999)
     }
 
     fn merge(&mut self, o: &Section) {
-        self.merge_factor += 1.0;
-        let m = self.merge_factor;
-        let inv = 1.0 / (m + 1.0);
+        // Equal-length slices: weight dimensions and the centre by occupied volume.
+        let volume = self.volume + o.volume;
+        let (a, b) = (self.volume / volume, o.volume / volume);
+        self.volume = volume;
+        self.slices += o.slices;
         self.potential_normal += o.potential_normal;
         self.visc_crossflow += o.visc_crossflow;
         self.hyp_moment_fwd += o.hyp_moment_fwd;
         self.hyp_moment_back += o.hyp_moment_back;
-        self.flatness = inv * (self.flatness * m + o.flatness);
-        self.inv_flatness = inv * (self.inv_flatness * m + o.inv_flatness);
-        self.square = inv * (self.square * m + o.square);
-        self.diameter = inv * (self.diameter * m + o.diameter);
+        self.flatness = a * self.flatness + b * o.flatness;
+        self.inv_flatness = self.flatness.recip();
+        self.square = a * self.square + b * o.square;
+        self.diameter = a * self.diameter + b * o.diameter;
         self.xforce_aoa0.add(&o.xforce_aoa0);
         self.xforce_aoa180.add(&o.xforce_aoa180);
         self.skin.add(&o.skin);
-        self.centroid = (self.centroid * m + o.centroid) * inv;
-        self.x_ref = (self.x_ref * m + o.x_ref).norm();
-        self.n_ref = (self.n_ref * m + o.n_ref).norm();
+        self.centroid = self.centroid * a + o.centroid * b;
+        self.x_ref = (self.x_ref * a + o.x_ref * b).norm();
+        // A flatness axis and its negative describe the same section.
+        self.n_ref = (self.n_ref * a + o.n_ref * (b * self.n_ref.dot(o.n_ref).signum())).norm();
     }
 
     /// FAR `CalculateAeroForces` + `SimulatedForceContext.ApplyForce`, in newtons.
@@ -875,34 +870,14 @@ fn gaussian_smooth(
     g.iter_mut().for_each(|v| *v /= sum);
 
     let smooth = |xs: &mut [Xsec], get: fn(&Xsec) -> f64, set: fn(&mut Xsec, f64)| {
-        let mut prev = vec![get(&xs[front]); num_vals];
-        let mut future = vec![0.0; num_vals - 1];
-        for i in front..=back {
-            for k in (1..num_vals).rev() {
-                prev[k] = prev[k - 1];
+        // Extend boundary samples; zero is a valid derivative, not a missing neighbour.
+        let source: Vec<_> = xs[front..=back].iter().map(get).collect();
+        for (i, section) in xs[front..=back].iter_mut().enumerate() {
+            let mut value = g[0] * source[i];
+            for (k, weight) in g.iter().enumerate().skip(1) {
+                value += weight * (source[i.saturating_sub(k)] + source[(i + k).min(source.len() - 1)]);
             }
-            prev[0] = get(&xs[i]);
-            for (k, fv) in future.iter_mut().enumerate() {
-                *fv = if i + k < back { get(&xs[i + k + 1]) } else { get(&xs[back]) };
-            }
-            let mut cur = 0.0;
-            let mut border = 1.0;
-            for k in 0..num_vals {
-                cur += g[k] * prev[k];
-                if prev[k] == 0.0 {
-                    border -= g[k];
-                }
-            }
-            for k in 0..num_vals - 1 {
-                cur += g[k + 1] * future[k];
-                if future[k] == 0.0 {
-                    border -= g[k + 1];
-                }
-            }
-            if border > 0.0 {
-                cur /= border;
-            }
-            set(&mut xs[i], cur);
+            set(section, value);
         }
     };
     for _ in 0..area_passes {
@@ -1045,13 +1020,14 @@ fn adjust_cp_nonlinear(cp: f64, area: f64, d_area: f64, beta: f64, mach: f64) ->
     cp_pm_expansion(mach, nu_free, turn + nu_o - nu_i)
 }
 
+fn expansion_angle(nu: f64) -> f64 {
+    // Stay below the infinite-Mach asymptote of the inverse Prandtl–Meyer fit.
+    nu.min(130.45_f64.to_radians() - 1e-4)
+}
+
 fn cp_pm_expansion(mach: f64, nu_free: f64, deflection: f64) -> f64 {
-    let mut nu = nu_free - deflection;
-    let cap = 180.0 / (130.45 * PI);
-    if nu > cap {
-        nu = cap;
-    }
-    let eff = (nu / 130.45 * 180.0 / PI).max(0.0);
+    let nu = expansion_angle(nu_free - deflection);
+    let eff = (nu / 130.45_f64.to_radians()).max(0.0);
     let exp = -0.42 * eff.sqrt() + 0.313 * eff + 0.56;
     let eff_mach = 1.0 / (1.0 - eff.powf(exp));
     (stag_pres_ratio(eff_mach, nu) / stag_pres_ratio(mach, nu_free) - 1.0) / (0.7 * mach * mach)
@@ -1069,6 +1045,10 @@ fn pm_angle(local: f64, free: f64) -> f64 {
     } else {
         ((local * local - 1.0) / 6.0).sqrt().atan() * 6f64.sqrt() - (1.0 / local).acos()
     }
+}
+
+fn blunt_blend(fineness: f64) -> f64 {
+    (1.0 / (1.0 + 0.5 * fineness)).clamp(0.0, 1.0)
 }
 
 fn hypersonic_drag(low: f64, high: f64, t: f64) -> f64 {
@@ -1111,6 +1091,77 @@ fn critical_mach_number(f: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sears_haack_wave_area_is_positive_and_independent_of_skin() {
+        let profile = |fineness: f64, surface: f64| {
+            let mut b = BodyAero::build(&Grid::from_cells(&[([0, 0, 0], 1.0, 0)]), &[], &[]);
+            b.blunt = Blunt::default();
+            b.front = 1;
+            b.back = 121;
+            b.thickness = fineness / 120.0;
+            b.max_area = PI / 4.0;
+            b.xs = vec![Xsec::default(); 123];
+            for i in b.front..=b.back {
+                let x = (i - 1) as f64 / 120.0;
+                let area = b.max_area * (4.0 * x * (1.0 - x)).powf(1.5);
+                b.xs[i] = Xsec { x: -x * fineness, centroid: v3(-x * fineness, 0.0, 0.0), area, raw_area: area,
+                    flatness: 1.0, flat_normal: v3(0.0, 0.0, 1.0), surface, ..Default::default() };
+            }
+            raw_second_derivs(&mut b.xs, b.front, b.back, b.thickness);
+            b.properties(fineness, &[(0.0, 0.0); 123]);
+            b.sonic_drag_area
+        };
+        for f in [10.0, 15.0] {
+            assert!((0.0..=1.0).contains(&(1.0 - blunt_blend(f))));
+            let area = profile(f, 0.0);
+            assert!(area.is_finite() && area > 0.0, "fineness {f}: {area}");
+            assert_eq!(profile(f, 1.0), area);
+        }
+        let (short, long) = (profile(10.0, 0.0), profile(15.0, 0.0));
+        assert!(long < short, "wave area: {short} to {long}");
+    }
+
+    #[test]
+    fn gaussian_filter_counts_zero_neighbours() {
+        let mut xs = vec![Xsec::default(); 15];
+        xs[7].area = 1.0;
+        gaussian_smooth(&mut xs, 3.0, 0.1, 1.0, 10.0, 1, 13, 1, 0);
+        assert!(xs[7].area > 0.39 && xs[7].area < 0.41);
+        assert!((xs.iter().map(|s| s.area).sum::<f64>() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn expansion_uses_the_full_prandtl_meyer_range() {
+        for deg in [26.0_f64, 45.0, 90.0, 120.0, 130.0] {
+            let nu = deg.to_radians();
+            assert_eq!(expansion_angle(nu), nu);
+            assert!(cp_pm_expansion(2.0, pm_angle(2.0, 2.0), pm_angle(2.0, 2.0) - nu).is_finite());
+        }
+        assert!((130.0..130.45).contains(&expansion_angle(PI).to_degrees()));
+        assert!(cp_pm_expansion(2.0, 0.0, -1.2) < cp_pm_expansion(2.0, 0.0, -0.6));
+    }
+
+    #[test]
+    fn merging_sections_is_symmetric_and_volume_weighted() {
+        let section = |diameter: f64, flatness: f64, x: f64| Section {
+            diameter, flatness, inv_flatness: flatness.recip(), volume: diameter.powi(2) * PI / 4.0, slices: 1,
+            centroid: v3(x, 0.0, 0.0), x_ref: v3(1.0, 0.0, 0.0), n_ref: v3(0.0, 0.0, 1.0),
+            xforce_aoa0: Curve(vec![]), xforce_aoa180: Curve(vec![]), skin: Curve(vec![]),
+            potential_normal: 0.0, visc_crossflow: 0.0, square: 0.0, eta: 1.0, hyp_moment_fwd: 0.0, hyp_moment_back: 0.0,
+        };
+        let a = section(1.0, 1.0, 0.0);
+        for b in [section(3.0, 1.0, 1.0), section(1.0, 3.0, 1.0)] {
+            assert!(!a.can_merge(&b) && !b.can_merge(&a));
+        }
+        let b = section(1.04, 1.02, 1.0);
+        assert!(a.can_merge(&b) && b.can_merge(&a));
+        let (mut ab, mut ba) = (a.clone(), b.clone());
+        ab.merge(&b);
+        ba.merge(&a);
+        assert_eq!((ab.diameter, ab.flatness, ab.centroid), (ba.diameter, ba.flatness, ba.centroid));
+        assert!((ab.centroid.x - b.volume / (a.volume + b.volume)).abs() < 1e-12);
+    }
 
     #[test]
     fn hollow_fuselage_counts_as_solid_but_a_see_through_tube_does_not() {

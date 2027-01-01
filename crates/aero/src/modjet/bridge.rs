@@ -19,7 +19,7 @@ use crate::modjet::graph::{
     analyze_nodes_with_links, flex_collar_endpoints, flex_duct_loss, EngineAssembly, NodeInput,
     FLEX_DUCT_MAX_DIST_M,
 };
-use crate::modjet::sim::{intake_recovery, EngineInputs, EngineOutput, EngineState, FLAG_STARTING};
+use crate::modjet::sim::{ideal_nozzle_area, intake_recovery, EngineInputs, EngineOutput, EngineState, FLAG_STARTING};
 use crate::modjet::snap::{
     self, remove_local_tunnel, upsert_local_audio, upsert_local_tunnel, upsert_local_visual,
     EngineAudioSnap, FlexTunnelSnap, NozzleVisual,
@@ -35,6 +35,8 @@ use super::runtime_cache::{refresh_damage_flags, VehicleCache};
 #[derive(Clone, Copy, Debug)]
 struct PartInput {
     spec: &'static PartSpec,
+    /// Definition mirror bitmask (`def+0x40 & 7`).
+    mirror: i32,
     in0: f64,
     in1: f64,
     in2: f64,
@@ -51,9 +53,10 @@ struct PartInput {
 }
 
 impl PartInput {
-    fn new(spec: &'static PartSpec) -> Self {
+    fn new(spec: &'static PartSpec, mirror: i32) -> Self {
         Self {
             spec,
+            mirror,
             in0: 0.0,
             in1: 0.0,
             in2: 0.0,
@@ -67,6 +70,13 @@ impl PartInput {
             pending_fuel_burn: 0.0,
             pending_elec_delta: 0.0,
         }
+    }
+
+    /// World center of the part's cross-section in its origin layer.
+    fn center(&self) -> V3 {
+        let [x, y, z] = super::draw::mirrored_center(self.spec.size, super::draw::mirror_signs_from_bits(self.mirror));
+        let m = &self.world_mat;
+        col(m, 3) + col(m, 0) * x + col(m, 1) * y + col(m, 2) * z
     }
 }
 
@@ -164,7 +174,7 @@ pub fn on_vehicle_repair(vehicle_id: u32, _body_idx: u32, _voxel_pos: Option<[i3
         if vehicle_id != 0 && !vehicles.get(&vk).is_some_and(|vc| vc.vehicle_id == vehicle_id) {
             continue;
         }
-        let positions = eng.parts.values().filter(|p| p.has_mat).map(|p| col(&p.world_mat, 3));
+        let positions = eng.parts.values().filter(|p| p.has_mat).map(PartInput::center);
         eng.state.repair_near(world_pos, amount, positions);
     }
     rt.refresh_damage_flags();
@@ -519,6 +529,19 @@ pub unsafe fn lua_jet_step(
             });
         }
 
+        #[cfg(feature = "logging")]
+        {
+            let summary: Vec<String> = asms
+                .iter()
+                .map(|a| format!("{:#x}(valid={} parts={} noz={})", a.engine_key, a.spec.valid, a.comp_ptrs.len(), a.nozzles.len()))
+                .collect();
+            crate::logging::log_line(&format!(
+                "modjet discover: veh={veh_key:#x} engines={} [{}]",
+                asms.len(),
+                summary.join(", ")
+            ));
+        }
+
         let mut live_keys = HashSet::new();
         for asm in asms {
             let ekey = asm.engine_key;
@@ -526,7 +549,7 @@ pub unsafe fn lua_jet_step(
             for &c in &asm.comp_ptrs {
                 cache.comp_to_engine.insert(c, ekey);
             }
-            let new_ptrs: HashSet<usize> = asm.part_specs.iter().map(|&(c, _)| c).collect();
+            let new_ptrs: HashSet<usize> = asm.part_specs.iter().map(|&(c, ..)| c).collect();
             let same_instance = rt
                 .engines
                 .get(&(veh_key, ekey))
@@ -568,8 +591,8 @@ pub unsafe fn lua_jet_step(
                     false
                 }
             });
-            for &(c, spec) in &entry.assembly.part_specs {
-                entry.parts.entry(c).or_insert_with(|| PartInput::new(spec));
+            for &(c, spec, mirror) in &entry.assembly.part_specs {
+                entry.parts.entry(c).or_insert_with(|| PartInput::new(spec, mirror));
             }
         }
         rt.engines.retain(|&(vk, k), eng| {
@@ -608,19 +631,20 @@ pub unsafe fn lua_jet_step(
     };
     eng.seen_ms = now;
 
-    let Some(part_spec) = eng
+    let Some((part_spec, mirror)) = eng
         .assembly
         .part_specs
         .iter()
-        .find(|&&(c, _)| c == comp)
-        .map(|&(_, s)| s)
+        .find(|&&(c, ..)| c == comp)
+        .map(|&(_, s, m)| (s, m))
     else {
         return [0.0; 8];
     };
 
     // Record this component's latest inputs and live world matrix.
-    let pi = eng.parts.entry(comp).or_insert_with(|| PartInput::new(part_spec));
+    let pi = eng.parts.entry(comp).or_insert_with(|| PartInput::new(part_spec, mirror));
     pi.spec = part_spec;
+    pi.mirror = mirror;
     pi.in0 = args[0];
     pi.in1 = args[1];
     pi.in2 = args[2];
@@ -668,7 +692,9 @@ pub unsafe fn lua_jet_step(
         let mut comp_count_n = 0usize;
         let mut turb_count = 0usize;
 
-        for p in eng.parts.values() {
+        for (id, p) in &eng.parts {
+            let variable_area =
+                p.spec.kind.is_nozzle() && eng.assembly.nozzles.iter().any(|n| n.comp_ptr == *id && n.variable_area);
             submerged = submerged.max(p.submerged);
             match p.spec.kind {
                 PartKind::Compressor => {
@@ -704,15 +730,19 @@ pub unsafe fn lua_jet_step(
                 }
                 PartKind::NozzleVar => {
                     // Exhaust nozzle: in0 = Nozzle Area (0..1).
-                    nozzle_area_cmd = nozzle_area_cmd.max(p.in0.clamp(0.0, 1.0));
-                    has_nozzle_area = true;
+                    if variable_area {
+                        nozzle_area_cmd = nozzle_area_cmd.max(p.in0.clamp(0.0, 1.0));
+                        has_nozzle_area = true;
+                    }
                 }
                 PartKind::NozzleTvc => {
                     // Vectoring nozzle: in0 = Pitch (-1..1), in1 = Yaw (-1..1), in2 = Area (0..1), in3 = VTOL (0..1).
                     tvc_pitch = p.in0.clamp(-1.0, 1.0);
                     tvc_yaw = p.in1.clamp(-1.0, 1.0);
-                    nozzle_area_cmd = nozzle_area_cmd.max(p.in2.clamp(0.0, 1.0));
-                    has_nozzle_area = true;
+                    if variable_area {
+                        nozzle_area_cmd = nozzle_area_cmd.max(p.in2.clamp(0.0, 1.0));
+                        has_nozzle_area = true;
+                    }
                     tvc_vtol = tvc_vtol.max(p.in3.clamp(0.0, 1.0));
                 }
                 _ => {}
@@ -764,9 +794,9 @@ pub unsafe fn lua_jet_step(
             let pb = eng.parts.get(&fl.comp_b).filter(|p| p.has_mat);
             if let (Some(pa), Some(pb)) = (pa, pb) {
                 let (end_a, dir_a, end_b, dir_b) = flex_collar_endpoints(
-                    col(&pa.world_mat, 3),
+                    pa.center(),
                     col(&pa.world_mat, 1),
-                    col(&pb.world_mat, 3),
+                    pb.center(),
                     col(&pb.world_mat, 1),
                 );
                 let delta = end_b - end_a;
@@ -802,7 +832,7 @@ pub unsafe fn lua_jet_step(
                 let pos = eng.parts.iter()
                     .filter(|(_, p)| p.has_mat && matches!(p.spec.kind, PartKind::Combustor | PartKind::Turbine))
                     .min_by_key(|&(&id, p)| (p.spec.kind != PartKind::Combustor, id))
-                    .map_or(comp_pos, |(_, p)| col(&p.world_mat, 3));
+                    .map_or(comp_pos, |(_, p)| p.center());
                 super::particles::queue_explosion(pos, spec.core_size);
             }
         }
@@ -827,7 +857,7 @@ pub unsafe fn lua_jet_step(
                 eng.diag_last_ms = now;
                 eng.diag_count += 1;
                 crate::logging::log_line(&format!(
-                    "modjet step: valid={} lit={} n1={:.2} n2={:.2} thr={:.2} ign={} start={} ab={:.2} area={:.2} fuel={:.1}/{:.1} elec={:.2} inf={}/{} thrust={:.1}kN",
+                    "modjet step: ekey={ekey:#x} valid={} lit={} n1={:.2} n2={:.2} thr={:.2} ign={} start={} ab={:.2} area={:.2} fuel={:.1}/{:.1} elec={:.2} inf={}/{} thrust={:.1}kN",
                     eng.assembly.spec.valid,
                     eng.state.lit,
                     eng.state.n1,
@@ -872,7 +902,7 @@ pub unsafe fn lua_jet_step(
             .filter(|(_, p)| p.spec.kind == PartKind::Intake && p.has_mat)
             .min_by_key(|&(&id, _)| id)
         {
-            intake_world = col(&p.world_mat, 3);
+            intake_world = p.center();
             forward_world = (-col(&p.world_mat, 1)).norm();
         }
         let mut exit_sum = V3::ZERO;
@@ -890,7 +920,11 @@ pub unsafe fn lua_jet_step(
             let ax_y = col(&np.world_mat, 1).norm();
             let ax_z = col(&np.world_mat, 2).norm();
             let base_pos = col(&np.world_mat, 3);
-            let mount = super::draw::nozzle_mount_mat(nz.offset_m, nz.cant_pitch_rad, nz.cant_yaw_rad);
+            let mount = super::draw::mul4(
+                &super::draw::nozzle_mount_mat(nz.offset_m, nz.cant_pitch_rad, nz.cant_yaw_rad),
+                &super::draw::center_mat(nz.size),
+            )
+            .0;
             let exit_raw = match nz.tvc_style {
                 Some(JetTvcStyle::F135) => super::draw::f135_exit(nz.width_voxels, eng.state.tvc_pitch_rad, eng.state.tvc_yaw_rad),
                 Some(JetTvcStyle::Gimbal) => super::draw::gimbal_exit(nz.width_voxels, eng.state.tvc_pitch_rad, eng.state.tvc_yaw_rad),
@@ -985,7 +1019,12 @@ pub unsafe fn lua_jet_step(
             fuel_valve: eng.state.fuel_valve as f32,
             ab_prime: eng.state.ab_prime as f32,
             egt_c: eng.state.egt_c as f32,
-            nozzle_open: eng.state.nozzle_open as f32,
+            // A fixed-area nozzle has no aperture mismatch to hear.
+            nozzle_open: if spec.nozzle_variable_area {
+                eng.state.nozzle_open
+            } else {
+                ideal_nozzle_area(eng.state.n2, eng.state.ab_frac)
+            } as f32,
             mach: mach as f32,
             distortion: intake_recovery(spec.intake_type, mach, aoa_rad).1 as f32,
             surge_state: eng.state.surge_state as f32,

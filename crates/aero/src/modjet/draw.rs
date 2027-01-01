@@ -119,6 +119,7 @@ fn transform_pt(p: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
 fn nozzle_scales_w(width_voxels: u8) -> (f64, f64) {
     let sx = width_voxels as f64 / 3.0;
     let sy = match width_voxels {
+        2 => 2.0 / 3.0,
         0..=3 => (1.0 + sx) * 0.5,
         4 | 5 => 1.0,
         6 => 7.0 / 6.0,
@@ -246,6 +247,36 @@ pub fn transform_dir(d: [f64; 3], m: &[f64; 16]) -> [f64; 3] {
 /// Mirror sign vector `[±1.0; 3]` for definition mirror bitmask `mirror & 7`.
 pub fn mirror_signs_from_bits(mirror: i32) -> [f64; 3] {
     [1, 2, 4].map(|b| if mirror & b != 0 { -1.0 } else { 1.0 })
+}
+
+/// Part-local cross-section center of a definition mirrored by `s`.
+pub fn mirrored_center(size: SizeClass, s: [f64; 3]) -> [f64; 3] {
+    let c = size.center_offset_m();
+    [c[0] * s[0], c[1] * s[1], c[2] * s[2]]
+}
+
+/// Moves geometry authored around the local Y axis onto the cross-section axis of `size`.
+pub fn center_mat(size: SizeClass) -> [f64; 16] {
+    let [x, y, z] = size.center_offset_m();
+    mat_translate(x, y, z)
+}
+
+#[cfg(any(windows, test))]
+fn mirrored(m: &[f64; 16], s: [f64; 3]) -> [f64; 16] {
+    std::array::from_fn(|k| if k < 12 { m[k] * s[k / 4] } else { m[k] })
+}
+
+/// World matrix of `local` geometry on a part mirrored by `s`. The draw routine mirrors the
+/// vertices itself, so `local` is conjugated to act before that mirroring.
+#[cfg(any(windows, test))]
+fn placed(local: &[f64; 16], part: &[f64; 16], s: [f64; 3]) -> Mat16 {
+    if s == [1.0, 1.0, 1.0] {
+        mul4(local, part)
+    } else {
+        let p_m = mirrored(part, s);
+        let w = mul4(local, &p_m).0;
+        Mat16(mirrored(&w, s))
+    }
 }
 
 /// Transform a nozzle exit point and exhaust direction through `mount` and Stormworks'
@@ -574,10 +605,16 @@ pub(crate) fn build_procedural_rotor(size: SizeClass, kind: RotorKind, stages: u
     }
 }
 
+/// Length of the compressor, turbine and PTO parts: one voxel up to 2x2, else two.
+#[cfg(any(windows, test))]
+fn rotor_length_m(size: SizeClass) -> f32 {
+    if size <= SizeClass::Compact { 0.25 } else { 0.50 }
+}
+
 #[cfg(any(windows, test))]
 fn build_compressor_rotor_mesh(size: SizeClass, is_hp: bool, stages: u8) -> Option<Vec<u8>> {
     let h = size.width_voxels() as f32 * 0.125;
-    let len = if size == SizeClass::Small { 0.25f32 } else { 0.50f32 };
+    let len = rotor_length_m(size);
     let y0 = -0.125 + 0.08 * len;
     let y1 = -0.125 + 0.84 * len;
     let (r_hub0, r_hub1) = if is_hp { (0.26 * h, 0.46 * h) } else { (0.18 * h, 0.30 * h) };
@@ -615,6 +652,8 @@ fn build_compressor_rotor_mesh(size: SizeClass, is_hp: bool, stages: u8) -> Opti
     let n_blades: usize = match (size, is_hp) {
         (SizeClass::Small, false) => 8,
         (SizeClass::Small, true) => 10,
+        (SizeClass::Compact, false) => 10,
+        (SizeClass::Compact, true) => 14,
         (SizeClass::Medium, false) => 12,
         (SizeClass::Medium, true) => 16,
         (_, false) => 16,
@@ -662,7 +701,7 @@ fn build_compressor_rotor_mesh(size: SizeClass, is_hp: bool, stages: u8) -> Opti
 #[cfg(any(windows, test))]
 fn build_turbine_rotor_mesh(size: SizeClass, kind: RotorKind, stages: u8) -> Option<Vec<u8>> {
     let h = size.width_voxels() as f32 * 0.125;
-    let len = if size == SizeClass::Small { 0.25f32 } else { 0.50f32 };
+    let len = rotor_length_m(size);
     let y0 = -0.125 + 0.10 * len;
     let y1 = -0.125 + 0.82 * len;
     let span = (y1 - y0).max(0.01);
@@ -733,6 +772,9 @@ fn build_turbine_rotor_mesh(size: SizeClass, kind: RotorKind, stages: u8) -> Opt
     let n_blades: usize = match (size, kind) {
         (SizeClass::Small, RotorKind::TurbHp) => 12,
         (SizeClass::Small, _) => 10,
+        (SizeClass::Compact, RotorKind::TurbHp) => 16,
+        (SizeClass::Compact, RotorKind::TurbLp) => 14,
+        (SizeClass::Compact, _) => 12,
         (SizeClass::Medium, RotorKind::TurbHp) => 18,
         (SizeClass::Medium, RotorKind::TurbLp) => 16,
         (SizeClass::Medium, _) => 14,
@@ -855,33 +897,34 @@ fn style_files(style: StyleKey) -> (MeshFile, &'static [MeshFile]) {
         };
     }
 
+    // Compact intakes are drawn from the equally long 3x3 kits (`mesh_scales`).
     match style {
         Intake(Pitot, Small) => kit!("intake_pitot_1x1", "_m0"),
-        Intake(Pitot, Medium) => kit!("intake_pitot_3x3", "_m0"),
+        Intake(Pitot, Compact | Medium) => kit!("intake_pitot_3x3", "_m0"),
         Intake(Pitot, Large) => kit!("intake_pitot_5x5", "_m0"),
         Intake(Pitot, Huge) => kit!("intake_pitot_7x7", "_m0"),
         Intake(Pitot, Wide) => kit!("intake_pitot_9x9", "_m0"),
         Intake(Pitot, Jumbo) => kit!("intake_pitot_11x11", "_m0"),
         Intake(Pitot, Mega) => kit!("intake_pitot_13x13", "_m0"),
         Intake(Airliner, Small) => kit!("intake_airliner_1x1", "_m0"),
-        Intake(Airliner, Medium) => kit!("intake_airliner_3x3", "_m0"),
+        Intake(Airliner, Compact | Medium) => kit!("intake_airliner_3x3", "_m0"),
         Intake(Airliner, Large) => kit!("intake_airliner_5x5", "_m0"),
         Intake(Airliner, Huge) => kit!("intake_airliner_7x7", "_m0"),
         Intake(Airliner, Wide) => kit!("intake_airliner_9x9", "_m0"),
         Intake(Airliner, Jumbo) => kit!("intake_airliner_11x11", "_m0"),
         Intake(Airliner, Mega) => kit!("intake_airliner_13x13", "_m0"),
         Intake(Industrial, Small) => kit!("intake_industrial_1x1"),
-        Intake(Industrial, Medium) => kit!("intake_industrial_3x3"),
+        Intake(Industrial, Compact | Medium) => kit!("intake_industrial_3x3"),
         Intake(Industrial, Large) => kit!("intake_industrial_5x5"),
         Intake(Industrial, Huge) => kit!("intake_industrial_7x7"),
         Intake(Industrial, Wide) => kit!("intake_industrial_9x9"),
         Intake(Industrial, Jumbo) => kit!("intake_industrial_11x11"),
         Intake(Industrial, Mega) => kit!("intake_industrial_13x13"),
-        Intake(ShockCone, Medium) => kit!("intake_cone_3x3", "_m0"),
+        Intake(ShockCone, Compact | Medium) => kit!("intake_cone_3x3", "_m0"),
         Intake(ShockCone, Large) => kit!("intake_cone_5x5", "_m0"),
-        Intake(VariableRamp, Medium) => kit!("intake_ramp_3x3", "_m0"),
+        Intake(VariableRamp, Compact | Medium) => kit!("intake_ramp_3x3", "_m0"),
         Intake(VariableRamp, Large) => kit!("intake_ramp_5x5", "_m0"),
-        Intake(Dsi, Medium) => kit!("intake_dsi_3x3"),
+        Intake(Dsi, Compact | Medium) => kit!("intake_dsi_3x3"),
         Intake(Dsi, Large) => kit!("intake_dsi_5x5"),
         Intake(_, Small | Huge | Wide | Jumbo | Mega) => {
             unreachable!("intake style was not clamped to its size")
@@ -916,6 +959,7 @@ fn style_files(style: StyleKey) -> (MeshFile, &'static [MeshFile]) {
 fn mesh_scales(style: StyleKey, width_voxels: u8) -> (f64, f64) {
     use JetNozzleStyle::{Chevron, Industrial, Plain, Plug};
     match style {
+        StyleKey::Intake(_, SizeClass::Compact) => (2.0 / 3.0, 1.0),
         StyleKey::Intake(..) => (1.0, 1.0),
         StyleKey::Nozzle(Plain | Plug | Chevron | Industrial, SizeClass::Large) => {
             let sy = nozzle_scales_w(width_voxels).1 / nozzle_scales_w(5).1;
@@ -933,7 +977,7 @@ fn pose_scales(style: StyleKey, width_voxels: u8) -> (f64, f64) {
         StyleKey::Intake(..) => {
             let len_scale = match width_voxels {
                 1 => 0.5,
-                3..=11 => 1.0,
+                2..=11 => 1.0,
                 _ => 1.5,
             };
             (sx, len_scale)
@@ -959,8 +1003,8 @@ fn compute_poses(style: StyleKey, sx: f64, sy: f64, anim: Option<[f64; 4]>) -> [
             let pivot = [0.0, ANCHOR_Y as f64 + 0.18 * sy, 0.0];
             (mat_about_pivot(pivot, &mat_rot_x(-ramp * 0.18)), id)
         }
-        StyleKey::Intake(JetIntakeType::Dsi | JetIntakeType::Industrial, _)
-        | StyleKey::Nozzle(JetNozzleStyle::Industrial, _) => (id, id),
+        StyleKey::Intake(JetIntakeType::Dsi | JetIntakeType::Industrial, _) => (id, id),
+        StyleKey::Nozzle(kind, _) if !kind.has_variable_area() => (id, id),
         StyleKey::Nozzle(_, _) => {
             let iris = anim.map_or(0.55, |a| a[0].clamp(0.0, 1.0));
             (mat_scale_xz(0.78 + 0.22 * iris), id)
@@ -969,7 +1013,12 @@ fn compute_poses(style: StyleKey, sx: f64, sy: f64, anim: Option<[f64; 4]>) -> [
             let [pitch, yaw, iris, _] = anim.unwrap_or([0.0, 0.0, 0.55, 0.0]);
             return Swivel::new(sx, sy).poses(pitch, yaw, iris);
         }
-        StyleKey::Tvc(JetTvcStyle::Al31 | JetTvcStyle::Iz30 | JetTvcStyle::Gimbal) => {
+        StyleKey::Tvc(JetTvcStyle::Gimbal) => {
+            let (pitch, yaw) = anim.map_or((0.0, 0.0), |a| (a[0], a[1]));
+            let m0 = gimbal_pose(sy, pitch, yaw);
+            (m0, m0)
+        }
+        StyleKey::Tvc(JetTvcStyle::Al31 | JetTvcStyle::Iz30) => {
             let (pitch, yaw, iris) = anim.map_or((0.0, 0.0, 0.55), |a| (a[0], a[1], a[2].clamp(0.0, 1.0)));
             let m0 = gimbal_pose(sy, pitch, yaw);
             let m1 = mul4(&mat_scale_xz(0.82 + 0.18 * iris), &m0).0;
@@ -1048,9 +1097,9 @@ mod hooks {
     use stormworks_core::memory::{readable, PTR_MIN};
 
     use super::{
-        build_procedural_rotor, compute_poses, flex_tunnel_segment_count, flex_tunnel_segments,
-        mat_ident, mat_rot_y, mul4, mesh_scales, nozzle_cap_pose, nozzle_mount_mat, pose_scales,
-        scale_mesh_v7, scale_piece, style_files, transform_dir, transform_point, v_norm, Mat16,
+        build_procedural_rotor, center_mat, compute_poses, flex_tunnel_segment_count,
+        flex_tunnel_segments, mat_about_pivot, mat_ident, mat_rot_y, mesh_scales, mirrored_center,
+        mul4, nozzle_cap_pose, nozzle_mount_mat, placed, pose_scales, scale_mesh_v7, scale_piece, style_files, transform_dir, transform_point, v_norm, Mat16,
         MeshFile, RotorKind, StyleKey, Swivel,
     };
     use crate::marks::{JetSpool, JetTvcStyle};
@@ -1479,11 +1528,11 @@ mod hooks {
         res
     }
 
-    fn collar_pose(m: &[f64; 16], s: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    fn collar_pose(m: &[f64; 16], s: [f64; 3], size: SizeClass) -> ([f64; 3], [f64; 3], [f64; 3]) {
         let dir_y = [m[4] * s[1], m[5] * s[1], m[6] * s[1]];
         let ly = (dir_y[0] * dir_y[0] + dir_y[1] * dir_y[1] + dir_y[2] * dir_y[2]).sqrt();
         let dy = if ly > 1e-12 { [dir_y[0] / ly, dir_y[1] / ly, dir_y[2] / ly] } else { [0.0, 1.0, 0.0] };
-        let center = [m[12], m[13], m[14]];
+        let center = transform_point(mirrored_center(size, s), m);
         let rx = [m[0] * s[0], m[1] * s[0], m[2] * s[0]];
         (center, dy, rx)
     }
@@ -1521,18 +1570,25 @@ mod hooks {
         [1u8, 2, 4].map(|b| if bits & b != 0 { -1.0 } else { 1.0 })
     }
 
-    fn mirrored(m: &[f64; 16], s: [f64; 3]) -> [f64; 16] {
-        std::array::from_fn(|k| if k < 12 { m[k] * s[k / 4] } else { m[k] })
-    }
-
-    fn placed(local: &[f64; 16], part: &[f64; 16], s: [f64; 3]) -> Mat16 {
-        if s == [1.0, 1.0, 1.0] {
-            mul4(local, part)
-        } else {
-            let p_m = mirrored(part, s);
-            let w = mul4(local, &p_m).0;
-            Mat16(mirrored(&w, s))
-        }
+    /// Draws `variant`'s native `mesh_0` turned by `angle` about the part's cross-section axis.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_mesh0_turned(
+        variant: usize,
+        size: SizeClass,
+        angle: f64,
+        q: usize,
+        ma: usize,
+        mb: usize,
+        [p5, p6, p7]: [usize; 3],
+        a9_flag: usize,
+    ) -> Option<usize> {
+        let draw0 = mesh0_fn()?;
+        let s = mirror_signs(variant);
+        let turn = mat_about_pivot(size.center_offset_m(), &mat_rot_y(angle));
+        let wa = placed(&turn, &(ma as *const [f64; 16]).read_unaligned(), s);
+        let wb = placed(&turn, &(mb as *const [f64; 16]).read_unaligned(), s);
+        draw0(variant, q, (&wa as *const Mat16) as usize, (&wb as *const Mat16) as usize, p5, p6, p7, 0, a9_flag);
+        Some(0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1600,6 +1656,7 @@ mod hooks {
                     } else {
                         mat_ident()
                     };
+                    let mount = mul4(&mount, &center_mat(spec.size)).0;
 
                     let draw_piece = |obj: &MeshObj, loc: &[f64; 16]| {
                         let loc_m = mul4(loc, &mount).0;
@@ -1653,8 +1710,9 @@ mod hooks {
                     }
                     return Some(0);
                 }
-                // While uploading (first 1-2 frames): draw preview mesh_0 in editor, else let orig run.
-                if editor_active() {
+                // While uploading (first 1-2 frames): draw preview mesh_0 in editor, else let orig run
+                // (whose script animates about the origin voxel, off an even cross-section's axis).
+                if editor_active() || spec.size.is_even() {
                     let draw0 = mesh0_fn()?;
                     draw0(variant, q, ma, mb, p5, p6, p7, 0, a9_flag);
                     return Some(0);
@@ -1700,10 +1758,10 @@ mod hooks {
                     let evq = if base >= PTR_MIN { def_evq(base) } else { None };
                     if let (Some(seg), Some(draw1)) = (evq.and_then(|e| get_or_load_flex_seg(e, size)), mesh1_fn()) {
                         if seg.is_ready() {
-                            let (ca0, ya0, rx_a0) = collar_pose(&pa, s);
-                            let (cb0, yb0, _) = collar_pose(&pa_b, s_b);
-                            let (ca1, ya1, rx_a1) = collar_pose(&pb, s);
-                            let (cb1, yb1, _) = collar_pose(&pb_b, s_b);
+                            let (ca0, ya0, rx_a0) = collar_pose(&pa, s, size);
+                            let (cb0, yb0, _) = collar_pose(&pa_b, s_b, size);
+                            let (ca1, ya1, rx_a1) = collar_pose(&pb, s, size);
+                            let (cb1, yb1, _) = collar_pose(&pb_b, s_b, size);
                             let chord = [cb1[0] - ca1[0], cb1[1] - ca1[1], cb1[2] - ca1[2]];
                             let sa_dir = if ya1[0] * chord[0] + ya1[1] * chord[1] + ya1[2] * chord[2] >= 0.0 { 1.0 } else { -1.0 };
                             let sb_dir = if yb1[0] * chord[0] + yb1[1] * chord[1] + yb1[2] * chord[2] <= 0.0 { 1.0 } else { -1.0 };
@@ -1743,6 +1801,11 @@ mod hooks {
             PartKind::Compressor | PartKind::Turbine | PartKind::Pto => {
                 let mark = crate::marks::get(c).and_then(|m| m.jet).unwrap_or_default();
                 let (r_kind, stages, use_lp_angle) = rotor_spec_for(spec.kind, mark)?;
+                let angle = if editor_active() {
+                    0.0
+                } else {
+                    bridge::part_anim_live(c).map_or(0.0, |a| if use_lp_angle { a[1] } else { a[0] })
+                };
                 let base = read_usize_at(variant);
                 let evq = if base >= PTR_MIN { def_evq(base) } else { None };
                 let obj = evq.and_then(|e| get_or_load_rotor(e, spec.size, r_kind, stages));
@@ -1751,13 +1814,7 @@ mod hooks {
                     let pa = (ma as *const [f64; 16]).read_unaligned();
                     let pb = (mb as *const [f64; 16]).read_unaligned();
                     let s = mirror_signs(variant);
-                    let angle = if editor_active() {
-                        0.0
-                    } else {
-                        bridge::part_anim_live(c)
-                            .map_or(0.0, |a| if use_lp_angle { a[1] } else { a[0] })
-                    };
-                    let rot = mat_rot_y(angle);
+                    let rot = mul4(&mat_rot_y(angle), &center_mat(spec.size)).0;
                     let wa = placed(&rot, &pa, s);
                     let wb = placed(&rot, &pb, s);
                     let _ = with_variant(variant, obj.block, |v| {
@@ -1775,21 +1832,21 @@ mod hooks {
                     });
                     return Some(0);
                 }
-                if editor_active() {
-                    let draw0 = mesh0_fn()?;
-                    draw0(variant, q, ma, mb, p5, p6, p7, 0, a9_flag);
-                    return Some(0);
+                if editor_active() || spec.size.is_even() {
+                    return draw_mesh0_turned(variant, spec.size, angle, q, ma, mb, [p5, p6, p7], a9_flag);
                 }
                 None
             }
             PartKind::Intake | PartKind::Fan => {
                 // In the workbench editor, `lua_world_draw` skips `onRender()`, so draw native `mesh_0` stationary.
-                if !editor_active() {
+                // In flight the part's script turns `mesh_0` about the origin voxel, which would swing
+                // an even cross-section off its axis.
+                let in_editor = editor_active();
+                if !in_editor && !spec.size.is_even() {
                     return None;
                 }
-                let draw0 = mesh0_fn()?;
-                draw0(variant, q, ma, mb, p5, p6, p7, 0, a9_flag);
-                Some(0)
+                let angle = if in_editor { 0.0 } else { bridge::part_anim_live(c).map_or(0.0, |a| a[0]) };
+                draw_mesh0_turned(variant, spec.size, angle, q, ma, mb, [p5, p6, p7], a9_flag)
             }
             _ => None,
         }
@@ -1851,8 +1908,11 @@ mod hooks {
         let obj = evq.and_then(|e| get_or_load_rotor(e, spec.size, r_kind, stages));
         if let Some(obj) = obj.filter(|m| m.is_ready()) {
             let draw1 = mesh1_fn()?;
+            let part = (a4 as *const [f64; 16]).read_unaligned();
+            let at = placed(&center_mat(spec.size), &part, mirror_signs(variant));
+            let at = (&at as *const Mat16) as usize;
             let _ = with_variant(variant, obj.block, |v| {
-                draw1(v, q, a4, a4, p1, p2, p3, 1, 0)
+                draw1(v, q, at, at, p1, p2, p3, 1, 0)
             });
             return Some(0);
         }
@@ -2020,7 +2080,7 @@ mod tests {
         }
     }
 
-    const SIZES: [SizeClass; 3] = [SizeClass::Small, SizeClass::Medium, SizeClass::Large];
+    const SIZES: [SizeClass; 4] = [SizeClass::Small, SizeClass::Compact, SizeClass::Medium, SizeClass::Large];
 
     #[test]
     fn swivel_scaling_preserves_circular_bearings_exit_and_bounds() {
@@ -2036,7 +2096,7 @@ mod tests {
             indices: vec![0, 1, 2, 0, 3, 4, 0, 2, 5],
             subs: vec![Sub { first: 0, count: 9, flags: [0, 0], aabb: [-0.3*c, ANCHOR_Y, 0.0, 0.3*c, Y_EXIT as f32, 0.3], tail: vec![0; 16] }],
         }).unwrap();
-        for (size, min_exit) in SIZES.into_iter().zip([0.375_f32, 0.625, 0.625]) {
+        for (size, min_exit) in SIZES.into_iter().zip([0.375_f32, 0.375, 0.625, 0.625]) {
             let (sx, sy) = nozzle_scales(size);
             let duct = Swivel::new(sx, sy);
             let shroud = bladebend::parse(&duct.scale_mesh(&raw, false).unwrap()).unwrap();
@@ -2178,6 +2238,78 @@ mod tests {
     }
 
     #[test]
+    fn fixed_area_nozzles_never_move_with_the_iris() {
+        for w in 1u8..=7 {
+            for &kind in JetNozzleStyle::ALL {
+                let key = StyleKey::Nozzle(kind, SizeClass::Medium);
+                let (sx, sy) = pose_scales(key, w);
+                let [shut, open] = [0.0, 1.0].map(|iris| compute_poses(key, sx, sy, Some([iris, 0.0, 0.0, 0.0])));
+                assert_eq!(shut != open, kind.has_variable_area(), "{kind:?}");
+                if !kind.has_variable_area() {
+                    assert_eq!([open[0], open[1]], [mat_ident(); 2]);
+                    assert_eq!(compute_poses(key, sx, sy, None), open);
+                }
+            }
+            let key = StyleKey::Tvc(JetTvcStyle::Gimbal);
+            let (sx, sy) = pose_scales(key, w);
+            for iris in [0.0, 1.0] {
+                let poses = compute_poses(key, sx, sy, Some([0.3, -0.2, iris, 0.0]));
+                assert_eq!([poses[0], poses[1]], [gimbal_pose(sy, 0.3, -0.2); 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_parts_draw_and_exhaust_on_their_mirrored_axis() {
+        // A part turned 90 degrees about Y and moved, as the game passes it (without mirroring).
+        let part = mul4(&mat_rot_y(std::f64::consts::FRAC_PI_2), &mat_translate(5.0, -2.0, 7.0)).0;
+        let size = SizeClass::Compact;
+        let exit_y = SizeClass::nozzle_exit_y_for_width(2);
+        assert_eq!(center_mat(SizeClass::Medium), mat_ident());
+        for mirror in 0..8 {
+            let s = mirror_signs_from_bits(mirror);
+            let flip = |p: [f64; 3]| [p[0] * s[0], p[1] * s[1], p[2] * s[2]];
+            // What the draw routine does to a vertex: mirror it, then apply the matrix.
+            let drawn = |v: [f64; 3], w: &Mat16| transform_pt(flip(v), &w.0);
+            let center = mirrored_center(size, s);
+            assert_eq!(center, flip([0.125, 0.0, 0.125]));
+            if mirror == 1 {
+                assert_eq!(center, [-0.125, 0.0, 0.125]);
+            }
+
+            // Overlays authored around the Y axis land on the axis of the mirrored native mesh.
+            let overlay = placed(&center_mat(size), &part, s);
+            let native = placed(&mat_ident(), &part, s);
+            assert_eq!(native.0, part);
+            near(drawn([0.0; 3], &overlay), transform_pt(center, &part), 1e-12);
+            near(drawn([0.1, 0.05, -0.2], &overlay), drawn([0.225, 0.05, -0.075], &native), 1e-12);
+
+            // A native mesh spun in place keeps that axis at every angle.
+            for angle in [0.0, 0.7, 2.9] {
+                let spun = placed(&mat_about_pivot(size.center_offset_m(), &mat_rot_y(angle)), &part, s);
+                near(drawn([0.125, 0.1, 0.125], &spun), drawn([0.125, 0.1, 0.125], &native), 1e-12);
+            }
+
+            // Thrust leaves from the drawn exit plane, offset and cant included.
+            // `nozzle_local_exit_and_dir` only covers transverse mirroring: it exhausts along +Y.
+            if mirror & 2 != 0 {
+                continue;
+            }
+            for (offset, pitch, yaw) in [([0.0; 3], 0.0, 0.0), ([0.125, -0.25, 0.375], 0.1, -0.2)] {
+                let mount = mul4(&nozzle_mount_mat(offset, pitch, yaw), &center_mat(size)).0;
+                let (exit, dir) = nozzle_local_exit_and_dir([0.0, exit_y, 0.0], [0.0, 1.0, 0.0], &mount, mirror);
+                if pitch == 0.0 {
+                    near(exit, [center[0], 0.375, center[2]], 1e-12);
+                    near(dir, [0.0, 1.0, 0.0], 1e-12);
+                }
+                let shroud = placed(&mount, &part, s);
+                near(transform_pt(exit, &part), drawn([0.0, exit_y, 0.0], &shroud), 1e-12);
+                near(transform_dir(dir, &part), transform_dir([0.0, 1.0, 0.0], &shroud.0), 1e-12);
+            }
+        }
+    }
+
+    #[test]
     fn gimbal_hover_exit_tracks_the_rotating_duct() {
         let pitch = std::f64::consts::FRAC_PI_2;
         for width in 1..=7 {
@@ -2193,7 +2325,7 @@ mod tests {
     #[test]
     fn native_kits_match_size_and_only_scale_for_extra_width() {
         let all_sizes = [
-            SizeClass::Small, SizeClass::Medium, SizeClass::Large, SizeClass::Huge,
+            SizeClass::Small, SizeClass::Compact, SizeClass::Medium, SizeClass::Large, SizeClass::Huge,
             SizeClass::Wide, SizeClass::Jumbo, SizeClass::Mega,
         ];
         for size in all_sizes {
@@ -2201,9 +2333,16 @@ mod tests {
             for &kind in JetIntakeType::for_size(size) {
                 let key = StyleKey::Intake(kind, size);
                 let (shroud, _) = style_files(key);
-                assert_eq!(shroud.name, format!("intake_{}_{w}x{w}", kind.token()));
-                assert_eq!(mesh_scales(key, w), (1.0, 1.0));
+                let (art, sx) = if size == SizeClass::Compact { (3, 2.0 / 3.0) } else { (w, 1.0) };
+                assert_eq!(shroud.name, format!("intake_{}_{art}x{art}", kind.token()));
+                assert_eq!(mesh_scales(key, w), (sx, 1.0));
             }
+        }
+        for &kind in JetNozzleStyle::for_size(SizeClass::Compact) {
+            let key = StyleKey::Nozzle(kind, SizeClass::Compact);
+            assert_eq!(style_files(key).0.name, style_files(StyleKey::Nozzle(kind, SizeClass::Medium)).0.name);
+            assert_eq!(mesh_scales(key, 2), (2.0 / 3.0, 2.0 / 3.0));
+            assert_eq!(mesh_scales(key, 3), (1.0, 1.0));
         }
         for kind in [JetNozzleStyle::Plain, JetNozzleStyle::Plug, JetNozzleStyle::Chevron, JetNozzleStyle::Industrial] {
             let key = StyleKey::Nozzle(kind, SizeClass::Large);
@@ -2222,7 +2361,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/modjet");
         let mut assets = std::collections::HashSet::new();
         let all_sizes = [
-            SizeClass::Small, SizeClass::Medium, SizeClass::Large, SizeClass::Huge,
+            SizeClass::Small, SizeClass::Compact, SizeClass::Medium, SizeClass::Large, SizeClass::Huge,
             SizeClass::Wide, SizeClass::Jumbo, SizeClass::Mega,
         ];
         for size in all_sizes {
@@ -2279,9 +2418,8 @@ mod tests {
             (RotorKind::TurbLp, &[1, 3, 6]),
             (RotorKind::TurbPto, &[2]),
         ];
-        for size in [SizeClass::Small, SizeClass::Medium, SizeClass::Large] {
+        for (size, len) in SIZES.into_iter().zip([0.25, 0.25, 0.50, 0.50]) {
             let h = size.width_voxels() as f32 * 0.125;
-            let len = if size == SizeClass::Small { 0.25 } else { 0.50 };
             for &(kind, stage_list) in cases {
                 for &stages in stage_list {
                     let bytes = build_procedural_rotor(size, kind, stages).expect("rotor mesh");

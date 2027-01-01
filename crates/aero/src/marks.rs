@@ -9,7 +9,7 @@ use crate::modjet::catalog::SizeClass;
 use crate::physics::model::{Designations, Switches};
 use crate::physics::prop::Hub;
 use crate::vehicle::Comp;
-use crate::physics::wing::{aerofoil_index, Role, AEROFOILS};
+use crate::physics::wing::{aerofoil_index, FoilKind, Role, AEROFOILS};
 
 /// One component's marks. Vehicle-wide defaults ride on the vehicle's first component.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -290,6 +290,11 @@ impl JetNozzleStyle {
             | Self::Ej200 | Self::J79 | Self::Rd33 | Self::R25 | Self::D30f6 => JetNozzleMode::VariableCd,
         }
     }
+
+    /// Whether the nozzle follows the Nozzle Area input.
+    pub const fn has_variable_area(self) -> bool {
+        matches!(self.mode(), JetNozzleMode::VariableCd)
+    }
 }
 
 impl JetTvcStyle {
@@ -299,6 +304,11 @@ impl JetTvcStyle {
 
     pub const fn allow_vtol(self) -> bool {
         matches!(self, Self::F135 | Self::Gimbal)
+    }
+
+    /// Whether the nozzle follows the Nozzle Area input.
+    pub const fn has_variable_area(self) -> bool {
+        !matches!(self, Self::Gimbal)
     }
 
     pub const fn default_vec_mode(self) -> JetVectorMode {
@@ -778,8 +788,8 @@ impl Mark {
                 Some(("s", v)) => m.split = v.parse().ok().filter(|n| *n > 0),
                 Some(("r", v)) => m.role = Role::parse(v).filter(|r| *r != Role::None),
                 Some(("f", v)) => m.foil = aerofoil_index(v),
-                Some(("fd", v)) => m.default_foil = aerofoil_index(v),
-                Some(("ff", v)) => m.default_fin = aerofoil_index(v),
+                Some(("fd", v)) => m.default_foil = aerofoil_index(v).filter(|&f| FoilKind::Wing.accepts(f)),
+                Some(("ff", v)) => m.default_fin = aerofoil_index(v).filter(|&f| FoilKind::Fin.accepts(f)),
                 // The blade shape choice (propeller/rotor), dropped 2026-12: the part's own is used.
                 Some(("sh", "prop" | "rotor")) => {}
                 // The widest range (a tail rotor's cant): the model clamps main rotors to theirs.
@@ -1025,6 +1035,18 @@ mod tests {
     }
 
     #[test]
+    fn compact_jets_offer_every_style_and_only_iris_nozzles_vary_area() {
+        let compact = SizeClass::Compact;
+        assert_eq!(JetIntakeType::for_size(compact), JetIntakeType::ALL);
+        assert_eq!(JetNozzleStyle::for_size(compact), JetNozzleStyle::ALL);
+        assert_eq!(JetTvcStyle::for_size(compact), JetTvcStyle::ALL);
+        let fixed: Vec<_> = JetNozzleStyle::ALL.iter().copied().filter(|s| !s.has_variable_area()).collect();
+        assert_eq!(fixed, [JetNozzleStyle::Plain, JetNozzleStyle::Plug, JetNozzleStyle::Chevron, JetNozzleStyle::Industrial]);
+        let fixed: Vec<_> = JetTvcStyle::ALL.iter().copied().filter(|s| !s.has_variable_area()).collect();
+        assert_eq!(fixed, [JetTvcStyle::Gimbal]);
+    }
+
+    #[test]
     fn huge_intake_defaults_to_airliner_and_keeps_explicit_pitot() {
         use JetIntakeType::*;
         let huge = SizeClass::Huge;
@@ -1191,6 +1213,25 @@ mod tests {
     }
 
     #[test]
+    fn foil_ids_round_trip_independently_of_their_shelf_index() {
+        let ids = [
+            "far", "naca4415", "naca2412", "naca23015", "naca0012", "naca64a010", "supercritical", "slotted0012", "biconvex4",
+            "naca65a005", "naca64a006", "supercritical10", "fin_hex4", "fin_diamond3", "fin_dogfight", "fin_round10", "fin_flat",
+        ];
+        assert_eq!(AEROFOILS.len(), ids.len());
+        for id in ids {
+            let i = aerofoil_index(id).unwrap();
+            let key = if FoilKind::Wing.accepts(i) { "fd" } else { "ff" };
+            let encoded = format!("f:{id} {key}:{id}");
+            assert_eq!(Mark::decode(&encoded).encode(), encoded);
+            assert!((0.0..=1.0).contains(&AEROFOILS[i].le_suction));
+        }
+        assert_eq!(AEROFOILS[crate::physics::wing::FIN_DEFAULT].id, "fin_hex4");
+        assert_eq!(AEROFOILS[crate::physics::prop::PROPELLER_FOIL].id, "naca2412");
+        assert_eq!(AEROFOILS[crate::physics::prop::ROTOR_FOIL].id, "naca0012");
+    }
+
+    #[test]
     fn round_trips() {
         let comps: Vec<Comp> = (0..4).map(|i| comp([i, 0, 0])).collect();
         let mut d = Designations::default();
@@ -1200,7 +1241,7 @@ mod tests {
         d.roles.insert([3, 0, 0], Role::Roll);
         d.foils.insert([1, 0, 0], 2);
         d.default_foil = 4;
-        d.default_fin = Some(9);
+        d.default_fin = Some(crate::physics::wing::FIN_DEFAULT);
         d.sw = Switches { fly: Some(false), vrs: Some(true), props: Some(false), ground: Some(false), jet: Some(true) };
         let marks = from_designations(&d, &comps);
         let text: Vec<String> = marks.iter().map(Mark::encode).collect();
